@@ -1,7 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import axios from 'axios';
 import { Check, ChevronRight, Image as ImageIcon, ListChecks, Loader2, PlayCircle } from 'lucide-react';
-import { iosBtnSecondary, iosCard, IosModal } from '../ui/ios';
+import { iosCard, IosModal, IosPager } from '../ui/ios';
+/* Адрес новости (?view=wiki&tab=news&news=<id>): строка ленты — ссылка, а
+   открытая новость стоит в адресной строке (просьба владельца 15.12.2026:
+   «сделать ссылки на каждую новость»). */
+import { buildNewsLink, isPlainClick, syncNewsDeepLink } from '../wiki/newsLink';
 import NewsGallery from './NewsGallery';
 import NewsPasses, { useQuizAttempt } from './NewsPasses';
 import { publishedLabel } from './newsShared';
@@ -112,7 +116,15 @@ function FeedPost({ open, postId, apiBaseUrl, headers, onClose, onPassed }) {
                 setQuizPassed(!!r.data?.quiz_passed);
                 setTrainerPassed(!!r.data?.trainer_passed);
             })
-            .catch((e) => { if (alive) setError(errText(e, 'Не удалось открыть новость')); })
+            .catch((e) => {
+                if (!alive) return;
+                /* По ссылке приходят и к новости, которую уже сняли или
+                   которая адресована не этому человеку, — сервер на оба
+                   случая отвечает одинаково, и сказать надо оба. */
+                setError(e?.response?.status === 404
+                    ? 'Новость не найдена: её сняли с показа, или она адресована не вам'
+                    : errText(e, 'Не удалось открыть новость'));
+            })
             .finally(() => { if (alive) setLoading(false); });
         return () => { alive = false; };
     }, [apiBaseUrl, headers, open, postId]);
@@ -159,32 +171,72 @@ function FeedPost({ open, postId, apiBaseUrl, headers, onClose, onPassed }) {
 
 /* spaceId — пространство, из которого открыта вкладка. Лента спрашивает
    новости ЭТОЙ вики: «Новости» в «Тез» — это новости Тез, а не всё, что
-   человеку когда-либо адресовали (решение владельца 18.09.2026). */
-export default function NewsFeed({ apiBaseUrl, headers, spaceId = null }) {
+   человеку когда-либо адресовали (решение владельца 18.09.2026).
+
+   openNewsId — новость, которую надо открыть сразу: её назвала ссылка
+   (?view=wiki&tab=news&news=<id>). Сама она может быть и не на первой
+   странице ленты — карточка спрашивается по номеру. */
+export default function NewsFeed({ apiBaseUrl, headers, spaceId = null, openNewsId = 0 }) {
     const [items, setItems] = useState([]);
     const [total, setTotal] = useState(0);
     const [loading, setLoading] = useState(true);
-    const [more, setMore] = useState(false);
+    /* Листание (просьба владельца 15.12.2026: «сделай пагинацию») — страницами,
+       как список редактора, а не «Показать ещё». Пока едет следующая
+       страница, нынешняя остаётся на месте бледной: без рывка к «Загружаем». */
+    const [page, setPage] = useState(1);
+    const [paging, setPaging] = useState(false);
     const [error, setError] = useState('');
-    const [openId, setOpenId] = useState(null);
-    const loadedRef = useRef(0);
+    const [openId, setOpenId] = useState(() => openNewsId || null);
+    const loadSeq = useRef(0);
+    const listTopRef = useRef(null);
 
-    const load = useCallback((offset = 0) => {
-        if (offset) setMore(true); else setLoading(true);
+    useEffect(() => { if (openNewsId) setOpenId(openNewsId); }, [openNewsId]);
+
+    /* Открытая новость — в адресной строке: оттуда её копируют, перезагрузка
+       возвращает к ней же. Закрыли — метка снята. */
+    useEffect(() => { syncNewsDeepLink(openId || 0); }, [openId]);
+
+    /* soft — листание: список не пропадает, пока едет страница. Ответ на
+       старую страницу, пришедший после новой, ленту не перезаписывает. */
+    const load = useCallback((pageNo = 1, soft = false) => {
+        const seq = loadSeq.current + 1;
+        loadSeq.current = seq;
+        if (soft) setPaging(true); else setLoading(true);
+        const offset = (pageNo - 1) * PAGE;
         return axios.get(`${apiBaseUrl}/api/news/feed`,
                          { headers, params: { limit: PAGE, offset, space_id: spaceId } })
             .then((r) => {
-                const page = r.data?.items || [];
-                setItems((prev) => (offset ? [...prev, ...page] : page));
-                setTotal(Number(r.data?.total) || 0);
-                loadedRef.current = offset + page.length;
+                if (seq !== loadSeq.current) return;
+                const rows = r.data?.items || [];
+                const count = Number(r.data?.total) || 0;
+                /* Страница опустела (новость сняли с показа) — на последнюю
+                   непустую. */
+                if (!rows.length && pageNo > 1 && count > 0) {
+                    const last = Math.ceil(count / PAGE);
+                    setPage(last);
+                    load(last, true);
+                    return;
+                }
+                setItems(rows);
+                setTotal(count);
                 setError('');
             })
-            .catch((e) => setError(errText(e, 'Не удалось загрузить новости')))
-            .finally(() => { setLoading(false); setMore(false); });
+            .catch((e) => { if (seq === loadSeq.current) setError(errText(e, 'Не удалось загрузить новости')); })
+            .finally(() => {
+                if (seq !== loadSeq.current) return;
+                setLoading(false);
+                setPaging(false);
+            });
     }, [apiBaseUrl, headers, spaceId]);
 
-    useEffect(() => { load(0); }, [load]);
+    /* Сменилось пространство — лента с первой страницы. */
+    useEffect(() => { setPage(1); load(1); }, [load]);
+
+    const goToPage = useCallback((next) => {
+        setPage(next);
+        load(next, true);
+        listTopRef.current?.scrollIntoView({ block: 'start', behavior: 'smooth' });
+    }, [load]);
 
     /* Прошёл тест или тренажёр в карточке — галочка в строке сразу, без
        перезапроса всей ленты. */
@@ -203,8 +255,11 @@ export default function NewsFeed({ apiBaseUrl, headers, spaceId = null }) {
         );
     }
 
+    const pageCount = Math.max(1, Math.ceil(total / PAGE));
+    const from = total ? (page - 1) * PAGE + 1 : 0;
+
     return (
-        <div className="space-y-3">
+        <div ref={listTopRef} className="scroll-mt-3 space-y-3">
             {error && <p className="text-[13px] text-rose-600">{error}</p>}
 
             {!error && items.length === 0 && (
@@ -215,12 +270,20 @@ export default function NewsFeed({ apiBaseUrl, headers, spaceId = null }) {
             )}
 
             {items.length > 0 && (
-                <ul className={`${iosCard} divide-y divide-slate-100 overflow-hidden`}>
+                <ul className={`${iosCard} divide-y divide-slate-100 overflow-hidden${paging
+                    ? ' pointer-events-none opacity-60' : ''}`} aria-busy={paging || undefined}>
                     {items.map((item) => (
                         <li key={item.id}>
-                            <button
-                                type="button"
-                                onClick={() => setOpenId(item.id)}
+                            {/* Строка — ССЫЛКА на новость: щелчок открывает её
+                                окном здесь же, Ctrl/⌘-щелчок — в новой вкладке,
+                                «Копировать адрес ссылки» даёт адрес для чата. */}
+                            <a
+                                href={buildNewsLink(item.id) || undefined}
+                                onClick={(event) => {
+                                    if (!isPlainClick(event)) return;
+                                    event.preventDefault();
+                                    setOpenId(item.id);
+                                }}
                                 className="flex w-full items-start gap-3 px-4 py-3.5 text-left transition hover:bg-slate-50 active:bg-slate-100"
                             >
                                 {/* Точка — у неподтверждённой: тот же смысл, что у
@@ -246,21 +309,21 @@ export default function NewsFeed({ apiBaseUrl, headers, spaceId = null }) {
                                     <RowMarks item={item} />
                                 </span>
                                 <ChevronRight className="mt-1 h-4 w-4 shrink-0 text-slate-300" aria-hidden="true" />
-                            </button>
+                            </a>
                         </li>
                     ))}
                 </ul>
             )}
 
-            {items.length < total && (
-                <div className="flex justify-center">
-                    <button type="button" className={iosBtnSecondary} disabled={more}
-                            onClick={() => load(loadedRef.current)}>
-                        {more && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
-                        Показать ещё
-                    </button>
-                </div>
-            )}
+            <IosPager
+                page={page}
+                pageCount={pageCount}
+                total={total}
+                from={from}
+                to={Math.min(total, page * PAGE)}
+                onPage={goToPage}
+                unit="новости"
+            />
 
             <FeedPost
                 open={openId !== null}

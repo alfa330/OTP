@@ -587,9 +587,13 @@ class NewsFrontendTests(unittest.TestCase):
                       source)
         tab = _jsx_code_only(_read('src', 'components', 'wiki', 'WikiNews.jsx'))
         # Читатель получает ленту, а не отказ «публикуют супервайзер и выше».
+        # Ленте же передаётся новость из ссылки (15.12.2026): читатель
+        # открывает адресованную ему новость по присланному адресу.
         self.assertIn('if (!canPublish) {', tab)
-        self.assertIn('return <NewsFeed apiBaseUrl={apiBaseUrl} headers={headers} '
-                      'spaceId={spaceId} />;', tab)
+        reader = tab[tab.index('if (!canPublish) {'):]
+        reader = reader[:reader.index('\n    }\n')]
+        self.assertIn('<NewsFeed apiBaseUrl={apiBaseUrl} headers={headers} spaceId={spaceId}', reader)
+        self.assertIn('openNewsId={linkedNewsId} />', reader)
         self.assertNotIn('Новости публикуют супервайзер и выше', tab)
         # Список редактора читателю не запрашивается — иначе 403 на каждом заходе.
         self.assertIn("if (!canPublish || bucket === 'mine')", tab)
@@ -1485,12 +1489,14 @@ class NewsSpaceTests(unittest.TestCase):
         соседней компании.
         """
         tab = _jsx_code_only(_read('src', 'components', 'wiki', 'WikiNews.jsx'))
-        self.assertIn('params: { status: bucket, space_id: spaceId }', tab)
+        # Список редактора — страницами (15.12.2026), пространство — в каждом
+        # запросе страницы.
+        self.assertIn('const params = { status: bucket, space_id: spaceId,', tab)
         self.assertIn('params: { space_id: spaceId }', tab)
         self.assertIn('{ ...payload, space_id: spaceId }', tab)
         # Пространство в зависимостях загрузчиков: переключили вику — список и
         # справочники перечитываются, а не остаются от соседней.
-        self.assertIn('[apiBaseUrl, headers, bucket, canPublish, spaceId]', tab)
+        self.assertIn('[apiBaseUrl, headers, bucket, canPublish, spaceId, page]', tab)
         self.assertIn('[apiBaseUrl, headers, spaceId]', tab)
         feed = _jsx_code_only(_read('src', 'components', 'news', 'NewsFeed.jsx'))
         self.assertIn('space_id: spaceId', feed)
@@ -2863,9 +2869,15 @@ class NewsEditorViewTests(unittest.TestCase):
 
     def test_the_card_opens_the_news_itself(self):
         code = _jsx_code_only(_read('src', 'components', 'wiki', 'WikiNews.jsx'))
-        # Нажатие на карточку — просмотр; заголовок — кнопка (с клавиатуры).
+        # Нажатие на карточку — просмотр; заголовок — ссылка на новость
+        # (15.12.2026): обычный щелчок открывает её здесь же, с клавиатуры —
+        # тоже, Ctrl/⌘-щелчок оставлен браузеру.
         self.assertIn('onClick={(event) => openView(event, post)}', code)
-        self.assertIn('onClick={() => setViewPost(post)}', code)
+        title = code[code.index('href={buildNewsLink(post.id) || undefined}'):]
+        title = title[:title.index('</a>')]
+        self.assertIn('if (!isPlainClick(event)) return;', title)
+        self.assertIn('event.preventDefault();', title)
+        self.assertIn('setViewPost(post);', title)
         # Кнопки внутри карточки делают своё: «Прочитали», «⋯», снятие.
         self.assertIn("target.closest('button, a, input", code)
         view = code[code.index('function NewsPostView('):code.index('export default function WikiNews(')]
@@ -2883,3 +2895,193 @@ class NewsEditorViewTests(unittest.TestCase):
         self.assertIn('export function NewsContent(', feed)
         self.assertIn('<NewsContent post={post} />', feed)
         self.assertEqual(feed.count('className="news-body"'), 1)
+
+
+class _RowsCursor:
+    """Курсор с готовыми строками ответа: проверяем разбор, а не базу."""
+
+    def __init__(self, rows):
+        self.rows = rows
+        self.executed = []
+
+    def execute(self, sql, params=None):
+        self.executed.append((sql, params))
+
+    def fetchall(self):
+        return list(self.rows)
+
+
+class NewsAvailabilityTests(unittest.TestCase):
+    """Пометка редактору «кому сейчас новость доступна» (15.12.2026): «например
+    СЗоВ и скольким людям, ОП стольким людям»."""
+
+    def test_departments_add_up_to_the_audience(self):
+        from news import queries as news_queries
+        cursor = _RowsCursor([
+            (1, 10, 'СЗоВ', 5, 2),
+            (1, 20, 'Отдел продаж', 7, 1),
+            (1, None, None, 7, 0),
+            (2, 10, 'СЗоВ', 3, 3),
+        ])
+        result = news_queries.audience_breakdown(cursor, [1, 2])
+        first = result[1]
+        # Сумма по отделам — то же «из скольких», что на карточке.
+        self.assertEqual((first['addressed'], first['confirmed']), (19, 3))
+        # Крупные сверху, «без отдела» — последним среди равных.
+        self.assertEqual([(d['id'], d['name'], d['count']) for d in first['departments']],
+                         [(20, 'Отдел продаж', 7), (None, None, 7), (10, 'СЗоВ', 5)])
+        self.assertEqual(result[2]['departments'], [{'id': 10, 'name': 'СЗоВ', 'count': 3}])
+        # Один проход на страницу, разбивка — ключом той же группировки.
+        self.assertEqual(len(cursor.executed), 1)
+        self.assertIn('GROUP BY p.id, v.department_ids[1]', cursor.executed[0][0])
+
+    def test_counters_and_breakdown_are_one_count(self):
+        """«Прочитали: X из N» и удаление в журнал вики считают тем же запросом."""
+        from news import queries as news_queries
+        rows = [(1, 10, 'СЗоВ', 5, 2), (1, 20, 'Отдел продаж', 7, 1)]
+        self.assertEqual(news_queries.audience_stats(_RowsCursor(rows), [1]), {1: (12, 3)})
+        self.assertEqual(news_queries.audience_breakdown(_RowsCursor([]), []), {})
+
+    def test_the_list_carries_the_breakdown(self):
+        source = _code_only(_read('news', 'queries.py'))
+        listing = source[source.index('def list_posts('):source.index('def audience_breakdown(')]
+        self.assertIn('audience_breakdown(cursor, [item[\'id\'] for item in items]', listing)
+        self.assertIn("item['audience_departments'] = stats.get('departments', [])", listing)
+
+    def test_the_card_shows_it_only_while_the_news_is_on_air(self):
+        code = _jsx_code_only(_read('src', 'components', 'wiki', 'WikiNews.jsx'))
+        view = code[code.index('export default function WikiNews('):]
+        # Только у опубликованной и только когда сервер прислал разбивку:
+        # сайт выкладывается раньше сервера.
+        self.assertIn("post.status === 'published' && Array.isArray(post.audience_departments)", view)
+        self.assertIn('Доступна: <span className="tabular-nums">', view)
+        self.assertIn('{availabilityText(post.audience_departments)}', view)
+        self.assertIn('Сейчас никому не доступна', view)
+        self.assertIn("`${shortDepartment(item.name) || 'без отдела'} — ${item.count} чел.`", code)
+        # «СЗоВ — Служба заботы о водителях» → «СЗоВ», как у «Кадров».
+        self.assertIn("String(name || '').split(' — ')[0].trim()", code)
+
+
+class NewsLinkTests(unittest.TestCase):
+    """«Сделать ссылки на каждую новость» (15.12.2026): ?view=wiki&tab=news&news=<id>."""
+
+    TAB = ('src', 'components', 'wiki', 'WikiNews.jsx')
+    FEED = ('src', 'components', 'news', 'NewsFeed.jsx')
+
+    def test_titles_and_feed_rows_are_links(self):
+        tab = _jsx_code_only(_read(*self.TAB))
+        self.assertIn('href={buildNewsLink(post.id) || undefined}', tab)
+        feed = _jsx_code_only(_read(*self.FEED))
+        row = feed[feed.index('href={buildNewsLink(item.id) || undefined}'):]
+        row = row[:row.index('</a>')]
+        self.assertIn('if (!isPlainClick(event)) return;', row)
+        self.assertIn('setOpenId(item.id);', row)
+
+    def test_the_open_news_is_in_the_address(self):
+        tab = _jsx_code_only(_read(*self.TAB))
+        self.assertIn('syncNewsDeepLink(viewPost?.id || 0);', tab)
+        # Пока ссылка из адреса не отработана, адрес не трогаем.
+        self.assertIn("if (linkedNewsId || !canPublish || bucket === 'mine') return;", tab)
+        feed = _jsx_code_only(_read(*self.FEED))
+        self.assertIn('useEffect(() => { syncNewsDeepLink(openId || 0); }, [openId]);', feed)
+        self.assertIn('const [openId, setOpenId] = useState(() => openNewsId || null);', feed)
+
+    def test_a_link_opens_through_the_perimeter_of_the_server(self):
+        """Редактору — его просмотр (периметр редактора), иначе лента «Для меня»:
+        номер в адресе сам по себе ничего не открывает."""
+        tab = _jsx_code_only(_read(*self.TAB))
+        effect = tab[tab.index('if (!linkedNewsId || !accessKnown || !canPublish) return undefined;'):]
+        effect = effect[:effect.index('}, [apiBaseUrl, linkedNewsId, accessKnown, canPublish]);')]
+        self.assertIn('/api/news/posts/${id}', effect)
+        self.assertIn('setFeedNewsId(id);', effect)
+        self.assertIn("setBucket('mine');", effect)
+        self.assertIn('openNewsId={feedNewsId} />', tab)
+
+    def test_copy_link_only_for_the_news_on_air(self):
+        tab = _jsx_code_only(_read(*self.TAB))
+        item = tab[tab.index("...(post.status === 'published'\n                                ? [{ key: 'link'"):]
+        item = item[:item.index(': []),')]
+        self.assertIn("label: 'Скопировать ссылку'", item)
+        self.assertIn('onSelect: () => copyLink(post)', item)
+
+    def test_the_mark_lives_only_with_the_news_tab(self):
+        link = _read('src', 'components', 'wiki', 'tabLink.js')
+        self.assertIn("export const WIKI_NEWS_QUERY_PARAM = 'news';", link)
+        self.assertIn('if (key !== WIKI_NEWS_TAB) url.searchParams.delete(WIKI_NEWS_QUERY_PARAM);', link)
+        app = _read('src', 'App.jsx')
+        for door in ('const buildAppViewUrl', 'const syncAppViewWithUrl'):
+            start = app.index(door)
+            chunk = app[start:app.index('\nconst ', start + len(door))]
+            self.assertIn('url.searchParams.delete(WIKI_NEWS_QUERY_PARAM);', chunk, door)
+
+
+class NewsPagingTests(unittest.TestCase):
+    """«Сделай пагинацию» (15.12.2026): список редактора, лента и журнал."""
+
+    def test_the_editor_list_asks_for_a_page(self):
+        tab = _jsx_code_only(_read('src', 'components', 'wiki', 'WikiNews.jsx'))
+        self.assertIn('limit: NEWS_PAGE_SIZE, offset: (page - 1) * NEWS_PAGE_SIZE };', tab)
+        view = tab[tab.index('export default function WikiNews('):]
+        self.assertIn('<IosPager', view)
+        self.assertIn('unit="новости"', view)
+        # Ответ на старую страницу новую не перезаписывает.
+        self.assertIn('if (seq !== loadSeq.current) return;', view)
+        # Сервер отдаёт страницу не больше двухсот — двадцать в пределе.
+        routes = _code_only(_read('news', 'routes.py'))
+        self.assertIn("limit = min(max(_int_or_none(request.args.get('limit')) or 50, 1), 200)", routes)
+
+    def test_the_feed_pages_instead_of_show_more(self):
+        feed = _jsx_code_only(_read('src', 'components', 'news', 'NewsFeed.jsx'))
+        self.assertIn('<IosPager', feed)
+        self.assertNotIn('Показать ещё', feed)
+
+    def test_the_report_pages_people(self):
+        tab = _jsx_code_only(_read('src', 'components', 'wiki', 'WikiNews.jsx'))
+        report = tab[tab.index('function NewsReport('):]
+        report = report[:report.index('\n}\n')]
+        self.assertIn('const paged = pageOf(people.length, page, REPORT_PAGE_SIZE);', report)
+        self.assertIn('{pagePeople.map((row) => {', report)
+        self.assertIn('unit="сотрудники"', report)
+
+
+class NewsReportTileFilterTests(unittest.TestCase):
+    """«Нажатие на „Ознакомились“ сделать кликабельным, и чтобы они
+    отображались» (15.12.2026)."""
+
+    def _report(self):
+        tab = _jsx_code_only(_read('src', 'components', 'wiki', 'WikiNews.jsx'))
+        report = tab[tab.index('function NewsReport('):]
+        return report[:report.index('\n}\n')]
+
+    def test_people_tiles_filter_the_list(self):
+        report = self._report()
+        for key in ('assigned', 'confirmed', 'passed'):
+            self.assertIn("...peopleTile('%s')" % key, report)
+        # Список — ровно те, кого плитка считает (access.report_summary).
+        self.assertIn("listFilter !== 'confirmed' || (row.in_audience && !!row.confirmed_at)", report)
+        self.assertIn("listFilter !== 'passed' || (row.in_audience && !!row.quiz_passed_at)", report)
+        self.assertIn("listFilter !== 'assigned' || row.in_audience", report)
+
+    def test_the_list_matches_the_summary(self):
+        """Плитка и длина списка под ней считают одних людей."""
+        rows = [
+            {'in_audience': True, 'confirmed_at': 't', 'quiz_passed_at': 't'},
+            {'in_audience': True, 'confirmed_at': 't', 'quiz_passed_at': None},
+            {'in_audience': True, 'confirmed_at': None, 'quiz_passed_at': None},
+            {'in_audience': False, 'confirmed_at': 't', 'quiz_passed_at': 't'},
+        ]
+        summary = news_access.report_summary(rows, has_quiz=True)
+        self.assertEqual(summary['assigned'], sum(1 for r in rows if r['in_audience']))
+        self.assertEqual(summary['confirmed'],
+                         sum(1 for r in rows if r['in_audience'] and r['confirmed_at']))
+        self.assertEqual(summary['quiz_passed'],
+                         sum(1 for r in rows if r['in_audience'] and r['quiz_passed_at']))
+
+    def test_the_kit_tile_is_a_button_only_with_a_filter(self):
+        kit = _jsx_code_only(_read('src', 'components', 'surveys', 'resultsKit.jsx'))
+        tiles = kit[kit.index('export const StatTiles = '):kit.index('export const OptionStatRow = ')]
+        self.assertIn('if (!tile.onSelect) {', tiles)
+        self.assertIn('aria-pressed={active}', tiles)
+        # Выбор — мягким голубым, не чёрной плашкой.
+        self.assertIn("active ? 'bg-blue-50 ring-blue-200'", tiles)
+        self.assertNotIn('bg-slate-900', tiles)

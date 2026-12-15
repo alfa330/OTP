@@ -1313,21 +1313,33 @@ def list_posts(cursor, *, viewer_id, viewer_level, departments, status=None,
         'audience_count': 0,
     } for row in rows]
 
-    stats = audience_stats(cursor, [item['id'] for item in items],
-                           with_space=with_space)
+    breakdown = audience_breakdown(cursor, [item['id'] for item in items],
+                                   with_space=with_space)
     for item in items:
-        addressed, confirmed = stats.get(item['id'], (0, 0))
-        item['audience_count'] = addressed
-        item['confirmed_count'] = confirmed
+        stats = breakdown.get(item['id']) or {}
+        item['audience_count'] = stats.get('addressed', 0)
+        item['confirmed_count'] = stats.get('confirmed', 0)
+        # Кому новость доступна СЕЙЧАС — по отделам (просьба владельца
+        # 15.12.2026: «пометка для редакторов, кому сейчас новость доступна,
+        # например СЗоВ и скольким людям, ОП стольким людям»). Те же люди, что
+        # в «из скольких», только разложенные по отделам: сумма обязана
+        # сходиться с audience_count.
+        item['audience_departments'] = stats.get('departments', [])
     return total, items
 
 
-def audience_stats(cursor, post_ids, with_space=False):
-    """{news_id: (адресатов сейчас, подтвердили из них)} для списка новостей.
+def audience_breakdown(cursor, post_ids, with_space=False):
+    """{news_id: {addressed, confirmed, departments}} для страницы списка новостей.
+
+    departments — [{id, name, count}]: нынешние адресаты по отделам, крупные
+    сверху. id и name — None у тех, кто ни в одном отделе не числится.
 
     Одним запросом на всю страницу, а не подзапросом на строку: считается это
     ТЕМИ ЖЕ правилами, что и журнал, то есть по CTE сотрудников — тридцать
-    отдельных прогонов этого CTE стоили бы дороже одного с GROUP BY.
+    отдельных прогонов этого CTE стоили бы дороже одного с GROUP BY. Разбивка
+    по отделам — тот же проход с ещё одним ключом группировки, а не второй
+    запрос: два подсчёта одних людей разошлись бы, и «СЗоВ — 30» спорило бы
+    с «из 31» на той же карточке.
     """
     ids = [int(value) for value in (post_ids or [])]
     if not ids:
@@ -1337,6 +1349,8 @@ def audience_stats(cursor, post_ids, with_space=False):
     cursor.execute(
         "WITH " + _VIEWER_SUBJECTS_CTE + """
         SELECT p.id,
+               v.department_ids[1]                              AS department_id,
+               MAX(v.department_name)                           AS department_name,
                COUNT(*)                                        AS addressed,
                COUNT(r.confirmed_at)                            AS confirmed
           FROM news_posts p
@@ -1346,11 +1360,38 @@ def audience_stats(cursor, post_ids, with_space=False):
            AND v.id IS DISTINCT FROM p.author_id
            AND
         """ + report_match(with_space) + """
-         GROUP BY p.id
+         GROUP BY p.id, v.department_ids[1]
         """,
         params,
     )
-    return {int(row[0]): (int(row[1]), int(row[2])) for row in cursor.fetchall()}
+    result = {}
+    for row in cursor.fetchall():
+        stats = result.setdefault(int(row[0]), {'addressed': 0, 'confirmed': 0,
+                                                'departments': []})
+        stats['addressed'] += int(row[3])
+        stats['confirmed'] += int(row[4])
+        stats['departments'].append({
+            'id': int(row[1]) if row[1] is not None else None,
+            'name': row[2],
+            'count': int(row[3]),
+        })
+    for stats in result.values():
+        # «Без отдела» — последним при равенстве: он не ответ на вопрос «кому».
+        stats['departments'].sort(key=lambda item: (-item['count'], item['name'] is None,
+                                                    item['name'] or ''))
+    return result
+
+
+def audience_stats(cursor, post_ids, with_space=False):
+    """{news_id: (адресатов сейчас, подтвердили из них)} — без разбивки по отделам.
+
+    Тот же подсчёт, что audience_breakdown: удаление пишет в журнал вики,
+    сколько человек было адресатами, и это число обязано совпадать с тем, что
+    стояло на карточке.
+    """
+    return {news_id: (stats['addressed'], stats['confirmed'])
+            for news_id, stats in audience_breakdown(cursor, post_ids,
+                                                     with_space=with_space).items()}
 
 
 def get_post(cursor, post_id, with_pass=False, with_space=False, with_channel=False,

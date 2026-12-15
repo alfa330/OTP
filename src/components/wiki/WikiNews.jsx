@@ -13,7 +13,7 @@ import {
 } from 'lucide-react';
 import {
     iosBtnGhost, iosBtnPrimary, iosBtnSecondary, iosCard, iosGroupLabel, iosInput,
-    IosBadge, IosHint, IosMenu, IosModal, IosSegmented, IosToggle,
+    IosBadge, IosHint, IosMenu, IosModal, IosPager, IosSegmented, IosToggle,
 } from '../ui/ios';
 import { publishedLabel, roleTitle } from '../news/newsShared';
 /* Результаты новости собраны из тех же кирпичей, что результаты опросов
@@ -37,6 +37,11 @@ import {
     NewsArticleButtons, NewsArticleChoice, NewsArticleOffer, useNewsArticleTargets,
 } from './NewsToArticle';
 import { newsForArticle, shouldOfferArticle } from './newsArticle';
+/* Адрес каждой новости (просьба владельца 15.12.2026: «сделать ссылки на каждую
+   новость»): ?view=wiki&tab=news&news=<id>. */
+import {
+    buildNewsLink, copyNewsLink, isPlainClick, readNewsIdFromSearch, syncNewsDeepLink,
+} from './newsLink';
 /* Клиентский конвейер берём готовым у «Посылок»: модуль ничего не импортирует
    и уже решает три вещи, которые пришлось бы решать заново и хуже — поворот из
    EXIF (иначе половина снимков с телефона ляжет боком), сторож зависшего
@@ -238,6 +243,39 @@ const audienceRuleLabel = (rule, access) => {
    необязательной с тестом или тренажёром подтверждений не ждут, а «кто прошёл»
    автору знать надо (задача #342). */
 const hasJournal = (post) => !!post?.is_mandatory || (post?.quiz_count || 0) > 0 || !!post?.trainer_key;
+
+/* СТРАНИЦЫ (просьба владельца 15.12.2026: «сделай пагинацию»). Список
+   редактора молча обрывался на пятидесяти последних новостях: сервер отдаёт
+   его страницами с общим числом, а вкладка просила одну. Двадцать карточек —
+   страница, которую видно за пару прокруток. */
+const NEWS_PAGE_SIZE = 20;
+/* Журнал «Кто прочитал» приходит целиком — сводка считается по всем, — а
+   карточек сотрудников бывает несколько сотен. По пятьдесят, как список «Кому
+   показываются» в «Итогах года». */
+const REPORT_PAGE_SIZE = 50;
+
+/* Кусок списка для IosPager: страница, их число и «21–40 из 135». */
+const pageOf = (total, page, size) => {
+    const pageCount = Math.max(1, Math.ceil(total / size));
+    const current = Math.min(Math.max(1, page), pageCount);
+    const from = total ? (current - 1) * size + 1 : 0;
+    return { page: current, pageCount, total, from, to: Math.min(total, current * size) };
+};
+
+/* «СЗоВ — 312 чел., Отдел продаж — 45 чел.» — кому новость доступна сейчас
+   (просьба владельца 15.12.2026: «пометка для редакторов, кому сейчас новость
+   доступна, например СЗоВ и скольким людям, ОП стольким людям»). Люди — те же,
+   что в «Прочитали: … из N»: нынешние адресаты по правилам журнала, сервер
+   раскладывает их по отделам тем же проходом (news/queries.py:
+   audience_breakdown), поэтому сумма сходится с N.
+   Название отдела — до « — »: «СЗоВ — Служба заботы о водителях» в строке
+   карточки стало бы «СЗоВ — Служба заботы о водителях — 312 чел.». Так же его
+   режут подписи «Кадров» и «Итогов года» (hr_office/defaults.py:
+   short_department). */
+const shortDepartment = (name) => String(name || '').split(' — ')[0].trim();
+const availabilityText = (departments) => (departments || [])
+    .map((item) => `${shortDepartment(item.name) || 'без отдела'} — ${item.count} чел.`)
+    .join(', ');
 
 /* Заготовки задержки. Числом в поле её тоже задают, но человек, ставящий
    объявление на смену, думает не в секундах, а «быстро / нормально / вдумчиво». */
@@ -2047,9 +2085,13 @@ function NewsReport({ open, post, apiBaseUrl, headers, onClose }) {
     const [tab, setTab] = useState('people');
     const [query, setQuery] = useState('');
     /* Какой список показан: null — все, 'attention' — «Требуют внимания»,
-       'overtime' — «Превысили время». Одно значение, а не два флажка: вместе
-       они дали бы пересечение, которого никто не просил. */
+       'overtime' — «Превысили время», а плитки сводки — 'assigned'
+       («Назначено»), 'confirmed' («Ознакомились»), 'passed' («Прошли тест»).
+       Одно значение, а не набор флажков: вместе они дали бы пересечение,
+       которого никто не просил. */
     const [listFilter, setListFilter] = useState(null);
+    const [page, setPage] = useState(1);
+    const listTopRef = useRef(null);
     const [exporting, setExporting] = useState(false);
     /* Второй уровень окна — разбор одного сотрудника, как «Ответы» в опросах.
        Не второе окно: IosModal умеет шеврон «назад» внутри себя. */
@@ -2063,6 +2105,7 @@ function NewsReport({ open, post, apiBaseUrl, headers, onClose }) {
         setTab('people');
         setQuery('');
         setListFilter(null);
+        setPage(1);
         setPerson(null);
         axios.get(`${apiBaseUrl}/api/news/posts/${post.id}/report`, { headers })
             .then((r) => setState(r.data))
@@ -2088,8 +2131,30 @@ function NewsReport({ open, post, apiBaseUrl, headers, onClose }) {
                (report_summary: нынешние адресаты), иначе число на кнопке и
                длина списка разошлись бы. */
             && (listFilter !== 'overtime' || (row.in_audience && isOvertime(row)))
+            /* Плитки сводки — ровно те люди, кого плитка считает
+               (news/access.py: report_summary): нынешние адресаты, а из них
+               подтвердившие или сдавшие тест. Число на плитке и длина списка
+               под ней обязаны совпасть. */
+            && (listFilter !== 'assigned' || row.in_audience)
+            && (listFilter !== 'confirmed' || (row.in_audience && !!row.confirmed_at))
+            && (listFilter !== 'passed' || (row.in_audience && !!row.quiz_passed_at))
         ));
     }, [state, query, listFilter]);
+
+    /* Новый поиск или другой список — с первой страницы: на седьмой странице
+       «Ознакомились» может не оказаться вовсе. */
+    useEffect(() => { setPage(1); }, [query, listFilter]);
+    const paged = pageOf(people.length, page, REPORT_PAGE_SIZE);
+    const pagePeople = people.slice(paged.from ? paged.from - 1 : 0, paged.to);
+    const goToPage = useCallback((next) => {
+        setPage(next);
+        listTopRef.current?.scrollIntoView({ block: 'start', behavior: 'smooth' });
+    }, []);
+    /* Плитка-фильтр: нажатие показывает её людей, повторное — снова всех. */
+    const toggleFilter = useCallback((key) => {
+        setListFilter((value) => (value === key ? null : key));
+        setTab('people');
+    }, []);
 
     const openPerson = (row) => {
         if (!hasQuiz || !row.attempts) return;
@@ -2168,17 +2233,30 @@ function NewsReport({ open, post, apiBaseUrl, headers, onClose }) {
     const attempts = personData?.attempts || [];
     const attempt = attempts.find((item) => item.attempt_no === attemptNo) || null;
 
+    /* Плитки людей — фильтры списка (просьба владельца 15.12.2026: «нажатие на
+       „Ознакомились“ сделать кликабельным, и чтобы они отображались»).
+       «Назначено» и «Прошли тест» — тем же жестом: это тоже люди, и плитка,
+       которая одна из ряда нажимается, выглядела бы случайностью. «Попыток» и
+       доля — числа, а не люди, их не нажать. */
+    const peopleTile = (key) => ({
+        onSelect: toggleFilter,
+        active: listFilter === key,
+    });
     const tiles = state ? (hasQuiz ? [
-        { key: 'assigned', label: 'Назначено', value: state.assigned ?? state.total ?? 0 },
-        { key: 'confirmed', label: 'Ознакомились', value: state.confirmed ?? 0 },
+        { key: 'assigned', label: 'Назначено', value: state.assigned ?? state.total ?? 0,
+          ...peopleTile('assigned') },
+        { key: 'confirmed', label: 'Ознакомились', value: state.confirmed ?? 0,
+          ...peopleTile('confirmed') },
         { key: 'passed', label: 'Прошли тест', value: state.quiz_passed ?? 0,
-          hint: `${state.percent ?? 0}%` },
+          hint: `${state.percent ?? 0}%`, ...peopleTile('passed') },
         { key: 'attempts', label: 'Попыток',
           value: state.avg_attempts ? String(state.avg_attempts).replace('.', ',') : '—',
           hint: state.avg_attempts ? 'в среднем' : null },
     ] : [
-        { key: 'assigned', label: 'Назначено', value: state.assigned ?? state.total ?? 0 },
-        { key: 'confirmed', label: 'Ознакомились', value: state.confirmed ?? 0 },
+        { key: 'assigned', label: 'Назначено', value: state.assigned ?? state.total ?? 0,
+          ...peopleTile('assigned') },
+        { key: 'confirmed', label: 'Ознакомились', value: state.confirmed ?? 0,
+          ...peopleTile('confirmed') },
         { key: 'rate', label: 'Доля ознакомления', value: `${state.percent ?? 0}%` },
     ]) : [];
     /* Сколько отводилось в окне Oktell — подпись к отметкам «+1:12»: без неё их
@@ -2352,7 +2430,7 @@ function NewsReport({ open, post, apiBaseUrl, headers, onClose }) {
                     )}
 
                     {tab === 'people' && (
-                        <div className="animate-card-open space-y-2.5">
+                        <div ref={listTopRef} className="animate-card-open scroll-mt-3 space-y-2.5">
                             {/* На телефоне поиск — отдельной строкой: рядом с двумя
                                 кнопками он сжимался до одной буквы. */}
                             <div className="flex flex-wrap items-center gap-2">
@@ -2397,14 +2475,16 @@ function NewsReport({ open, post, apiBaseUrl, headers, onClose }) {
                                 <p className="py-8 text-center text-[13px] text-slate-400">
                                     {query ? 'Сотрудники не найдены'
                                         : ({ attention: 'Все ознакомились',
-                                             overtime: 'Никто не превысил время' }[listFilter] || 'Адресатов нет')}
+                                             overtime: 'Никто не превысил время',
+                                             confirmed: 'Ознакомившихся пока нет',
+                                             passed: 'Сдавших тест пока нет' }[listFilter] || 'Адресатов нет')}
                                 </p>
                             )}
 
                             {/* Карточки — как «Ответы» в опросах: по две в ряд,
                                 открывается та, у которой есть что разбирать. */}
                             <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-                                {people.map((row) => {
+                                {pagePeople.map((row) => {
                                     const clickable = hasQuiz && row.attempts > 0;
                                     const score = row.last_total
                                         ? Math.round((row.last_correct || 0) * 100 / row.last_total) : null;
@@ -2446,7 +2526,10 @@ function NewsReport({ open, post, apiBaseUrl, headers, onClose }) {
                                                             {STATUS_LABELS[row.status] || 'Объявление не открыто'}
                                                         </Badge>
                                                     )}
-                                                    {settled && row.confirmed_at && (
+                                                    {/* Время прочтения — у завершивших, а в списке
+                                                        «Ознакомились» у каждого: там оно и есть
+                                                        ответ, ради которого список открыли. */}
+                                                    {(settled || listFilter === 'confirmed') && row.confirmed_at && (
                                                         <span className="text-[11.5px] tabular-nums text-slate-400">
                                                             {/* «прочитано», а не «ознакомился»: по
                                                                 имени пол не угадывают. */}
@@ -2476,6 +2559,19 @@ function NewsReport({ open, post, apiBaseUrl, headers, onClose }) {
                                     );
                                 })}
                             </div>
+
+                            {/* Страницы — когда людей больше пятидесяти: сотни
+                                карточек одной лентой тянули окно на десятки
+                                экранов. */}
+                            <IosPager
+                                page={paged.page}
+                                pageCount={paged.pageCount}
+                                total={paged.total}
+                                from={paged.from}
+                                to={paged.to}
+                                onPage={goToPage}
+                                unit="сотрудники"
+                            />
                         </div>
                     )}
 
@@ -2630,7 +2726,25 @@ export default function WikiNews({ apiBaseUrl, headers, showToast, compose = nul
                                    wikiBase = '', canCreateArticles = false,
                                    onNewsToArticle = null }) {
     const [bucket, setBucket] = useState('published');
-    const [items, setItems] = useState([]);
+    /* СТРАНИЦА СПИСКА — своя у каждой корзины и пространства: переключили на
+       «Черновики» — открылась их первая страница, а не третья от
+       «Опубликованных». Пока эффект ниже не переставил состояние, страница уже
+       считается первой — второго запроса за старой страницей не уходит. */
+    const listKey = `${bucket}:${spaceId ?? ''}`;
+    const [paging, setPaging] = useState({ key: listKey, page: 1 });
+    const page = paging.key === listKey ? paging.page : 1;
+    useEffect(() => {
+        setPaging((prev) => (prev.key === listKey ? prev : { key: listKey, page: 1 }));
+    }, [listKey]);
+    /* Список помнит, ДЛЯ ЧЕГО он загружен (корзина и пространство). Чужой не
+       показываем: после переключения на «Архив» на миг встали бы черновики. А
+       свой при листании держим на экране, пока едет следующая страница, — без
+       рывка к «Загружаем» и обратно. */
+    const [list, setList] = useState({ key: '', items: [], total: 0 });
+    const listReady = list.key === listKey;
+    const items = listReady ? list.items : [];
+    const listTopRef = useRef(null);
+    const loadSeq = useRef(0);
     const [access, setAccess] = useState(null);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState('');
@@ -2696,14 +2810,43 @@ export default function WikiNews({ apiBaseUrl, headers, showToast, compose = nul
     const load = useCallback(() => {
         if (!canPublish || bucket === 'mine') { setLoading(false); return Promise.resolve(); }
         setLoading(true);
-        return axios.get(`${apiBaseUrl}/api/news/posts`,
-                         { headers, params: { status: bucket, space_id: spaceId } })
-            .then((r) => { setItems(r.data?.items || []); setError(''); })
-            .catch((e) => { setItems([]); setError(errText(e, 'Не удалось загрузить новости')); })
-            .finally(() => setLoading(false));
-    }, [apiBaseUrl, headers, bucket, canPublish, spaceId]);
+        /* Ответ на старую страницу, пришедший после новой, список не
+           перезаписывает: щёлкнули «2», потом сразу «3» — на экране «3». */
+        const seq = loadSeq.current + 1;
+        loadSeq.current = seq;
+        const key = `${bucket}:${spaceId ?? ''}`;
+        const params = { status: bucket, space_id: spaceId,
+                         limit: NEWS_PAGE_SIZE, offset: (page - 1) * NEWS_PAGE_SIZE };
+        return axios.get(`${apiBaseUrl}/api/news/posts`, { headers, params })
+            .then((r) => {
+                if (seq !== loadSeq.current) return;
+                const rows = r.data?.items || [];
+                const total = Number(r.data?.total) || 0;
+                /* Страница опустела — удалили последнюю новость на ней или
+                   выпустили черновик. Уходим на последнюю непустую, а не
+                   показываем «Черновиков нет» при сотне черновиков. */
+                if (!rows.length && page > 1 && total > 0) {
+                    setPaging({ key, page: Math.ceil(total / NEWS_PAGE_SIZE) });
+                    return;
+                }
+                setList({ key, items: rows, total });
+                setError('');
+            })
+            .catch((e) => {
+                if (seq !== loadSeq.current) return;
+                setList({ key, items: [], total: 0 });
+                setError(errText(e, 'Не удалось загрузить новости'));
+            })
+            .finally(() => { if (seq === loadSeq.current) setLoading(false); });
+    }, [apiBaseUrl, headers, bucket, canPublish, spaceId, page]);
 
     useEffect(() => { load(); }, [load]);
+
+    const listPage = pageOf(listReady ? list.total : 0, page, NEWS_PAGE_SIZE);
+    const goToPage = useCallback((next) => {
+        setPaging({ key: listKey, page: next });
+        listTopRef.current?.scrollIntoView({ block: 'start', behavior: 'smooth' });
+    }, [listKey]);
 
     /* null — ещё не знаем, кто перед нами; false — ответ не пришёл. Различать
        нужно: до ответа вкладка не решает, ленту показывать или управление. */
@@ -2728,6 +2871,62 @@ export default function WikiNews({ apiBaseUrl, headers, showToast, compose = nul
             .then((r) => setFormPost(r.data))
             .catch((e) => toastRef.current?.(errText(e, 'Не удалось открыть новость'), 'error'));
     }, [apiBaseUrl, headers]);
+
+    /* ССЫЛКА НА НОВОСТЬ (?view=wiki&tab=news&news=<id>, просьба владельца
+       15.12.2026: «сделать ссылки на каждую новость»). Номер читаем из адреса
+       один раз — при входе во вкладку — и открываем, когда стало ясно, кто
+       перед нами. Редактору — его же просмотром (периметр редактора). Не из
+       его периметра — значит, возможно, адресована ему самому: тогда её место в
+       ленте «Для меня». Читателю — лентой (NewsFeed: openNewsId). Нет новости
+       ни там, ни там — лента так и скажет. */
+    const [linkedNewsId, setLinkedNewsId] = useState(() => (
+        typeof window === 'undefined' ? 0 : readNewsIdFromSearch(window.location.search)));
+    const [feedNewsId, setFeedNewsId] = useState(0);
+    const linkHeadersRef = useRef(headers);
+    useEffect(() => { linkHeadersRef.current = headers; }, [headers]);
+    const accessKnown = access !== null;
+    useEffect(() => {
+        if (!linkedNewsId || !accessKnown || !canPublish) return undefined;
+        let alive = true;
+        const id = linkedNewsId;
+        axios.get(`${apiBaseUrl}/api/news/posts/${id}`, { headers: linkHeadersRef.current })
+            .then((r) => { if (alive) setViewPost(r.data); })
+            .catch(() => {
+                if (!alive) return;
+                setFeedNewsId(id);
+                setBucket('mine');
+            })
+            .finally(() => { if (alive) setLinkedNewsId(0); });
+        return () => { alive = false; };
+    }, [apiBaseUrl, linkedNewsId, accessKnown, canPublish]);
+
+    /* Открытая новость — в адресной строке: оттуда её копируют, и перезагрузка
+       возвращает к ней же. Пока ссылка из адреса не отработана, адрес не
+       трогаем — иначе первый рендер (окно ещё закрыто) стёр бы номер, ради
+       которого человек и перешёл. Ленту («Для меня» и читательскую) пишет сама
+       лента. */
+    useEffect(() => {
+        if (linkedNewsId || !canPublish || bucket === 'mine') return;
+        syncNewsDeepLink(viewPost?.id || 0);
+    }, [viewPost, linkedNewsId, canPublish, bucket]);
+
+    /* «⋯ → Скопировать ссылку»: тот же адрес, что встаёт в строку при
+       открытии. Буфер обмена недоступен (старый браузер, запрет политики) —
+       показываем адрес, чтобы его скопировали руками. */
+    const copyLink = useCallback((post) => {
+        copyNewsLink(post.id).then((copied) => {
+            if (copied) toastRef.current?.('Ссылка на новость скопирована', 'success');
+            else window.prompt('Ссылка на новость', buildNewsLink(post.id));
+        });
+    }, []);
+
+    /* Переключение корзины рукой — забываем новость, которую ссылка просила
+       открыть в «Для меня»: вернувшись туда, человек не должен получить её
+       окном второй раз. */
+    const changeBucket = useCallback((value) => {
+        setFeedNewsId(0);
+        setBucket(value);
+    }, []);
 
     /* Нажатие на карточку — просмотр. Кнопка или ссылка внутри карточки
        делает своё; меню «⋯» рисуется слоем вне карточки, и его нажатие доходит
@@ -2801,11 +3000,15 @@ export default function WikiNews({ apiBaseUrl, headers, showToast, compose = nul
                 const target = !payload.publish ? 'draft'
                     : state === 'scheduled' ? 'scheduled' : 'published';
                 if (bucket !== target) setBucket(target);
+                /* Новая новость встаёт первой — на первую страницу, где её
+                   видно, а не перечитывать третью, где её нет. */
+                else if (!post?.id && page !== 1) setPaging({ key: listKey, page: 1 });
                 else load();
             })
             .catch((e) => toastRef.current?.(errText(e, 'Не удалось сохранить'), 'error'))
             .finally(() => setSaving(false));
-    }, [apiBaseUrl, headers, formPost, bucket, load, closeCompose, spaceId, offerArticles]);
+    }, [apiBaseUrl, headers, formPost, bucket, load, closeCompose, spaceId, offerArticles,
+        page, listKey]);
 
     const act = useCallback((post, action) => {
         /* Удаление выпускавшейся новости спрашивают вслух: вместе с ней
@@ -2892,19 +3095,22 @@ export default function WikiNews({ apiBaseUrl, headers, showToast, compose = nul
        предназначены» (решение владельца 17.09.2026). Без сегментов и кнопок:
        управлять читателю нечем. */
     if (!canPublish) {
-        return <NewsFeed apiBaseUrl={apiBaseUrl} headers={headers} spaceId={spaceId} />;
+        return (
+            <NewsFeed apiBaseUrl={apiBaseUrl} headers={headers} spaceId={spaceId}
+                      openNewsId={linkedNewsId} />
+        );
     }
 
     return (
         <div className="space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-3">
+            <div ref={listTopRef} className="flex scroll-mt-3 flex-wrap items-center justify-between gap-3">
                 {/* Четыре сегмента на телефоне шире экрана — переключатель
                     прокручивается пальцем, а не вылезает за край. */}
                 <div className="max-w-full overflow-x-auto scrollbar-hide">
                     <IosSegmented
                         value={bucket}
                         options={BUCKETS}
-                        onChange={setBucket}
+                        onChange={changeBucket}
                     />
                 </div>
                 <button type="button" className={iosBtnPrimary} onClick={() => openForm(null)}>
@@ -2914,18 +3120,19 @@ export default function WikiNews({ apiBaseUrl, headers, showToast, compose = nul
             </div>
 
             {bucket === 'mine' && (
-                <NewsFeed apiBaseUrl={apiBaseUrl} headers={headers} spaceId={spaceId} />
+                <NewsFeed apiBaseUrl={apiBaseUrl} headers={headers} spaceId={spaceId}
+                          openNewsId={feedNewsId} />
             )}
 
             {bucket !== 'mine' && error && <p className="text-[13px] text-rose-600">{error}</p>}
 
-            {bucket !== 'mine' && loading && (
+            {bucket !== 'mine' && loading && !listReady && (
                 <p className="py-10 text-center text-[13px] text-slate-400">
                     <Loader2 className="mr-1.5 inline h-4 w-4 animate-spin" />Загружаем
                 </p>
             )}
 
-            {bucket !== 'mine' && !loading && items.length === 0 && (
+            {bucket !== 'mine' && listReady && !loading && items.length === 0 && (
                 <div className={`${iosCard} px-6 py-10 text-center`}>
                     <p className="text-[14px] text-slate-900">
                         {bucket === 'published' ? 'Опубликованных новостей нет'
@@ -2938,7 +3145,11 @@ export default function WikiNews({ apiBaseUrl, headers, showToast, compose = nul
                 </div>
             )}
 
-            {bucket !== 'mine' && !loading && items.map((post) => (
+            {/* Пока едет следующая страница, нынешняя остаётся на месте
+                бледной и не нажимается: список не прыгает к «Загружаем» и
+                обратно, а нажать на новость, которой через миг не будет,
+                нельзя. */}
+            {bucket !== 'mine' && listReady && items.map((post) => (
                 /* Нажатие на карточку открывает саму новость (просьба владельца
                    03.12.2026), а не только «⋯ → Изменить». Кнопки внутри —
                    «Прочитали», «⋯», подтверждение снятия — делают своё. С
@@ -2947,17 +3158,27 @@ export default function WikiNews({ apiBaseUrl, headers, showToast, compose = nul
                     key={post.id}
                     onClick={(event) => openView(event, post)}
                     className={`${iosCard} flex items-start gap-3 px-4 py-3.5 ${takingDown === post.id
-                        ? '' : 'cursor-pointer transition-colors hover:bg-slate-50/70'}`}
+                        ? '' : 'cursor-pointer transition-colors hover:bg-slate-50/70'}${loading
+                        ? ' pointer-events-none opacity-60' : ''}`}
                 >
                     <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-2">
-                            <button
-                                type="button"
-                                onClick={() => setViewPost(post)}
+                            {/* Заголовок — ССЫЛКА на новость (просьба владельца
+                                15.12.2026): обычный щелчок открывает её окном
+                                здесь же, Ctrl/⌘-щелчок — в новой вкладке, а
+                                «Копировать адрес ссылки» в меню браузера даёт
+                                адрес, который можно прислать в чат. */}
+                            <a
+                                href={buildNewsLink(post.id) || undefined}
+                                onClick={(event) => {
+                                    if (!isPlainClick(event)) return;
+                                    event.preventDefault();
+                                    setViewPost(post);
+                                }}
                                 className="rounded-md text-left text-[15px] font-medium text-slate-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/40"
                             >
                                 {post.title}
-                            </button>
+                            </a>
                             {/* Плашка только у того, что не опубликовано:
                                 «опубликована» и так видно по вкладке, а метка
                                 на каждой строке была бы шумом. */}
@@ -2993,6 +3214,25 @@ export default function WikiNews({ apiBaseUrl, headers, showToast, compose = nul
                             {[post.author_name, post.author_department, postMoment(post)]
                                 .filter(Boolean).join(' · ')}
                         </p>
+                        {/* КОМУ ДОСТУПНА СЕЙЧАС — пометка редактору (просьба
+                            владельца 15.12.2026): отделы и сколько в каждом
+                            человек. Только у опубликованной: черновик и
+                            запланированная ещё никому не доступны, снятая — уже
+                            нет. Никого не осталось (адресат уволен, группа
+                            расформирована) — янтарём: объявление висит впустую.
+                            Нет поля в ответе — сервер старше сайта (сайт
+                            выкладывается раньше сервера), пометку не рисуем. */}
+                        {post.status === 'published' && Array.isArray(post.audience_departments) && (
+                            post.audience_count > 0 ? (
+                                <p className="mt-1 text-[12px] leading-snug text-slate-500">
+                                    Доступна: <span className="tabular-nums">
+                                        {availabilityText(post.audience_departments)}
+                                    </span>
+                                </p>
+                            ) : (
+                                <p className="mt-1 text-[12px] text-amber-700">Сейчас никому не доступна</p>
+                            )
+                        )}
                         {/* Журнал — и у СНЯТОЙ новости (ТЗ #300, п.16: «публикация
                             сохраняется в истории»). Раньше кнопка пропадала вместе
                             с показом, и у ошибочного объявления, которое как раз
@@ -3092,6 +3332,13 @@ export default function WikiNews({ apiBaseUrl, headers, showToast, compose = nul
                                 ? [{ key: 'report', label: 'Кто прочитал',
                                      onSelect: () => setReportPost(post) }]
                                 : []),
+                            /* Ссылку — у той, что на показе: по ней новость
+                               откроют сотрудники. У черновика и снятой их
+                               ссылка привела бы к «Новость не найдена». */
+                            ...(post.status === 'published'
+                                ? [{ key: 'link', label: 'Скопировать ссылку',
+                                     onSelect: () => copyLink(post) }]
+                                : []),
                             ...(post.can_edit && post.status !== 'published'
                                 ? [{ key: 'delete', label: 'Удалить', danger: true,
                                      separatorBefore: true,
@@ -3102,6 +3349,20 @@ export default function WikiNews({ apiBaseUrl, headers, showToast, compose = nul
                     })()}
                 </div>
             ))}
+
+            {/* Страницы — по двадцать новостей (просьба владельца 15.12.2026).
+                Одна страница — переключателя нет (IosPager прячется сам). */}
+            {bucket !== 'mine' && listReady && (
+                <IosPager
+                    page={listPage.page}
+                    pageCount={listPage.pageCount}
+                    total={listPage.total}
+                    from={listPage.from}
+                    to={listPage.to}
+                    onPage={goToPage}
+                    unit="новости"
+                />
+            )}
 
             <NewsForm
                 open={formPost !== undefined}

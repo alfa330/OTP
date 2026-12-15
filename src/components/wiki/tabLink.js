@@ -24,6 +24,12 @@ export const WIKI_VIEW = 'wiki';
 export const APP_VIEW_QUERY_PARAM = 'view';
 export const WIKI_TAB_QUERY_PARAM = 'tab';
 export const WIKI_SPACE_QUERY_PARAM = 'space';
+/* Открытая новость во вкладке «Новости» (newsLink.js, просьба владельца
+   15.12.2026: «ссылки на каждую новость»). Метка живёт только вместе с этой
+   вкладкой: на любой другой ей не на что указывать, и syncWikiTabLink её
+   снимает. */
+export const WIKI_NEWS_TAB = 'news';
+export const WIKI_NEWS_QUERY_PARAM = 'news';
 
 /* Ключи вкладок раздела. Набор ЗАКРЫТЫЙ: из адреса приезжает что угодно, и
  * «tab=<script>» не должен доходить до состояния раздела. Что список совпадает
@@ -66,6 +72,10 @@ const applyWikiMarks = (url, tab, spaceId) => {
     const space = normalizeWikiSpaceId(spaceId);
     if (space) url.searchParams.set(WIKI_SPACE_QUERY_PARAM, String(space));
     else url.searchParams.delete(WIKI_SPACE_QUERY_PARAM);
+    /* Номер новости — только на вкладке «Новости»: ушли на «Офисы» — метка
+       снята, иначе адрес «Офисов» нёс бы чужую новость, а возврат на
+       «Новости» открывал бы её заново. */
+    if (key !== WIKI_NEWS_TAB) url.searchParams.delete(WIKI_NEWS_QUERY_PARAM);
     return url;
 };
 

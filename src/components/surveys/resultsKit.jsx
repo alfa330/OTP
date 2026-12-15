@@ -308,7 +308,15 @@ export const AttemptReview = ({ questions = [], getAnswer, isTest = false, selfV
  * Сводка над результатами: до неё, чтобы понять «как прошло», приходилось
  * складывать числа глазами. Четыре плитки, у каждой подпись и число; hint —
  * маленькая строка под числом (доля, «из скольких»), когда без неё число
- * читается неоднозначно. */
+ * читается неоднозначно.
+ *
+ * Плитка с onSelect — кнопка-фильтр: нажатие показывает под плитками ровно
+ * тех людей, кого она считает (просьба владельца 15.12.2026 про результаты
+ * новости: «нажатие на „Ознакомились“ сделать кликабельным, и чтобы они
+ * отображались»). Выбранная — мягкой голубой заливкой с галочкой, как отметки
+ * выбора по всему порталу: чёрная плашка читалась бы кнопкой-действием.
+ * Повторное нажатие снимает выбор. Плитки без onSelect («Попыток», доля) —
+ * просто числа, как раньше; «Опросы» передают только такие. */
 export const StatTiles = ({ tiles = [] }) => {
     const shown = tiles.filter(Boolean);
     // Три плитки — три колонки: пустая четвёртая ячейка читалась бы как
@@ -317,21 +325,47 @@ export const StatTiles = ({ tiles = [] }) => {
     const columns = shown.length === 3 ? 'sm:grid-cols-3' : 'sm:grid-cols-4';
     return (
     <div className={`grid grid-cols-2 gap-2 ${columns}`}>
-        {shown.map((tile) => (
-            <div key={tile.key} className="rounded-2xl bg-white px-3.5 py-3 ring-1 ring-slate-200/70">
-                <div className="text-[10.5px] font-semibold uppercase tracking-wider text-slate-400">
-                    {tile.label}
-                </div>
-                <div className="mt-1 flex items-baseline gap-1.5">
-                    <span className={`text-[19px] font-semibold tabular-nums leading-none ${tile.tone || 'text-slate-900'}`}>
-                        {tile.value}
-                    </span>
-                    {tile.hint && (
-                        <span className="text-[11.5px] tabular-nums text-slate-400">{tile.hint}</span>
-                    )}
-                </div>
-            </div>
-        ))}
+        {shown.map((tile) => {
+            const active = !!tile.onSelect && !!tile.active;
+            const body = (
+                <>
+                    <div className={`flex items-center justify-between gap-1 text-[10.5px] font-semibold uppercase tracking-wider ${
+                        active ? 'text-blue-600' : 'text-slate-400'}`}>
+                        <span className="truncate">{tile.label}</span>
+                        {active && <FaIcon className="fas fa-check shrink-0 text-[10px]" />}
+                    </div>
+                    <div className="mt-1 flex items-baseline gap-1.5">
+                        <span className={`text-[19px] font-semibold tabular-nums leading-none ${
+                            active ? 'text-blue-700' : (tile.tone || 'text-slate-900')}`}>
+                            {tile.value}
+                        </span>
+                        {tile.hint && (
+                            <span className="text-[11.5px] tabular-nums text-slate-400">{tile.hint}</span>
+                        )}
+                    </div>
+                </>
+            );
+            if (!tile.onSelect) {
+                return (
+                    <div key={tile.key} className="rounded-2xl bg-white px-3.5 py-3 ring-1 ring-slate-200/70">
+                        {body}
+                    </div>
+                );
+            }
+            return (
+                <button
+                    key={tile.key}
+                    type="button"
+                    aria-pressed={active}
+                    title={tile.title || undefined}
+                    onClick={() => tile.onSelect(tile.key)}
+                    className={`rounded-2xl px-3.5 py-3 text-left ring-1 transition active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/40 ${
+                        active ? 'bg-blue-50 ring-blue-200' : 'bg-white ring-slate-200/70 hover:bg-slate-50'}`}
+                >
+                    {body}
+                </button>
+            );
+        })}
     </div>
     );
 };

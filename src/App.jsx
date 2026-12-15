@@ -199,7 +199,7 @@ import { startFileDownload } from './utils/fileDownload';
 import { hoursScreenModelCode } from './utils/hoursScreenModel';
 import { WIKI_ARTICLE_QUERY_PARAM, WIKI_HEADING_QUERY_PARAM, readArticleSlugFromSearch } from './components/wiki/articleLink';
 import {
-    WIKI_SPACE_QUERY_PARAM, WIKI_TAB_QUERY_PARAM, readWikiTabFromSearch,
+    WIKI_NEWS_QUERY_PARAM, WIKI_SPACE_QUERY_PARAM, WIKI_TAB_QUERY_PARAM, readWikiTabFromSearch,
 } from './components/wiki/tabLink';
 /* Из модуля адреса, а не из самого раздела: WazzupChatsView грузится lazy, и
    импорт компонента ради двух функций утащил бы его в основной бандл. */
@@ -3711,6 +3711,8 @@ const buildAppViewUrl = (nextView) => {
                по пункту меню открыл бы новую вкладку с чужой меткой. */
             url.searchParams.delete(WIKI_TAB_QUERY_PARAM);
             url.searchParams.delete(WIKI_SPACE_QUERY_PARAM);
+            // Открытая новость вкладки «Новости» (newsLink.js) — тоже метка вики.
+            url.searchParams.delete(WIKI_NEWS_QUERY_PARAM);
         }
         /* Та же история с меткой чата Wazzup: без снятия Ctrl-клик по любому
            пункту меню унёс бы чужой chat= в новую вкладку. */
@@ -3793,6 +3795,9 @@ const syncAppViewWithUrl = (nextView) => {
             // него она уже не видит — снимаем здесь.
             url.searchParams.delete(WIKI_TAB_QUERY_PARAM);
             url.searchParams.delete(WIKI_SPACE_QUERY_PARAM);
+            // И открытую новость (newsLink.js): её снимает вкладка «Новости»,
+            // а уход из вики она уже не видит.
+            url.searchParams.delete(WIKI_NEWS_QUERY_PARAM);
         }
         /* Метку чата — так же (chatLink.js). Условие обязано быть именно
            «не wazzup_chats»: снятие без него стёрло бы диплинк сразу после
