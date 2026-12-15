@@ -554,6 +554,16 @@ try:
 except Exception:
     logging.exception("Раздел «Жалобы»: обработчики бота НЕ подключены")
 
+# ── Команды бота «Отказы ИИ Syntony» (IC-381) ───────────────────────────────
+# /otkazy_subscribe привязывает группу, /otkazy отдаёт таблицу за период — только супер-админу.
+# Со state='*' и раньше личных сценариев: посреди диалога бота команда иначе ушла бы ему.
+try:
+    from syntony_alerts import bot as syntony_alerts_bot  # noqa: E402
+
+    syntony_alerts_bot.register(dp, db, types, lambda role: _is_super_admin_role(role))
+except Exception:
+    logging.exception("Отказы ИИ Syntony: команды бота НЕ подключены")
+
 # ── Обработчик бота для «Карточки клиента» (задача #335) ────────────────────
 # Третьим в той же цепочке и по той же причине: ответ реплаем на запрос оператора в
 # группе другого отдела должен лечь в переписку запроса, а не уйти в личные сценарии
@@ -46479,6 +46489,12 @@ BOT_HELP_SECTIONS = (
         ('/chats_subscribe', 'присылать отчёт в этот чат каждый час'),
         ('/chats_unsubscribe', 'перестать присылать'),
     )),
+    ('otkazy', 'Отказы ИИ Syntony', (
+        ('/otkazy', 'таблица: кого ИИ сегодня не зарегистрировал'),
+        ('/otkazy 01.12 14.12', 'за период; /otkazy 14.12 — за день'),
+        ('/otkazy_subscribe', 'в группе: сразу присылать такие чаты сюда'),
+        ('/otkazy_unsubscribe', 'в группе: перестать присылать'),
+    )),
     ('report', 'Опоздания', (
         ('/report', 'Excel по опозданиям за сегодня'),
         ('/report 2026-08-01 2026-08-20', 'за период'),
@@ -46505,6 +46521,7 @@ def _bot_help_flags(user, is_private, group_late_chat):
         flags['obzvon'] = _front_office_calls_access_allowed(user)
         flags['obzvon_manage'] = _front_office_calls_manage_allowed(user)
         flags['chats'] = _chat_hourly_access_allowed(user)
+        flags['otkazy'] = _is_super_admin_role(user[3])
     return flags
 
 
@@ -58075,6 +58092,24 @@ try:
 except Exception:
     logging.exception("Чаты Syntony: Blueprint НЕ подключён")
 
+# ── Отказы ИИ Syntony: сразу в группу Telegram (IC-381, 15.12.2026) ──
+# Водитель хотел зарегистрироваться, а ИИ отказал, не смог, передал чат оператору или не ответил —
+# уведомление в группы, которые супер-админ привязал командой /otkazy_subscribe (syntony_alerts/).
+# Слушатель нужен каждой роли, что пишет переписку: вебхук — api, сторож API — фоновые. Поток есть
+# и в api (уведомление уходит за секунды), и в worker: он досылает и ищет молчание ИИ.
+_syntony_alerts_kick = None
+try:
+    from syntony_alerts import service as syntony_alerts  # noqa: E402
+    from syntony_chats import store as syntony_chats_store  # noqa: E402
+
+    if syntony_alerts.is_enabled():
+        syntony_chats_store.set_listener(syntony_alerts.capture)
+        _syntony_alerts_kick = syntony_alerts.kick
+        if ROLE_RUNS_BACKGROUND and syntony_alerts.start_worker(db, watch=ROLE_RUNS_BOT):
+            logging.info("Отказы ИИ Syntony: отбивка в группу включена")
+except Exception:
+    logging.exception("Отказы ИИ Syntony: отбивка НЕ включена")
+
 # ── Чаты Syntony: вебхуки чатов сети (документ Syntony «API истории чатов и вебхуки чатов») ──
 # Syntony шлёт каждое новое сообщение и каждую смену статуса доставки на
 # https://api.icorehub.kz/api/syntony/chats/webhook; подпись — HMAC секретом из окружения
@@ -58082,7 +58117,7 @@ except Exception:
 try:
     from syntony_chats.routes import build_syntony_chats_blueprint  # noqa: E402
 
-    app.register_blueprint(build_syntony_chats_blueprint(db=db))
+    app.register_blueprint(build_syntony_chats_blueprint(db=db, on_message=_syntony_alerts_kick))
     logging.info("Чаты Syntony: приёмник вебхуков подключён на /api/syntony/chats/webhook")
 except Exception:
     logging.exception("Чаты Syntony: приёмник вебхуков НЕ подключён")

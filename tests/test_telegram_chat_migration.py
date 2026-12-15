@@ -361,13 +361,14 @@ class DatabaseMigrationTests(unittest.TestCase):
         return Db(), cursor
 
     def test_everything_the_portal_knows_about_the_chat_moves_in_one_transaction(self):
-        #            отбивки: убрано, перенесено | лиды | чаты по часам | обзвон | реестр
-        db, cursor = self._db([0, 1, 0, 0, 0, 1, 1, 0, 1, 0])
+        # отбивки: убрано, перенесено | лиды | чаты по часам | обзвон | отказы ИИ: группа | её очередь | реестр
+        db, cursor = self._db([0, 1, 0, 0, 0, 1, 1, 0, 0, 1, 0, 3, 1, 0])
         moved = db.migrate_telegram_chat_id(str(OLD), str(NEW))
         self.assertEqual(moved, {'szov_wallboard_broadcast_chats': 1, 'chat_hourly_subscriptions': 1,
-                                 'front_office_call_subscriptions': 1, 'it_ticket_channels': 1})
+                                 'front_office_call_subscriptions': 1, 'syntony_ai_alert_chats': 1,
+                                 'syntony_ai_alert_deliveries': 3, 'it_ticket_channels': 1})
         tables = [sql.split(' WHERE ')[0] for sql, _params in cursor.executed]
-        self.assertEqual(len(cursor.executed), 10)
+        self.assertEqual(len(cursor.executed), 14)
         self.assertTrue(tables[0].startswith('DELETE FROM szov_wallboard_broadcast_chats AS stale USING'))
         self.assertEqual(tables[1], 'UPDATE szov_wallboard_broadcast_chats SET chat_id = %s')
         for index, table in enumerate(('amo_lead_subscriptions', 'chat_hourly_subscriptions',
@@ -382,17 +383,24 @@ class DatabaseMigrationTests(unittest.TestCase):
             self.assertEqual(update_params, (str(NEW), str(OLD)))
         self.assertEqual(cursor.executed[0][1], (OLD, NEW))
         self.assertEqual(cursor.executed[1][1], (NEW, OLD))
+        # Отказы ИИ Syntony: привязанная группа и то, что ей ещё не ушло. Одно и то же уведомление
+        # под обоими id не задваивается — сверяется и сам случай.
+        self.assertEqual(cursor.executed[9], ('UPDATE syntony_ai_alert_chats SET chat_id = %s WHERE chat_id = %s',
+                                              (NEW, OLD)))
+        self.assertIn('AND fresh.alert_id = stale.alert_id', cursor.executed[10][0])
+        self.assertEqual(cursor.executed[11], (
+            'UPDATE syntony_ai_alert_deliveries SET chat_id = %s WHERE chat_id = %s', (NEW, OLD)))
         # Реестр чатов бота: при двух строках старая выключается, а не удаляется — на неё
         # ссылаются отправленные IT-заявки.
-        self.assertIn('SET is_active = FALSE', cursor.executed[8][0])
-        self.assertNotIn('DELETE', cursor.executed[8][0])
-        self.assertIn("SET chat_id = %s, chat_type = 'supergroup'", cursor.executed[9][0])
-        self.assertIn('NOT EXISTS (SELECT 1 FROM it_ticket_channels WHERE chat_id = %s)', cursor.executed[9][0])
+        self.assertIn('SET is_active = FALSE', cursor.executed[12][0])
+        self.assertNotIn('DELETE', cursor.executed[12][0])
+        self.assertIn("SET chat_id = %s, chat_type = 'supergroup'", cursor.executed[13][0])
+        self.assertIn('NOT EXISTS (SELECT 1 FROM it_ticket_channels WHERE chat_id = %s)', cursor.executed[13][0])
 
     def test_unknown_chat_and_same_id_change_nothing(self):
         db, cursor = self._db([])
         self.assertEqual(db.migrate_telegram_chat_id(OLD, NEW), {})
-        self.assertEqual(len(cursor.executed), 10)
+        self.assertEqual(len(cursor.executed), 14)
         db, cursor = self._db([])
         self.assertEqual(db.migrate_telegram_chat_id(NEW, NEW), {})
         self.assertEqual(cursor.executed, [])

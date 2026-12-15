@@ -499,7 +499,7 @@ def test_repeated_refusals_are_logged_once(calls, caplog):
 def test_wiring_in_the_monolith_and_the_schema():
     monolith = (ROOT / 'bot_schedule2.py').read_text(encoding='utf-8')
     schema_src = (ROOT / 'db' / 'schema.py').read_text(encoding='utf-8')
-    assert 'app.register_blueprint(build_syntony_chats_blueprint(db=db))' in monolith
+    assert 'app.register_blueprint(build_syntony_chats_blueprint(db=db, on_message=_syntony_alerts_kick))' in monolith
     assert 'self._init_syntony_chats_schema_tx(cursor)' in schema_src
     method = schema_src[schema_src.index('def _init_syntony_chats_schema_tx(self, cursor):'):]
     method = method[:method.index('\n    def ')]

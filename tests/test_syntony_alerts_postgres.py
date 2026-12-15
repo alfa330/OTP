@@ -1,0 +1,556 @@
+# -*- coding: utf-8 -*-
+"""Отказы ИИ Syntony (IC-381) на настоящем Postgres: подписанный вебхук чатов → случай → разбор →
+сообщение в привязанную группу. Telegram и расшифровка голосового — подставные.
+
+    SYNTONY_CHATS_TEST_PORT=55433 PGPASSWORD=… python -m pytest tests/test_syntony_alerts_postgres.py
+"""
+
+import json
+import sys
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+from flask import Flask
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from syntony_alerts import phrases, rules, schema, service, store  # noqa: E402
+from syntony_chats import routes, rules as chat_rules, store as chat_store, sync  # noqa: E402
+from test_syntony_alerts import ASKS_TO_REGISTER, N, Post, token  # noqa: E402,F401
+from test_syntony_chats import SECRET, body_of, signed  # noqa: E402
+from test_szov_chat_syntony_postgres import PORT, api_conversation, api_message, db  # noqa: E402,F401
+
+pytestmark = pytest.mark.skipif(not PORT, reason='needs local PostgreSQL (SYNTONY_CHATS_TEST_PORT)')
+
+GROUP, OTHER = -100500, -100600
+PHONE = '77005550202'
+REDIRECT = 'Регистрацию в этом чате не оформляем. Позвоните по номеру %s — там оформят по документам.' % N
+TO_MANAGER = 'Передаю ваши данные менеджеру, он напишет здесь.'
+TO_SPECIALIST = 'Передаю ваш вопрос специалисту — он ответит здесь, в чате.'
+
+
+def ago(**delta):
+    return datetime.now(timezone.utc) - timedelta(**delta)
+
+
+def iso(moment):
+    return moment.astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
+
+
+class Net:
+    """Стенд: таблицы, слушатель переписки, ручка вебхука и «Telegram»."""
+
+    def __init__(self, db):
+        self.db, self.kicks, self._number = db, [], 0
+        app = Flask('syntony-alerts-test')
+        app.register_blueprint(routes.build_syntony_chats_blueprint(
+            db=db, environ={chat_rules.ENV_SECRET: SECRET}, on_message=lambda: self.kicks.append(1)))
+        self.client = app.test_client()
+
+    def hook(self, cid, who, text, at=None, *, kind='text', handoff=None, assigned='ai', mid=None):
+        """Сообщение диалога вебхуком Syntony — как на проде: подпись, снимок диалога, сообщение."""
+        at = at or ago(seconds=1)
+        self._number += 1
+        message = api_message(mid or 'm-%d' % self._number, cid, iso(at),
+                              direction='inbound' if who == 'contact' else 'outbound', sender=who)
+        message.update(text=text, contentType=kind)
+        conversation = api_conversation(cid, iso(at), handoff=handoff, phone=PHONE)
+        conversation.update(assignedTo={'kind': assigned} if assigned else None, lastMessageAt=iso(at),
+                            lastInboundAt=iso(at) if who == 'contact' else iso(at - timedelta(minutes=1)))
+        conversation['contact']['name'] = 'Тестовый Водитель'
+        body = body_of({'event': 'message.created', 'eventId': 'evt-%d' % self._number, 'occurredAt': iso(at),
+                        'webhookId': 'w', 'data': {'message': message, 'conversation': conversation}})
+        answer = self.client.post('/api/syntony/chats/webhook', data=body, headers=signed(body, ts=int(time.time())))
+        assert answer.status_code == 200, answer.data
+        return message['id']
+
+    def bind(self, chat_id=GROUP, kinds=None):
+        with self.db._get_cursor() as cur:
+            store.add_chat(cur, chat_id, 'Отказы ИИ', 1)
+            for kind in set(rules.KINDS) - set(kinds or rules.KINDS):
+                store.toggle_kind(cur, chat_id, kind)
+
+    def work(self, *answers, recognize=lambda message_id: None, chores=None):
+        post = Post(*answers)
+        service.run_once(self.db, chores=chores, post=post, recognize=recognize)
+        return post.sent
+
+    def rows(self, sql='SELECT kind, detail, topic, state FROM syntony_ai_alerts ORDER BY id', *params):
+        with self.db._get_cursor() as cur:
+            cur.execute(sql, params)
+            return cur.fetchall()
+
+    def due_now(self):
+        """Подвинуть отложенные отправки на «сейчас»."""
+        with self.db._get_cursor() as cur:
+            cur.execute("UPDATE syntony_ai_alert_deliveries SET next_attempt_at = now() "
+                        "WHERE sent_at IS NULL AND next_attempt_at IS NOT NULL")
+
+
+@pytest.fixture()
+def net(db):  # noqa: F811
+    with db._get_cursor() as cur:
+        schema.init_syntony_alerts_schema(cur)
+        schema.init_syntony_alerts_schema(cur)          # второй старт приложения — без ошибок
+    service._silent_seen.clear()
+    service._logged.clear()
+    chat_store.set_listener(service.capture)
+    try:
+        yield Net(db)
+    finally:
+        chat_store.set_listener(None)
+
+
+# ── От вебхука до группы ──────────────────────────────────────────────────────
+
+def test_refusal_goes_to_the_bound_group_at_once(net):
+    net.bind()
+    net.hook('c-1', 'contact', 'Хочу зарегистрировать')
+    assert net.work() == [], 'просьба водителя сама по себе — не случай'
+    net.hook('c-1', 'ai', REDIRECT)
+    assert len(net.kicks) == 2, 'поток будит каждое записанное сообщение'
+    sent = net.work()
+    assert [item['chat_id'] for item in sent] == [GROUP]
+    text = sent[0]['text']
+    assert text.startswith('<b>ИИ отказался регистрировать</b> — отправил звонить по номеру\nРегистрация · Ноль такси')
+    assert 'Водитель: +7 700 555 02 02, Тестовый Водитель' in text
+    assert 'Писал: «Хочу зарегистрировать»' in text and 'Ответ ИИ: «Регистрацию в этом чате' in text
+    assert '<a href="https://app.syntony.kz/ru/chats/c-1">Открыть чат в Syntony</a>' in text
+    assert net.work() == [], 'второй раз не шлём'
+
+
+def test_the_same_event_twice_is_one_case(net):
+    net.bind()
+    for _ in range(2):
+        net.hook('c-1', 'ai', REDIRECT, mid='m-same')
+    assert len(net.work()) == 1 and len(net.rows()) == 1
+
+
+def test_status_that_came_before_the_message_does_not_hide_it(net):
+    """«Доставлено» бывает раньше самого сообщения: строка уже есть, содержимое пришло вторым."""
+    net.bind()
+    with net.db._get_cursor() as cur:
+        chat_store.apply_message_status(cur, {'messageId': 'm-early', 'conversationId': 'c-1', 'status': 'delivered'}, ago())
+    net.hook('c-1', 'ai', REDIRECT, mid='m-early')
+    assert len(net.work()) == 1
+
+
+def test_one_chat_is_one_message_and_another_kind_is_its_own(net):
+    net.bind()
+    net.hook('c-1', 'ai', REDIRECT, ago(minutes=9))
+    net.hook('c-1', 'ai', 'Бұл чатта тіркеу жүргізілмейді.', ago(minutes=5))
+    net.hook('c-1', 'ai', TO_MANAGER, ago(minutes=1))
+    texts = [item['text'].split('</b>')[0] for item in net.work()]
+    assert texts == ['<b>ИИ отказался регистрировать', '<b>ИИ передал чат оператору']
+    assert [row[3] for row in net.rows()] == ['alert', 'repeat', 'alert']
+    assert net.rows("SELECT repeats FROM syntony_ai_alerts WHERE state = 'alert' ORDER BY id") == [(1,), (0,)]
+
+
+def test_the_wave_is_numbered(net):
+    net.bind()
+    for number in range(3):
+        net.hook('c-%d' % number, 'ai', REDIRECT, ago(seconds=30 - number))
+    sent = [item['text'] for item in net.work()]
+    assert 'за сегодня' not in sent[0]
+    # Сутки Алматы могли смениться между ago() и проверкой — сверяем с тем, что посчитала база.
+    if rules.local(ago(seconds=40)).date() == rules.local(ago()).date():
+        assert '3-й такой чат за сегодня' in sent[2]
+
+
+def test_handoff_about_registration_is_sent_and_about_documents_is_not(net):
+    net.bind()
+    net.hook('c-docs', 'contact', 'Не могу подписать документы')
+    net.hook('c-docs', 'ai', TO_SPECIALIST)
+    net.hook('c-reg', 'contact', 'Тіркеп беріңізші')
+    net.hook('c-reg', 'ai', TO_SPECIALIST)
+    sent = net.work()
+    assert len(sent) == 1 and 'Писал: «Тіркеп беріңізші»' in sent[0]['text']
+    assert [row[2:] for row in net.rows()] == [(None, 'skipped'), ('registration', 'alert')]
+
+
+def test_handoff_from_the_snapshot_brings_the_reason_and_the_summary(net):
+    net.bind()
+    at = ago(seconds=20)
+    handoff = {'requestedAt': iso(at), 'resolvedAt': None, 'reason': 'low_confidence', 'source': 'ai_initiated',
+               'summary': 'Водитель хочет зарегистрироваться заново на грузовой'}
+    net.hook('c-1', 'ai', TO_MANAGER, at, handoff=handoff)
+    # Тот же снимок приходит и со следующими сообщениями — случай один.
+    net.hook('c-1', 'contact', 'Жду', handoff=handoff)
+    sent = net.work()
+    assert len(sent) == 1
+    assert sent[0]['text'].startswith('<b>ИИ передал чат оператору</b> — ИИ не уверен в ответе\n'
+                                      'Перерегистрация · Ноль такси')
+    assert 'Кратко от ИИ: Водитель хочет зарегистрироваться заново на грузовой' in sent[0]['text']
+    assert sorted(row[3] for row in net.rows()) == ['alert', 'repeat']
+
+
+def test_handoff_of_the_same_second_keeps_its_summary(net):
+    """Вопрос водителя и ответ ИИ пришли с одним временем события: снимок второго не новее первого
+    и в таблицу диалогов не пишется, а причина передачи всё равно доходит."""
+    net.bind()
+    at = ago(seconds=5)
+    net.hook('c-1', 'contact', 'Хочу зарегистрироваться', at)
+    net.hook('c-1', 'ai', TO_SPECIALIST, at, handoff={'requestedAt': iso(at), 'reason': 'crm_action_required',
+                                                      'summary': 'Просит зарегистрировать курьером'})
+    assert net.rows('SELECT handoff FROM syntony_chat_conversations') == [(None,)]
+    sent = net.work()
+    assert len(sent) == 1 and 'нужно действие в системе' in sent[0]['text']
+    assert 'Кратко от ИИ: Просит зарегистрировать курьером' in sent[0]['text']
+
+
+def test_summary_that_came_late_is_added_to_the_table(net):
+    at = ago(minutes=2)
+    net.hook('c-1', 'ai', TO_MANAGER, at)
+    net.work()
+    net.hook('c-1', 'contact', 'Жду', handoff={'requestedAt': iso(at), 'reason': 'finance_question',
+                                               'summary': 'Хочет пройти регистрацию'})
+    net.work()
+    assert net.rows("SELECT summary, reason FROM syntony_ai_alerts WHERE state = 'alert'") == [
+        ('Хочет пройти регистрацию', 'вопрос по деньгам')]
+
+
+def test_unreached_manager_is_sent_even_when_it_is_not_about_registration(net):
+    net.bind()
+    net.hook('c-1', 'contact', 'Почему удержали социальные платежи?')
+    net.hook('c-1', 'ai', 'Связаться с менеджером сейчас не удалось, попробую ещё раз.')
+    text = net.work()[0]['text']
+    assert text.startswith('<b>ИИ не смог оформить</b> — не дозвался менеджера, чат никому не передан\nДругой вопрос')
+
+
+def test_groups_get_only_the_kinds_they_asked_for(net):
+    net.bind(GROUP, kinds=[rules.KIND_REFUSAL])
+    net.bind(OTHER, kinds=[rules.KIND_HANDOFF])
+    net.hook('c-1', 'ai', REDIRECT)
+    net.hook('c-2', 'ai', TO_MANAGER)
+    assert [(item['chat_id'], 'отказался' in item['text']) for item in net.work()] == [(GROUP, True), (OTHER, False)]
+
+
+def test_without_groups_cases_pile_up_in_the_table_and_do_not_flood_a_new_group(net):
+    net.hook('c-1', 'ai', REDIRECT)
+    assert net.work() == []
+    net.bind()
+    assert net.work() == []
+    with net.db._get_cursor() as cur:
+        assert [item['conversation_id'] for item in store.load_report(cur, ago(days=1), ago(days=-1))] == ['c-1']
+
+
+def test_old_cases_are_kept_but_not_sent(net):
+    net.bind()
+    net.hook('c-1', 'ai', REDIRECT, ago(hours=4))
+    assert net.work() == [] and net.rows() == [('refusal', 'redirected', 'registration', 'alert')]
+
+
+def test_api_sync_reports_the_same_way_as_the_webhook(net):
+    """Вебхук молчал — сообщение принёс сторож API."""
+    net.bind()
+    moment = ago(minutes=3)
+    conversation = dict(api_conversation('c-api', iso(moment), phone=PHONE), assignedTo={'kind': 'ai'})
+    sync.write_conversations(net.db, [conversation], ago())
+    message = dict(api_message('m-api', 'c-api', iso(moment), direction='outbound', sender='ai'), text=REDIRECT)
+    sync.write_messages(net.db, [message], ago())
+    sync.write_messages(net.db, [message], ago())
+    assert len(net.work()) == 1
+
+
+# ── Молчание ИИ ───────────────────────────────────────────────────────────────
+
+def _sync_ran(net, minutes_ago=5):
+    with net.db._get_cursor() as cur:
+        chat_store.set_mark(cur, sync.MARK_CONVERSATIONS, ago(minutes=minutes_ago))
+
+
+def test_silence_about_registration_is_reported_once(net):
+    net.bind()
+    _sync_ran(net)
+    net.hook('c-silent', 'contact', 'Хочу зарегистрироваться', ago(minutes=12))
+    net.hook('c-thanks', 'contact', 'Спасибо', ago(minutes=12))
+    net.hook('c-recent', 'contact', 'Хочу зарегистрироваться', ago(minutes=4))
+    net.hook('c-human', 'contact', 'Хочу зарегистрироваться', ago(minutes=12), assigned='user')
+    net.hook('c-waits', 'contact', 'Хочу зарегистрироваться', ago(minutes=12),
+             handoff={'requestedAt': iso(ago(days=3)), 'resolvedAt': None})
+    sent = net.work(chores=service._Chores())
+    assert [item['text'].split('\n')[0] for item in sent] == [
+        '<b>ИИ не ответил водителю</b> — ждёт ответа больше 10 минут']
+    assert 'c-silent' in sent[0]['text']
+    assert net.work(chores=service._Chores()) == []
+    service._silent_seen.clear()                        # worker перезапустили
+    assert net.work(chores=service._Chores()) == []
+
+
+def test_silence_is_not_guessed_when_our_copy_is_stale(net):
+    net.bind()
+    net.hook('c-1', 'contact', 'Хочу зарегистрироваться', ago(minutes=12))
+    assert net.work(chores=service._Chores()) == [], 'сторож API ещё ни разу не прошёл'
+    _sync_ran(net, minutes_ago=30)
+    assert net.work(chores=service._Chores()) == []
+
+
+def test_answer_that_came_while_the_case_waited_cancels_it(net):
+    net.bind()
+    _sync_ran(net)
+    net.hook('c-1', 'contact', 'Хочу зарегистрироваться', ago(minutes=12))
+    assert service.scan_silent(net.db) == 1
+    net.hook('c-1', 'ai', 'Здравствуйте! Пришлите, пожалуйста, фото техпаспорта.')
+    assert net.work() == [] and net.rows()[0][3] == 'skipped'
+
+
+def test_silent_voice_is_heard_first(net):
+    net.bind()
+    _sync_ran(net)
+    net.hook('c-reg', 'contact', '', ago(minutes=12), kind='audio', mid='voice-reg')
+    net.hook('c-other', 'contact', '', ago(minutes=11), kind='audio', mid='voice-other')
+    heard = {'voice-reg': 'Мені тіркеп беріңізші', 'voice-other': 'Баланс қашан түседі'}
+    sent = net.work(chores=service._Chores(), recognize=heard.get)
+    assert len(sent) == 1 and 'Писал: «голосовое: Мені тіркеп беріңізші»' in sent[0]['text']
+
+
+def test_documents_left_without_an_answer(net):
+    net.bind()
+    _sync_ran(net)
+    net.hook('c-1', 'ai', ASKS_TO_REGISTER, ago(minutes=20))
+    net.hook('c-1', 'contact', '', ago(minutes=15), kind='image')
+    assert 'Писал: «фото»' in net.work(chores=service._Chores())[0]['text']
+
+
+# ── Отказы Telegram ───────────────────────────────────────────────────────────
+
+def _delivery(net):
+    return net.rows('SELECT chat_id, attempts, sent_at IS NOT NULL, next_attempt_at IS NOT NULL, error '
+                    'FROM syntony_ai_alert_deliveries ORDER BY alert_id, chat_id')
+
+
+def test_network_failure_is_retried_until_it_goes_through(net):
+    net.bind()
+    net.hook('c-1', 'ai', REDIRECT)
+    assert len(net.work(ConnectionError('нет сети'))) == 1
+    assert _delivery(net) == [(GROUP, 1, False, True, 'Telegram не ответил (ConnectionError)')]
+    assert net.work() == [], 'раньше срока не повторяем'
+    net.due_now()
+    assert len(net.work()) == 1
+    assert _delivery(net) == [(GROUP, 2, True, False, None)]
+
+
+def test_telegram_asks_to_wait_and_the_whole_group_waits(net):
+    """Больше десятка случаев: ждать должны и те, что в первую пачку отправки не попали."""
+    net.bind()
+    for number in range(13):
+        net.hook('c-%d' % number, 'ai', REDIRECT, ago(seconds=20 - number))
+    too_many = {'ok': False, 'description': 'Too Many Requests: retry after 30', 'parameters': {'retry_after': 30}}
+    assert len(net.work(too_many)) == 1, 'остальные в эту группу не пробуем'
+    waits = net.rows('SELECT EXTRACT(EPOCH FROM next_attempt_at - now()) FROM syntony_ai_alert_deliveries')
+    assert len(waits) == 13 and all(20 < float(wait[0]) <= 31 for wait in waits)
+    net.due_now()
+    assert len(net.work()) == 13
+
+
+def test_kicked_bot_stops_trying_and_the_group_is_marked(net, caplog):
+    net.bind()
+    net.hook('c-1', 'ai', REDIRECT)
+    net.hook('c-2', 'ai', REDIRECT)
+    kicked = {'ok': False, 'description': 'Forbidden: bot was kicked from the supergroup chat'}
+    assert len(net.work(kicked, kicked)) == 2
+    assert [row[3] for row in _delivery(net)] == [False, False]
+    assert caplog.text.count('не ушло') == 1, 'одна строка журнала на группу'
+    with net.db._get_cursor() as cur:
+        assert store.list_chats(cur)[0]['last_error'].startswith('Forbidden')
+
+
+def test_group_that_became_a_supergroup_is_followed(net, monkeypatch):
+    """Настоящий перенос подписок портала (db/it_tickets.py) — на таблицах-заготовках."""
+    monkeypatch.setattr(time, 'tzset', getattr(time, 'tzset', lambda: None), raising=False)
+    from db.it_tickets import ItTicketsMixin
+    with net.db._get_cursor() as cur:
+        cur.execute('CREATE TABLE szov_wallboard_broadcast_chats (direction TEXT, chat_id BIGINT)')
+        for table in ItTicketsMixin._TELEGRAM_SUBSCRIPTION_TABLES:
+            cur.execute('CREATE TABLE %s (chat_id TEXT PRIMARY KEY, chat_type TEXT)' % table)
+        cur.execute('CREATE TABLE it_ticket_channels (chat_id BIGINT, chat_type TEXT, is_active BOOLEAN, '
+                    'updated_at TIMESTAMPTZ)')
+    monkeypatch.setattr(type(net.db), 'migrate_telegram_chat_id', ItTicketsMixin.migrate_telegram_chat_id, raising=False)
+    monkeypatch.setattr(type(net.db), '_TELEGRAM_SUBSCRIPTION_TABLES', ItTicketsMixin._TELEGRAM_SUBSCRIPTION_TABLES,
+                        raising=False)
+    net.bind()
+    net.hook('c-1', 'ai', REDIRECT, ago(seconds=9))
+    net.hook('c-2', 'ai', REDIRECT, ago(seconds=8))
+    upgraded = {'ok': False, 'description': 'Bad Request: group chat was upgraded to a supergroup chat',
+                'parameters': {'migrate_to_chat_id': -1007}}
+    sent = [item['chat_id'] for item in net.work(upgraded)]
+    assert sent[:2] == [GROUP, -1007]
+    net.due_now()
+    net.work()
+    assert [row[0] for row in net.rows('SELECT chat_id FROM syntony_ai_alert_chats')] == [-1007]
+    assert {(row[0], row[2]) for row in _delivery(net)} == {(-1007, True)}
+
+
+def test_late_message_is_given_up(net):
+    net.bind()
+    net.hook('c-1', 'ai', REDIRECT, ago(hours=2, minutes=59, seconds=58))
+    net.work(ConnectionError())
+    time.sleep(2.2)
+    net.due_now()
+    net.work(ConnectionError())
+    assert _delivery(net)[0][3] is False
+
+
+# ── Несколько процессов и сбои ────────────────────────────────────────────────
+
+def test_parallel_workers_send_each_case_once(net):
+    net.bind()
+    for number in range(12):
+        net.hook('c-%d' % number, 'ai', REDIRECT)
+        net.hook('c-%d' % number, 'ai', 'Бұл чатта тіркеу жүргізілмейді.')
+    post, errors = Post(), []
+
+    def run():
+        try:
+            service.run_once(net.db, post=post, recognize=lambda message_id: None)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=run) for _ in range(4)]
+    [thread.start() for thread in threads]
+    [thread.join() for thread in threads]
+    assert errors == []
+    links = [item['text'].rsplit('chats/', 1)[1].split('"')[0] for item in post.sent]
+    assert sorted(links) == sorted('c-%d' % number for number in range(12))
+
+
+def test_a_delivery_is_claimed_by_one_process(net):
+    """Пока первый процесс держит отправку, второй её не ждёт и не берёт: сообщение не задвоится."""
+    net.bind()
+    net.hook('c-1', 'ai', REDIRECT)
+    while service.decide_next(net.db, recognize=lambda message_id: None):
+        pass
+    with net.db._get_cursor() as first:
+        assert len(store.claim_deliveries(first)) == 1
+        with net.db._get_cursor() as second:
+            second.execute("SET LOCAL lock_timeout = '2s'")
+            assert store.claim_deliveries(second) == []
+
+
+def test_dropped_case_is_picked_up_after_the_lease(net):
+    net.bind()
+    net.hook('c-1', 'ai', REDIRECT)
+    with net.db._get_cursor() as cur:
+        assert store.claim_candidate(cur)['conversation_id'] == 'c-1'      # под взял и упал
+    assert net.work() == []
+    with net.db._get_cursor() as cur:
+        cur.execute("UPDATE syntony_ai_alerts SET lease_until = now() - interval '1 second'")
+    assert len(net.work()) == 1
+
+
+def test_case_that_cannot_be_decided_does_not_block_the_queue(net, monkeypatch):
+    net.bind()
+    net.hook('c-bad', 'ai', REDIRECT)
+    net.hook('c-good', 'ai', REDIRECT)
+    real = service.describe
+
+    def describe(item, *args):
+        if item['conversation_id'] == 'c-bad':
+            raise ValueError('не разобрать')
+        return real(item, *args)
+
+    monkeypatch.setattr(service, 'describe', describe)
+    for _ in range(store.MAX_DECIDE_ATTEMPTS + 1):
+        try:
+            net.work()
+        except ValueError:
+            pass
+        with net.db._get_cursor() as cur:
+            cur.execute("UPDATE syntony_ai_alerts SET lease_until = now() - interval '1 second' WHERE lease_until > now()")
+    assert net.rows("SELECT state FROM syntony_ai_alerts WHERE conversation_id = 'c-good'") == [('alert',)]
+    with net.db._get_cursor() as cur:
+        store.cleanup(cur, ago(), keep_days=365, keep_rest_days=14)
+    assert net.rows("SELECT state FROM syntony_ai_alerts WHERE conversation_id = 'c-bad'") == [('error',)]
+
+
+def test_broken_alert_tables_do_not_stop_the_chat_messages(net):
+    with net.db._get_cursor() as cur:
+        cur.execute('DROP TABLE syntony_ai_alerts CASCADE')
+    net.hook('c-1', 'ai', REDIRECT, mid='m-kept')
+    assert net.rows('SELECT id FROM syntony_chat_messages') == [('m-kept',)]
+
+
+# ── Таблица за период и уборка ────────────────────────────────────────────────
+
+def test_first_answer_of_an_employee_is_noted(net):
+    net.hook('c-answered', 'ai', REDIRECT, ago(minutes=30))
+    net.hook('c-lost', 'ai', REDIRECT, ago(minutes=30))
+    net.work()
+    net.hook('c-answered', 'human', 'Здравствуйте, помогу', ago(minutes=20))
+    net.hook('c-answered', 'human', 'Ещё одно', ago(minutes=10))
+    net.hook('c-lost', 'ai', 'Чем ещё помочь?', ago(minutes=9))      # ИИ — не ответ сотрудника
+    with net.db._get_cursor() as cur:
+        assert store.fill_human_replies(cur, ago()) == 1
+        assert store.fill_human_replies(cur, ago()) == 0
+    with net.db._get_cursor() as cur:
+        found = {item['conversation_id']: item for item in store.load_report(cur, ago(days=1), ago())}
+    minutes = (found['c-answered']['human_reply_at'] - found['c-answered']['event_at']).total_seconds() / 60
+    assert 9 < minutes < 11 and found['c-lost']['human_reply_at'] is None
+
+
+def test_cleanup_keeps_cases_for_a_year_and_the_rest_for_two_weeks(net):
+    net.hook('c-1', 'ai', REDIRECT)
+    net.hook('c-2', 'ai', TO_SPECIALIST)
+    net.work()
+    for days, left in ((13, 2), (15, 1), (364, 1), (366, 0)):
+        with net.db._get_cursor() as cur:
+            store.cleanup(cur, ago(days=-days), keep_days=service.KEEP_DAYS, keep_rest_days=service.KEEP_REST_DAYS)
+        assert len(net.rows()) == left, days
+
+
+def test_unbinding_drops_what_has_not_been_sent(net):
+    net.bind()
+    net.hook('c-1', 'ai', REDIRECT)
+    net.work(ConnectionError())
+    with net.db._get_cursor() as cur:
+        assert store.remove_chat(cur, GROUP) is True
+        assert store.remove_chat(cur, GROUP) is False
+    net.due_now()
+    assert net.work() == []
+
+
+def test_repeated_subscription_keeps_the_chosen_kinds(net):
+    net.bind(kinds=[rules.KIND_REFUSAL])
+    with net.db._get_cursor() as cur:
+        assert store.add_chat(cur, GROUP, 'Новое имя', 2) is False
+        chat = store.get_chat(cur, GROUP)
+    assert (chat['title'], chat['kinds']) == ('Новое имя', [rules.KIND_REFUSAL])
+
+
+def test_background_thread_wakes_up_and_sends(net, monkeypatch):
+    """Настоящий поток: вебхук → kick → сообщение, без ожидания опроса раз в 15 секунд."""
+    net.bind()
+    post = Post()
+    monkeypatch.setattr(service.telegram.requests, 'post', post)
+    monkeypatch.setattr(service, '_worker', None)
+    service.start_worker(net.db, watch=False)
+    started = time.monotonic()
+    net.hook('c-1', 'ai', REDIRECT)
+    service.kick()
+    while not post.sent and time.monotonic() - started < 10:
+        time.sleep(0.05)
+    assert post.sent and time.monotonic() - started < 5
+    assert json.loads(json.dumps(post.sent[0]))['chat_id'] == GROUP
+    monkeypatch.setattr(service, 'run_once', lambda *args, **kwargs: None)      # поток больше не ходит в базу
+
+
+def test_queries_use_the_indexes(net):
+    """На проде в переписке сотни тысяч строк: поиск молчания и разбор не должны читать её целиком."""
+    with net.db._get_cursor() as cur:
+        cur.execute('SET LOCAL enable_seqscan = off')
+        cur.execute("EXPLAIN SELECT id FROM syntony_ai_alerts WHERE state = 'new' AND attempts < 5 ORDER BY id LIMIT 1")
+        assert 'idx_syntony_ai_alerts_new' in str(cur.fetchall())
+        cur.execute("EXPLAIN SELECT id FROM syntony_chat_messages WHERE conversation_id = 'c' AND created_at >= now() "
+                    "AND created_at <= now() AND delete_scope IS NULL ORDER BY created_at DESC, id DESC LIMIT 80")
+        assert 'idx_syntony_chat_messages_conversation' in str(cur.fetchall())
+
+
+def test_wording_of_the_ai_reaches_the_table_untouched(net):
+    net.hook('c-1', 'ai', REDIRECT)
+    net.work()
+    assert net.rows('SELECT ai_text, detail FROM syntony_ai_alerts') == [(REDIRECT, phrases.REDIRECTED)]

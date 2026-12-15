@@ -540,7 +540,7 @@ class ItTicketsMixin:
         """Группа Telegram стала супергруппой: её id сменился навсегда, на старый сообщения
         больше не уходят. Переносит на новый id всё, что портал помнит о чате по старому:
         получателей отбивок табло (все направления), подписки на отчёты (лиды amoCRM, чаты по
-        часам, обзвон фронт-офиса) и строку в реестре чатов бота.
+        часам, обзвон фронт-офиса), группу отказов ИИ Syntony и строку в реестре чатов бота.
 
         Если новый id где-то уже записан (группу успели добавить заново), остаётся ЕГО строка,
         а старая убирается: двух строк на один чат быть не должно — сообщение приходило бы
@@ -581,6 +581,16 @@ class ItTicketsMixin:
                 cursor.execute(
                     f"UPDATE {table} SET chat_id = %s, chat_type = 'supergroup' WHERE chat_id = %s",
                     (str(new_id), str(old_id)))
+                note(table, cursor.rowcount)
+
+            # Отказы ИИ Syntony: привязанная группа и то, что ей ещё не ушло (syntony_alerts).
+            for table, key in (('syntony_ai_alert_chats', ''),
+                               ('syntony_ai_alert_deliveries', 'AND fresh.alert_id = stale.alert_id')):
+                cursor.execute(
+                    f"DELETE FROM {table} AS stale USING {table} AS fresh "
+                    f"WHERE stale.chat_id = %s AND fresh.chat_id = %s {key}", (old_id, new_id))
+                note(table, cursor.rowcount)
+                cursor.execute(f"UPDATE {table} SET chat_id = %s WHERE chat_id = %s", (new_id, old_id))
                 note(table, cursor.rowcount)
 
             # Реестр чатов бота (из него выбирают получателей в интерфейсе).
