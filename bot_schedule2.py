@@ -642,6 +642,10 @@ app = Flask(__name__)
 # сжимает, и сетка «Графиков работы» шла 19 МБ — причины в common/http_compression.py.
 from common import http_compression  # noqa: E402
 http_compression.install(app)
+# Записи звонков плеерам отдаёт сам портал, а не хранилище Google: из офиса отдела продаж
+# браузер до Google не дотягивается (15.12.2026) — common/call_records.py.
+from common import call_records  # noqa: E402
+app.register_blueprint(call_records.build_blueprint())
 
 
 def _append_server_timing(name, duration_ms):
@@ -3725,30 +3729,19 @@ def _signed_audio_response_type(blob_name):
     return 'audio/mpeg'
 
 
-# Срок подписанной ссылки на запись звонка. Журнал держит ссылку у себя и сам берёт
-# новую, когда срок на исходе или плеер не смог её открыть (src/call_evaluation/main.jsx).
-AUDIO_SIGNED_URL_TTL = timedelta(minutes=15)
+# Срок ссылки на запись звонка. Журнал держит ссылку у себя и сам берёт новую, когда срок на
+# исходе или плеер не смог её открыть (src/call_evaluation/main.jsx).
+AUDIO_SIGNED_URL_TTL = timedelta(seconds=call_records.LINK_SECONDS)
 
 
 def _signed_audio_url(audio_path):
-    """Подписанная ссылка на запись звонка в облаке ('бакет/объект'); None — путь не такой.
+    """Ссылка для плеера на запись звонка в облаке ('бакет/объект'); None — путь не такой.
 
-    Без похода в облако «есть ли файл»: подпись считается на месте (~1 мс), а blob.exists()
-    стоил отдельного запроса к Google на каждое открытие звонка в журнале — вместе со сборкой
-    клиента ~2,5 с (01.12.2026). Из 2207 записей оценок за 45 дней в облаке не нашлось ни
-    одной пропавшей; пропавший файл браузер получит как 404 облака, и плеер журнала скажет
-    об этом сам."""
-    path_parts = str(audio_path or '').split('/', 1)
-    if len(path_parts) != 2 or not path_parts[0] or not path_parts[1]:
-        return None
-    bucket_name, blob_path = path_parts
-    blob = get_gcs_client().bucket(bucket_name).blob(blob_path)
-    return blob.generate_signed_url(
-        version="v4",
-        expiration=AUDIO_SIGNED_URL_TTL,
-        method="GET",
-        response_type=_signed_audio_response_type(blob.name)
-    )
+    Ведёт на сам портал (common/call_records.py). Без похода в облако «есть ли файл»: он стоил
+    отдельного запроса к Google на каждое открытие звонка в журнале — вместе со сборкой клиента
+    ~2,5 с (01.12.2026). Из 2207 записей оценок за 45 дней в облаке не нашлось ни одной
+    пропавшей; пропавший файл браузер получит как 404, и плеер журнала скажет об этом сам."""
+    return call_records.link(audio_path)
 
 
 
@@ -18644,7 +18637,6 @@ app.register_blueprint(build_call_calibration_blueprint(
         _is_global_admin_requester=_is_global_admin_requester,
         _is_supervisor_role=_is_supervisor_role,
         _normalize_user_role=_normalize_user_role,
-        _signed_audio_response_type=_signed_audio_response_type,
         get_gcs_client=get_gcs_client,
         require_api_key=require_api_key,
 ))
@@ -22024,31 +22016,14 @@ def get_call_versions(call_id):
                     "evaluator_name": version[8],
                     "call_end_party": version[10],
                     "is_ai": version[11] is not None,
-                    "audio_url": None  # Будет заполнено позже
+                    "audio_url": None  # Ссылка для плеера — ниже
                 })
                 
                 # Переходим к предыдущей версии
                 current_id = version[9]  # previous_version_id
 
-            # Генерируем signed URLs для аудиофайлов
-            gcs_client = get_gcs_client()
             for version in versions:
-                if version['audio_path']:
-                    try:
-                        path_parts = version['audio_path'].split('/', 1)
-                        if len(path_parts) == 2:
-                            bucket_name, blob_path = path_parts
-                            bucket = gcs_client.bucket(bucket_name)
-                            blob = bucket.blob(blob_path)
-                            if blob.exists():
-                                version['audio_url'] = blob.generate_signed_url(
-                                    version="v4",
-                                    expiration=timedelta(minutes=15),
-                                    method="GET",
-                                    response_type=_signed_audio_response_type(blob.name)
-                                )
-                    except Exception as e:
-                        logging.error(f"Error generating signed URL for version {version['id']}: {e}")
+                version['audio_url'] = call_records.link(version['audio_path'], call_records.PAGE_LINK_SECONDS)
 
             return jsonify({"status": "success", "versions": versions})
     except Exception as e:
@@ -59735,7 +59710,7 @@ try:
         store_audio=_cdr_store_audio,
         archived_audio=_cdr_archived_audio,
         copy_archived_audio=_cdr_copy_archived_audio,
-        # Запись звонка играет прямо в разделе: подписанная ссылка на копию в облаке.
+        # Запись звонка играет прямо в разделе: ссылка портала на копию в облаке.
         sign_audio=_signed_audio_url,
         audio_ttl_seconds=int(AUDIO_SIGNED_URL_TTL.total_seconds()),
         # Ссылки на записи в файлах Excel ведут в раздел, а не на станцию: её адрес снаружи не

@@ -12,7 +12,7 @@
 * «Оценить случайный звонок» такой звонок не предлагает: карточка ответила бы отказом;
 * выборка отдела продаж меряет разговор точным значением из журнала очередей, когда
   станция его назвала, и им же подписывает звонок;
-* ссылка на запись подписывается типом по расширению файла, как в журнале.
+* тип записи для плеера — по расширению файла, тот же, с которым она уходит в Telegram.
 
 Сам второй проход и карточка — в test_ai_qa_asr_second_pass.py.
 """
@@ -24,6 +24,7 @@ from unittest import mock
 
 from call_qa import api, config, subjects
 from cdr import queries as cdr_queries
+from common import call_records
 from tests import source_cache
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -131,7 +132,7 @@ class RandomCallPickTests(unittest.TestCase):
         self.assertEqual(calls[0][1][-1], 8000)
 
 
-class SignedUrlTypeTests(unittest.TestCase):
+class RecordingTypeTests(unittest.TestCase):
     def test_type_follows_the_file_extension(self):
         for name, expected in (("uploads/freepbx-1791254671.1291639.wav", "audio/wav"),
                                ("uploads/FREEPBX-1.WAV", "audio/wav"),
@@ -140,40 +141,20 @@ class SignedUrlTypeTests(unittest.TestCase):
                                ("uploads/x.ogg", "audio/ogg"), ("uploads/x.oga", "audio/ogg"),
                                ("uploads/без-расширения", "audio/mpeg"), (None, "audio/mpeg")):
             with self.subTest(name=name):
-                self.assertEqual(api._audio_response_type(name), expected)
+                self.assertEqual(call_records.audio_type(name), expected)
 
-    def test_same_rule_as_the_journal(self):
-        # Журнал подписывает ссылки своей функцией в монолите (импортировать его нельзя);
-        # правило у двух разделов обязано быть одно — исполняем обе и сверяем ответы.
+    def test_same_rule_for_telegram(self):
+        # Записи в Telegram монолит называет тип своей функцией (импортировать его нельзя);
+        # правило обязано быть одно — исполняем обе и сверяем ответы.
         node = copy.deepcopy(source_cache.function_node(source_cache.monolith_flat_path(),
                                                         "_signed_audio_response_type"))
         namespace = {}
         exec(compile(ast.Module(body=[node], type_ignores=[]), "bot_schedule2.py", "exec"), namespace)
-        journal = namespace["_signed_audio_response_type"]
+        telegram = namespace["_signed_audio_response_type"]
         for name in ("a.wav", "a.WAV", "a.mp3", "a.gsm", "a.ogg", "a.oga", "a.m4a", "a.wav.mp3",
                      "wav", "a", "", None):
             with self.subTest(name=name):
-                self.assertEqual(api._audio_response_type(name), journal(name))
-
-    def _signed(self, audio_path):
-        blob = mock.Mock()
-        blob.generate_signed_url.return_value = "https://signed"
-        client = mock.Mock()
-        client.bucket.return_value.blob.return_value = blob
-        with mock.patch.object(config, "google_sa_info", return_value={"project_id": "p"}), \
-                mock.patch("google.oauth2.service_account.Credentials.from_service_account_info"), \
-                mock.patch("google.cloud.storage.Client", return_value=client):
-            url = api._signed_url(audio_path)
-        return url, client, blob
-
-    def test_link_is_signed_with_the_type_of_the_file(self):
-        url, client, blob = self._signed("my-bucket/uploads/freepbx-1.2.wav")
-        self.assertEqual(url, "https://signed")
-        client.bucket.assert_called_once_with("my-bucket")
-        client.bucket.return_value.blob.assert_called_once_with("uploads/freepbx-1.2.wav")
-        self.assertEqual(blob.generate_signed_url.call_args.kwargs["response_type"], "audio/wav")
-        _, _, blob = self._signed("my-bucket/uploads/tez-1.mp3")
-        self.assertEqual(blob.generate_signed_url.call_args.kwargs["response_type"], "audio/mpeg")
+                self.assertEqual(call_records.audio_type(name), telegram(name))
 
 
 class SampleDayCallsTests(unittest.TestCase):

@@ -6,6 +6,7 @@ import {
 import { iosBtnGhost, iosBtnPrimary, iosBtnSecondary, iosCard, iosGroupLabel, iosInput, IosHint, IosSegmented } from '../../ui/ios';
 import { buildNtLink, copyText } from '../evalLink';
 import { plural } from '../queueDayRules';
+import RecordAudio from '../RecordAudio';
 import { Clamp, ErrorCard, Field, ReactionMark, Spinner, VERDICT_ICONS, VerdictBadge, VerdictIcon } from './ntParts';
 import {
     CHANNEL_LABELS, CRITERIA_STATUS, fmtClock, fmtDateTime, fmtDuration, fmtMinutes, fmtTime, PHONE_SOURCES,
@@ -48,10 +49,7 @@ function CallItem({ item }) {
                 <span className="text-slate-500">· {talked ? `разговор ${fmtDuration(item.talk_seconds)}` : (item.result || 'без разговора')}</span>
                 {item.operator && <span className="text-slate-500">· {item.operator}</span>}
             </div>
-            {item.audio_url && (
-                // eslint-disable-next-line jsx-a11y/media-has-caption
-                <audio controls preload="none" src={item.audio_url} className="mt-2 h-9 w-full" />
-            )}
+            {item.audio_url && <RecordAudio src={item.audio_url} label="Запись звонка" className="mt-2 h-9 w-full" />}
             {note && talked && <p className="mt-1.5 text-[12px] text-slate-400">{note}</p>}
             {item.transcript?.length > 0 && (
                 <ol className="mt-2.5 space-y-1.5">

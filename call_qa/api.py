@@ -14,6 +14,7 @@ from datetime import date
 from concurrent.futures import ThreadPoolExecutor
 from psycopg2.extras import Json
 
+from common import call_records
 from test_numbers import keys as test_keys
 
 from . import call_end
@@ -1368,37 +1369,9 @@ def _download(audio_path: str, dest: str):
     storage.Client(project=sa["project_id"], credentials=creds).bucket(bucket).blob(blob).download_to_filename(dest)
 
 
-def _audio_response_type(blob_name) -> str:
-    """Content-Type подписанной ссылки — по расширению файла, как у журнала
-    (bot_schedule2._signed_audio_response_type). Записи Oktell и Binotel лежат mp3,
-    записи отдела продаж (мост FreePBX) — WAV как есть; с зашитым audio/mpeg WAV часть
-    браузеров играть отказывается."""
-    lowered = str(blob_name or "").lower()
-    if lowered.endswith(".wav"):
-        return "audio/wav"
-    if lowered.endswith(".gsm"):
-        return "audio/gsm"
-    if lowered.endswith((".ogg", ".oga")):
-        return "audio/ogg"
-    return "audio/mpeg"
-
-
-def _signed_url(audio_path, minutes=30):
-    """Подписанная ссылка на запись в GCS (для прослушивания в браузере)."""
-    if not audio_path:
-        return None
-    try:
-        from datetime import timedelta
-        from google.oauth2 import service_account
-        from google.cloud import storage
-        sa = config.google_sa_info()
-        creds = service_account.Credentials.from_service_account_info(sa)
-        bucket, blob = audio_path.split("/", 1)
-        b = storage.Client(project=sa["project_id"], credentials=creds).bucket(bucket).blob(blob)
-        return b.generate_signed_url(version="v4", expiration=timedelta(minutes=minutes),
-                                     method="GET", response_type=_audio_response_type(blob))
-    except Exception:
-        return None
+def _signed_url(audio_path):
+    """Запись звонка для плеера карточки — с адреса портала (common/call_records.py)."""
+    return call_records.link(audio_path, call_records.PAGE_LINK_SECONDS)
 
 
 def _audio_object_fingerprint(call_id: int, audio_path: str) -> str:
