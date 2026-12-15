@@ -652,7 +652,11 @@ class ManagerRoutesTests(unittest.TestCase):
         svc = _Svc()
         client = _client(svc, role='admin')
         self.assertEqual(client.get('/api/dial_list/departments/1954/offers').status_code, 409)
-        self.assertEqual(client.get('/api/dial_list/departments/1954/whatsapp').status_code, 409)
+        # WhatsApp — у обоих: у Тез через ChatApp, у удалённого КЦ через Syntony (15.12.2026); чужой отдел — 403.
+        self.assertEqual(client.get('/api/dial_list/departments/1954/whatsapp').status_code, 200)
+        stranger = _client(_Svc(scope=[TEZ]), role='head', heads=[TEZ])
+        self.assertEqual(stranger.get('/api/dial_list/departments/1954/whatsapp').status_code, 403)
+        self.assertEqual(stranger.put('/api/dial_list/departments/1954/whatsapp', json={}).status_code, 403)
         self.assertEqual(client.post('/api/dial_list/departments/1954/trips/check').status_code, 409)
         items = [{"title": "Бонус"}]
         self.assertEqual(client.put('/api/dial_list/departments/560/offers', json={"items": items}).get_json()["items"],
@@ -864,6 +868,15 @@ class NumberNeverReachesOperatorTezTests(unittest.TestCase):
             self.assertNotIn('phone_norm', src, f'{name} выбирает номер — он уедет в телефон')
         for name in ('_AUTO_OWN_DUE_SQL', '_AUTO_ROWS_SQL', '_PORTION_TEZ_COLUMNS'):
             self.assertNotIn('phone_norm', getattr(dial_service.DialListService, name), name)
+
+    def test_sign_message_never_returns_the_number(self):
+        """Сообщение о подписании (Syntony, 15.12.2026): номер знает только сервер — ни в ответе, ни в строке журнала."""
+        service = dial_service.DialListService
+        for name in ('_syntony_phone_block', '_attach_message_sent', '_message_sent_fields'):
+            self.assertNotIn('phone_norm', inspect.getsource(getattr(service, name)), name)
+        src = inspect.getsource(service._send_sign_message)
+        self.assertNotIn('phone"', src[src.rindex('return {'):])
+        self.assertIn('scrub_digits(', src)
 
     def test_whatsapp_reads_the_number_only_for_chatapp(self):
         src = inspect.getsource(dial_service.DialListService.send_whatsapp)

@@ -150,6 +150,7 @@ from . import pins
 from . import sign_report
 from . import signing
 from . import site_leads
+from . import syntony_messages
 from . import driver_accounts
 from .activation_check import TRIPS_RECHECK_MINUTES, ActivationChecker
 from .sign_check import IN_FLIGHT_STATES, SignChecker
@@ -1016,6 +1017,9 @@ WA_TEMPLATES_CACHE_SEC = 600
 # Одному водителю — не больше одной отправки (отправляется или отправлено) за столько часов.
 WA_RESEND_HOURS = 24
 WA_RESENT_TODAY = "Сообщение этому водителю уже отправляли сегодня"
+# Удалённый КЦ, Syntony: строка 'sending' моложе — отправка ещё идёт (запрос и его повтор — до 37 с), старше —
+# осталась без ответа, следующее нажатие повторит её тем же ключом.
+WA_SENDING_GRACE_SEC = 60
 # Ответственный в чате ChatApp (20.11.2026): назначаем после отправки шаблона попытками в эти секунды от
 # неё (чат у ChatApp появляется вместе с сообщением, но запрос мог с ним разминуться), у каждой свой
 # таймаут; 429/5xx и обрыв сети клиент ChatApp повторяет и сам. Справочник сотрудников ChatApp ради
@@ -1529,6 +1533,13 @@ def binotel_error_code(text):
     """Код ошибки Binotel из текста исключения клиента («… code=104: …») или None."""
     m = _BINOTEL_CODE_RE.search(str(text or ""))
     return int(m.group(1)) if m else None
+
+
+def _uuid_or_none(value):
+    try:
+        return str(uuid.UUID(str(value)))
+    except (ValueError, AttributeError, TypeError):
+        return None
 
 
 def scrub_digits(text):
@@ -2337,7 +2348,7 @@ class DialListService:
     def __init__(self, db, client_factory=None, sign_checker=None, calls_submit=None, trip_checker=None,
                  trips_fetch=None, trips_configured=None, wa_client_factory=None, telegram_send=None,
                  wa_employee_refresh=None, wa_spawn=None, activation_checker=None, tez_accounts_lookup=None,
-                 tez_accounts_configured=None, account_resolver=None):
+                 tez_accounts_configured=None, account_resolver=None, syntony=None):
         self.db = db
         # Отчёт о подписании в группы (19.10.2026): telegram_send(chat_id, png) -> (result, error);
         # не передан — бот портала (crm.transport). Рассылка — свой поток, одна за раз.
@@ -2364,6 +2375,8 @@ class DialListService:
         # (activation_check.py); правило успешки — то же SignChecker.
         self.activation_checker = activation_checker or ActivationChecker(db, successes=self.sign_checker)
         self._wa_client_factory = wa_client_factory
+        # Удалённый КЦ шлёт шаблоны через Syntony (15.12.2026, syntony_messages.py): ключ — из окружения сервера.
+        self._syntony = syntony or syntony_messages.SyntonyMessages()
         # Шаблоны ChatApp по лицензии — кэш на WA_TEMPLATES_CACHE_SEC: руководитель листает настройки.
         self._wa_cache = {}
         self._wa_cache_lock = threading.Lock()
@@ -3982,7 +3995,7 @@ class DialListService:
                        profile, auto_dial, call_interval_sec, wrapup_sec, retry_schedule_min,
                        callback_own_minutes, followup_after_min, wa_license_id, wa_templates,
                        repeat_share_pct, trips_goal, host_department_id, outcome_groups,
-                       check_kind, target_provider
+                       check_kind, target_provider, wa_channel
                 FROM dial_list_department_settings WHERE department_id = %s
             """, (int(department_id),))
             row = cur.fetchone()
@@ -4039,6 +4052,8 @@ class DialListService:
         # Проверка обзвона (05.12.2026, activation.CheckSpec): что считается целью водителя — у профиля activation.
         settings["check_kind"] = activation.clean_check_kind(row[21] if row and len(row) > 21 else None)
         settings["target_provider"] = activation.clean_target_provider(row[22] if row and len(row) > 22 else None)
+        # Номер WhatsApp в Syntony, с которого уходят шаблоны о подписании (удалённый КЦ, 15.12.2026); '' — выключено.
+        settings["wa_channel"] = str(row[23] or "") if row and len(row) > 23 else ""
         return settings
 
     def _tez_base_period(self, department_id):
@@ -6621,15 +6636,16 @@ class DialListService:
                     by_attempt.setdefault(_sid(r[0]), []).append({"id": _sid(r[1]), "title": r[2] or ""})
                 for attempt in attempts:
                     attempt["offers"] = by_attempt.get(attempt["id"], [])
-                cur.execute("""
-                    SELECT w.template_title, w.status, COALESCE(u.name, ''), w.created_at, w.sent_at, w.error
-                    FROM dial_list_wa_messages w
-                    LEFT JOIN users u ON u.id = w.operator_id
-                    WHERE w.lead_id = %s ORDER BY w.created_at DESC LIMIT 50
-                """, (lead_id,))
-                lead["wa_messages"] = [{"template_title": r[0] or "", "status": r[1], "operator_name": r[2],
-                                        "created_at": _iso(r[3]), "sent_at": _iso(r[4]),
-                                        "error": (r[5] or "")[:200]} for r in cur.fetchall()]
+            # Отправки WhatsApp этому водителю: у Тез — ChatApp, у удалённого КЦ — Syntony (15.12.2026).
+            cur.execute("""
+                SELECT w.template_title, w.status, COALESCE(u.name, ''), w.created_at, w.sent_at, w.error
+                FROM dial_list_wa_messages w
+                LEFT JOIN users u ON u.id = w.operator_id
+                WHERE w.lead_id = %s ORDER BY w.created_at DESC LIMIT 50
+            """, (lead_id,))
+            lead["wa_messages"] = [{"template_title": r[0] or "", "status": r[1], "operator_name": r[2],
+                                    "created_at": _iso(r[3]), "sent_at": _iso(r[4]),
+                                    "error": (r[5] or "")[:200]} for r in cur.fetchall()]
             if is_tez(settings):
                 # Дополнительные номера водителя (#469, п. 5) — хвостом, как основной в журнале.
                 cur.execute(self._LEAD_EXTRA_PHONES_SQL, (lead_id,))
@@ -7846,6 +7862,8 @@ class DialListService:
         own_number = direct and is_tez(settings)
         # ID водителя «Активации»: телефон 3.22.67+ показывает его сам (driver.driver_id), старому — в конце строки.
         id_in_label = not phone_shows_driver_id(phone_version)
+        # Удалённый КЦ: сообщение водителю о подписании (15.12.2026); None — не настроено, кнопки в телефоне нет.
+        sign_message = self._syntony_phone_block(settings, ctx["name"])
         with self.db._get_cursor() as cur:
             # Открытая выдача либо последняя закрытая: обработанная пачка остаётся на
             # экране с итогами, пока оператор не возьмёт следующую («Ещё»). Номер в строках — только
@@ -7884,6 +7902,8 @@ class DialListService:
                     cur.execute("SELECT " + self._REMOTE_DRIVER_COLUMNS + " FROM dial_list_leads l WHERE l.id = %s",
                                 (active["lead_id"],))
                     active.update(self._remote_driver_fields(cur.fetchone()))
+            if sign_message:
+                self._attach_message_sent(cur, items + ([active] if active else []))
             offers = self._offer_rows(cur, ctx["department_id"], active_only=True) if tez else []
             # «В базе ещё» — пул ЭТОГО оператора: свои закреплённые и общие, без чужих закреплённых (pins.py).
             cur.execute(self._POOL_SQL.format(lock="").replace("LIMIT %s", ""), (
@@ -7989,6 +8009,9 @@ class DialListService:
             state["auto"] = {"enabled": True,
                              "interval_sec": int(settings.get("call_interval_sec") or 0),
                              "wrapup_sec": int(settings.get("wrapup_sec") or 0)}
+        if sign_message:
+            # Кнопку рисует телефон 3.22.81+; прежние этого ключа у удалённого КЦ не читают.
+            state["whatsapp"] = sign_message
         if not direct:
             # Звонок через АТС: правила защиты линии (LINE_CLAIM_ENV и соседи) — телефону 3.22.59+.
             state["line_guard"] = line_guard()
@@ -8754,6 +8777,9 @@ class DialListService:
             # Дополнительные номера водителей (#469, п. 5) — к номеру строки.
             with self.db._get_cursor() as cur:
                 self._attach_extra_phones(cur, shown)
+        if shown and self._sign_templates(ctx.get("settings") or {}):
+            with self.db._get_cursor() as cur:
+                self._attach_message_sent(cur, shown)
         return {
             "period": month.isoformat(),
             "period_label": period_label(month),
@@ -12040,6 +12066,8 @@ class DialListService:
         выбранной лицензии (у каждого media — загруженный файл или null) и разрешённые. ChatApp не
         настроен или лежит — шаблонов нет, error текстом, разрешённые — из базы."""
         settings = self.department_settings(department_id)
+        if not is_autodial(settings):
+            return self._syntony_settings(settings)
         result = {"department_id": int(department_id), "license_id": settings.get("wa_license_id"),
                   "licenses": [], "templates": [], "allowed": settings.get("wa_templates") or [],
                   "configured": self._wa_client_factory is not None, "error": ""}
@@ -12075,6 +12103,8 @@ class DialListService:
         type — тип шаблона ChatApp: его берём из ответа ChatApp, не ответил — из запроса. Шаблон
         с вложением (WA_MEDIA) без загруженного файла не разрешается."""
         payload = payload or {}
+        if not is_autodial(self.department_settings(department_id)):
+            return self._save_syntony(department_id, payload, changed_by)
         license_id = self._clean_license_id(payload.get("license_id"))
         allowed_raw = payload.get("allowed") or []
         if not isinstance(allowed_raw, list):
@@ -12427,11 +12457,12 @@ class DialListService:
 
         Свой водитель: у оператора открыта его строка или последний звонок водителю — его. Не чаще
         раза в WA_RESEND_HOURS на водителя: строка outbox 'sending' пишется и фиксируется ДО запроса
-        (двойной клик упрётся в неё), запрос в ChatApp — вне транзакций, итог — 'sent' / 'failed'."""
+        (двойной клик упрётся в неё), запрос в ChatApp — вне транзакций, итог — 'sent' / 'failed'.
+        Удалённый КЦ — через Syntony (_send_sign_message)."""
         ctx = self.operator_context(user_id)
         settings = ctx["settings"]
         if not is_autodial(settings):
-            raise DialListError("WhatsApp из карточки — только у автообзвона Тез", 409)
+            return self._send_sign_message(ctx, lead_id, template_id, attempt_id)
         license_id = settings.get("wa_license_id")
         templates = {str(t.get("id")): t for t in (settings.get("wa_templates") or []) if isinstance(t, dict)}
         if not license_id or not templates:
@@ -12525,6 +12556,229 @@ class DialListService:
         self._wa_spawn(lambda: self._after_wa_sent(message_id, int(license_id), phone, full_name, lead_id,
                                                    operator_id))
         return {"sent": True, "sent_at": _iso(sent_at), "template_title": title}
+
+    # ------------------------------------------------------------ сообщение о подписании: удалённый КЦ, Syntony
+    def _syntony_settings(self, settings):
+        """Настройки сообщений удалённого КЦ — тем же видом, что у ChatApp (панель одна): license_id — номер отправки,
+        licenses — номера Syntony, с которых шаблоны уходят, templates — шаблоны выбранного номера."""
+        channel = settings.get("wa_channel") or ""
+        result = {"department_id": settings["department_id"], "provider": "syntony",
+                  "license_id": int(channel) if channel else None, "licenses": [], "templates": [],
+                  "allowed": settings.get("wa_templates") or [], "configured": self._syntony.configured(), "error": ""}
+        if not result["configured"]:
+            result["error"] = syntony_messages.NOT_CONFIGURED
+            return result
+        try:
+            connection = self._syntony.connection()
+            result["licenses"] = [{"id": int(c["phone"]), "name": phone_display(c["phone"]), "type": c["transport"]}
+                                  for c in connection["channels"]
+                                  if c["active"] and c["transport"] not in syntony_messages.TEMPLATELESS_TRANSPORTS]
+            missing = [scope for scope in (syntony_messages.SCOPE_SEND, syntony_messages.SCOPE_TEMPLATES)
+                       if scope not in connection["scopes"]]
+            if missing:
+                result["error"] = f"у ключа iCORE нет прав {' и '.join(missing)} — их включает Syntony"
+            elif channel:
+                result["templates"] = self._syntony.templates(channel)
+        except syntony_messages.SyntonyError as exc:
+            result["error"] = syntony_messages.manager_text(exc)
+        return result
+
+    def _save_syntony(self, department_id, payload, changed_by=None):
+        """Номер отправки и разрешённые шаблоны удалённого КЦ: {license_id: номер|null, allowed: [{id, params}]}.
+        null — выключено, шаблоны остаются. Имя, язык и текст шаблона берём у Syntony, а не из запроса: не ответила —
+        не сохраняем, иначе оператор увидел бы один текст, а водитель получил другой."""
+        settings = self.department_settings(department_id)
+        if not settings.get("configured"):
+            raise DialListError("Отдел не подключён к разделу", 404)
+        try:
+            channel = syntony_messages.sender_phone(payload.get("license_id"))
+        except ValueError as exc:
+            raise DialListError(str(exc))
+        templates = settings.get("wa_templates") or []
+        if channel:
+            wanted = payload.get("allowed") or []
+            if not isinstance(wanted, list) or not all(isinstance(t, dict) for t in wanted):
+                raise DialListError("allowed: ожидается список шаблонов")
+            if len(wanted) > WA_TEMPLATES_MAX:
+                raise DialListError(f"Разрешённых шаблонов не больше {WA_TEMPLATES_MAX}")
+            try:
+                known = {t["id"]: t for t in self._syntony.templates(channel)} if wanted else {}
+            except syntony_messages.SyntonyError as exc:
+                raise DialListError(f"Не сохранено: {syntony_messages.manager_text(exc)}", 502)
+            templates = [self._syntony_template(known.get(str(raw.get("id") or "")), raw) for raw in wanted]
+            if len({t["id"] for t in templates}) != len(templates):
+                raise DialListError("Шаблон выбран дважды")
+        with self.db._get_cursor() as cur:
+            cur.execute("""
+                UPDATE dial_list_department_settings
+                SET wa_channel = %s, wa_templates = %s::jsonb, updated_by = %s,
+                    updated_at = (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Almaty')
+                WHERE department_id = %s
+            """, (channel or "", json.dumps(templates, ensure_ascii=False), changed_by, int(department_id)))
+        log.info("dial_list: сообщения о подписании отдела %s: %s, шаблонов %d (пользователь %s)", department_id,
+                 "включены" if channel else "выключены", len(templates), changed_by)
+        return self._syntony_settings(self.department_settings(department_id))
+
+    @staticmethod
+    def _syntony_template(known, raw):
+        """Разрешённый шаблон для wa_templates: сам шаблон — от Syntony, от руководителя — только параметры."""
+        if not known or not known["supported"]:
+            title = str((known or raw).get("title") or raw.get("id") or "")[:WA_TEMPLATE_TITLE_MAX]
+            raise DialListError(f"Шаблон «{title}» Syntony с этого номера не отправляет — обновите страницу")
+        params = [" ".join(str(p or "").split()) for p in (raw.get("params") or [])][:known["params_count"]]
+        if len(params) < known["params_count"] or not all(params):
+            raise DialListError(f"Шаблон «{known['title']}»: заполните все параметры")
+        if any(len(p) > WA_PARAM_MAX for p in params):
+            raise DialListError(f"Шаблон «{known['title']}»: параметр длиннее {WA_PARAM_MAX} символов")
+        unknown = [p for value in params for p in _WA_PLACEHOLDER_RE.findall(value) if p not in WA_PLACEHOLDERS]
+        if unknown:
+            raise DialListError(f"Шаблон «{known['title']}»: подстановки {unknown[0]} нет")
+        return {"id": known["id"], "name": known["name"], "language": known["language"], "title": known["title"],
+                "text": known["text"][:WA_TEMPLATE_TEXT_MAX], "params": params, "type": known["type"]}
+
+    def _sign_templates(self, settings):
+        """Разрешённые шаблоны о подписании: {id: шаблон}. Пусто — отдел не удалённый КЦ или сообщения не настроены
+        (номер, шаблон, ключ): кнопки в телефоне нет."""
+        if is_autodial(settings) or not settings.get("wa_channel") or not self._syntony.configured():
+            return {}
+        return {str(t["id"]): t for t in (settings.get("wa_templates") or []) if isinstance(t, dict) and t.get("name")}
+
+    def _syntony_phone_block(self, settings, operator_name):
+        """Блок whatsapp телефону удалённого КЦ: шаблоны с текстом для подтверждения. None — не настроено."""
+        templates = self._sign_templates(settings)
+        if not templates:
+            return None
+        return {"enabled": True,
+                "templates": [{"id": key, "title": syntony_messages.phone_title(t, len(templates) > 1),
+                               "text": wa_preview(t.get("text"), t.get("params"), operator_name)}
+                              for key, t in templates.items()]}
+
+    @staticmethod
+    def _message_sent_fields(sent_at):
+        return {"message_sent": {"at": _iso(sent_at),
+                                 "label": syntony_messages.sent_label(sent_at, WA_RESEND_HOURS, _utcnow())}}
+
+    def _attach_message_sent(self, cur, items):
+        """Кому сообщение уже ушло за последние WA_RESEND_HOURS — message_sent строке (очередь, идущий звонок, вкладки
+        итогов): телефон гасит кнопку и пишет, когда можно снова. Решает всё равно сервер (_claim_sign_message)."""
+        leads = sorted({str(item["lead_id"]) for item in items if item.get("lead_id")})
+        if not leads:
+            return
+        cur.execute("""
+            SELECT lead_id, MAX(COALESCE(sent_at, created_at)) FROM dial_list_wa_messages
+            WHERE lead_id = ANY(%s::uuid[]) AND status = 'sent'
+              AND COALESCE(sent_at, created_at) > CURRENT_TIMESTAMP - make_interval(hours => %s)
+            GROUP BY lead_id
+        """, (leads, WA_RESEND_HOURS))
+        sent = {str(r[0]): r[1] for r in cur.fetchall()}
+        for item in items:
+            if str(item.get("lead_id")) in sent:
+                item.update(self._message_sent_fields(sent[str(item["lead_id"])]))
+
+    def _claim_sign_message(self, cur, ctx, lead_id, template, attempt_ref):
+        """Право на одно сообщение водителю: свой, не подписал, за последние WA_RESEND_HOURS ему не писали (водитель —
+        номер или ИИН, строк у него бывает две: базы соседних месяцев). Строка журнала 'sending' — до запроса.
+        → {id, phone, full_name, resumed_at}; resumed_at — прошлая попытка осталась без ответа: повторяем её ключом."""
+        cur.execute("""
+            SELECT l.phone_norm, l.full_name, l.department_id, l.iin, l.signed_at, l.sign_status,
+                   EXISTS (SELECT 1 FROM dial_list_assignments a
+                           WHERE a.lead_id = l.id AND a.operator_id = %(me)s AND a.state = 'issued'),
+                   (SELECT t.operator_id FROM dial_list_attempts t
+                    JOIN dial_list_assignments a ON a.id = t.assignment_id
+                    WHERE a.lead_id = l.id ORDER BY t.requested_at DESC LIMIT 1)
+            FROM dial_list_leads l WHERE l.id = %(lead)s
+        """, {"me": ctx["user_id"], "lead": lead_id})
+        row = cur.fetchone()
+        if not row or int(row[2]) != ctx["department_id"]:
+            raise DialListError("Водитель не найден", 404)
+        phone, full_name, iin = row[0] or "", row[1] or "", row[3] or ""
+        if not row[6] and row[7] != ctx["user_id"]:
+            raise DialListError("Это не ваш водитель: писать можно тем, кому вы звоните", 403)
+        if row[4] is not None or row[5] == signing.PROCESSING:
+            raise DialListError(syntony_messages.ALREADY_SIGNED, 409)
+        if not phone or is_report_only_phone(phone):
+            raise DialListError(syntony_messages.NO_PHONE, 409)
+        # Два оператора разом (строки водителя в базах двух месяцев): второй ждёт строку журнала первого.
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"dial_list_message:{ctx['department_id']}:{phone}",))
+        cur.execute("""
+            SELECT w.id, w.status, w.created_at, COALESCE(w.sent_at, w.created_at)
+            FROM dial_list_wa_messages w JOIN dial_list_leads l ON l.id = w.lead_id
+            WHERE l.department_id = %(department)s AND (l.phone_norm = %(phone)s OR (%(iin)s <> '' AND l.iin = %(iin)s))
+              AND w.status IN ('sending', 'sent')
+              AND COALESCE(w.sent_at, w.created_at) > CURRENT_TIMESTAMP - make_interval(hours => %(hours)s)
+            ORDER BY w.created_at DESC LIMIT 1
+        """, {"department": ctx["department_id"], "phone": phone, "iin": iin, "hours": WA_RESEND_HOURS})
+        last, now = cur.fetchone(), _utcnow()
+        if last and last[1] == "sent":
+            raise DialListError(syntony_messages.sent_label(last[3], WA_RESEND_HOURS, now), 409)
+        if last and now - last[2] < timedelta(seconds=WA_SENDING_GRACE_SEC):
+            raise DialListError(syntony_messages.IN_PROGRESS, 409)
+        if last:
+            return {"id": str(last[0]), "phone": phone, "full_name": full_name, "resumed_at": last[2]}
+        cur.execute("""
+            INSERT INTO dial_list_wa_messages (department_id, lead_id, attempt_id, operator_id, template_id,
+                                               template_title, status)
+            VALUES (%s, %s, %s, %s, %s, %s, 'sending') RETURNING id
+        """, (ctx["department_id"], lead_id, attempt_ref, ctx["user_id"], template["id"][:WA_TEMPLATE_ID_MAX],
+              str(template.get("title") or "")[:WA_TEMPLATE_TITLE_MAX]))
+        return {"id": str(cur.fetchone()[0]), "phone": phone, "full_name": full_name, "resumed_at": None}
+
+    def _send_sign_message(self, ctx, lead_id, template_id, attempt_id=None):
+        """Сообщение водителю о подписании (владелец 15.12.2026): шаблон WhatsApp через Syntony, одному водителю — раз
+        в WA_RESEND_HOURS. Номер водителя — только здесь и в Syntony. Запрос — вне транзакций; Syntony не ответила —
+        строка остаётся 'sending', и следующее нажатие повторит её тем же ключом: второго сообщения не будет."""
+        templates = self._sign_templates(ctx["settings"])
+        if not templates:
+            raise DialListError(syntony_messages.NOT_SET_UP, 409)
+        template = templates.get(str(template_id or "").strip())
+        if not template:
+            raise DialListError("Такого шаблона нет — обновите список", 400)
+        lead_id, attempt_ref = _uuid_or_none(lead_id), _uuid_or_none(attempt_id)
+        if not lead_id:
+            raise DialListError("Водитель не найден", 404)
+        with self.db._get_cursor() as cur:
+            message = self._claim_sign_message(cur, ctx, lead_id, template, attempt_ref)
+        failed = None
+        try:
+            reply = self._syntony.send_template(
+                message["phone"], ctx["settings"]["wa_channel"], template["name"], template["language"],
+                syntony_messages.parameters(template.get("params"), message["full_name"],
+                                            first_name_of(message["full_name"]), ctx["name"]),
+                syntony_messages.KEY_PREFIX + message["id"])
+            if reply["failed"]:
+                failed = syntony_messages.SyntonyError("delivery_failed")
+        except syntony_messages.SyntonyError as exc:
+            failed = exc
+        if failed:
+            error = scrub_digits(syntony_messages.manager_text(failed))
+            with self.db._get_cursor() as cur:
+                cur.execute("UPDATE dial_list_wa_messages SET status = %s, error = %s WHERE id = %s",
+                            ("sending" if failed.unknown else "failed", error, message["id"]))
+            log.warning("dial_list: сообщение водителю %s не отправлено (оператор %s): %s%s", lead_id, ctx["user_id"],
+                        failed.code, " — неизвестно, ушло ли" if failed.unknown else "")
+            raise DialListError(syntony_messages.NO_ANSWER if failed.unknown
+                                else syntony_messages.error_text(failed, _utcnow()), 502)
+        # Повтор той же отправки, а она, оказывается, дошла ещё тогда: время, оператор и шаблон — прежние.
+        arrived_before = reply["duplicate"] and message["resumed_at"] is not None
+        with self.db._get_cursor() as cur:
+            cur.execute("""
+                UPDATE dial_list_wa_messages
+                SET status = 'sent', error = '', provider_message_id = %s, channel = %s,
+                    sent_at = CASE WHEN %s THEN created_at ELSE CURRENT_TIMESTAMP END
+                WHERE id = %s RETURNING sent_at
+            """, (reply["message_id"], reply["phone"][:16], arrived_before, message["id"]))
+            sent_at = cur.fetchone()[0]
+            if message["resumed_at"] is not None and not arrived_before:
+                cur.execute("""
+                    UPDATE dial_list_wa_messages
+                    SET operator_id = %s, attempt_id = %s, template_id = %s, template_title = %s WHERE id = %s
+                """, (ctx["user_id"], attempt_ref, template["id"][:WA_TEMPLATE_ID_MAX],
+                      str(template.get("title") or "")[:WA_TEMPLATE_TITLE_MAX], message["id"]))
+        log.info("dial_list: сообщение о подписании водителю %s отправлено (оператор %s, шаблон %s)", lead_id,
+                 ctx["user_id"], template["id"])
+        return {"sent": True, "sent_at": _iso(sent_at), "lead_id": lead_id,
+                "template_title": syntony_messages.phone_title(template, len(templates) > 1),
+                **self._message_sent_fields(sent_at)}
 
     def _after_wa_sent(self, message_id, license_id, phone, full_name, lead_id, operator_id):
         """После отправки шаблона, своим потоком: имя чата = ФИО водителя, затем ответственный — оператор.

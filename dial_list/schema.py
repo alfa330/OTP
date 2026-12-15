@@ -44,8 +44,9 @@ oktell_guard. Порядок внутри: CREATE TABLE → ALTER → CREATE IND
     dial_list_offers               акции и офферы отдела (автообзвон Тез КЦ): что
                                    оператор может предложить водителю в разговоре.
     dial_list_attempt_offers       какие офферы оператор отметил в итоге звонка.
-    dial_list_wa_messages          журнал и outbox отправок шаблона WhatsApp
-                                   (ChatApp) водителю: строка пишется до запроса.
+    dial_list_wa_messages          журнал и outbox отправок шаблона WhatsApp водителю:
+                                   у Тез — ChatApp, у удалённого КЦ — Syntony
+                                   (syntony_messages.py); строка пишется до запроса.
     dial_list_wa_media             файл шаблона с вложением (картинка, видео, PDF):
                                    загружает руководитель, уходит в ChatApp с шаблоном.
     dial_list_sign_report_chats    в какие Telegram-группы отдел шлёт картинку
@@ -406,6 +407,9 @@ DDL = [
     "ALTER TABLE dial_list_department_settings ADD COLUMN IF NOT EXISTS wa_license_id INTEGER",
     "ALTER TABLE dial_list_department_settings ADD COLUMN IF NOT EXISTS wa_templates JSONB NOT NULL"
     " DEFAULT '[]'::jsonb",
+    # Сообщение о подписании у «Удаленного КЦ» (владелец 15.12.2026, syntony_messages.py): номер WhatsApp в Syntony, с
+    # которого уходят шаблоны wa_templates; '' — выключено. У Тез вместо него — лицензия ChatApp (wa_license_id).
+    "ALTER TABLE dial_list_department_settings ADD COLUMN IF NOT EXISTS wa_channel VARCHAR(16) NOT NULL DEFAULT ''",
     # Сроки лида (автообзвон Тез). У удалённого КЦ next_call_at всегда NULL — пул как раньше.
     #   next_call_at         общий пул не выдаёт лида раньше этого момента (NULL — сразу)
     #   owner_operator_id    чей перезвон/дожим; owner_call_at — когда ему звонить;
@@ -519,6 +523,9 @@ DDL = [
     "ALTER TABLE dial_list_wa_messages ADD COLUMN IF NOT EXISTS name_status VARCHAR(16) NOT NULL DEFAULT ''",
     "ALTER TABLE dial_list_wa_messages ADD COLUMN IF NOT EXISTS name_error TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE dial_list_wa_messages ADD COLUMN IF NOT EXISTS name_at TIMESTAMP WITH TIME ZONE",
+    # Номер, с которого сообщение ушло на деле (Syntony, удалённый КЦ): живой диалог водителя на другом нашем номере
+    # Syntony не разрывает и пишет туда. У отправок ChatApp пусто — там лицензия (license_id).
+    "ALTER TABLE dial_list_wa_messages ADD COLUMN IF NOT EXISTS channel VARCHAR(16) NOT NULL DEFAULT ''",
     # Звонки с префиксом (#451, своя маршрутизация исходящих Тез, 20.11.2026): оператор набрал префикс и номер,
     # сервер попросил Binotel позвонить с номера Тез этого префикса (service.route_call). Строка — на каждый
     # запрос, и удавшийся, и нет: сколько так звонят и сколько ждал ответа Binotel (api_ms — «никаких задержек»).
