@@ -116,8 +116,20 @@ CLOSED_REASONS = {
     'spam': 'спам',
 }
 
-# Причина передачи оператору (handoff.reason). Пример из документа Syntony — complaint.
+# Причина передачи оператору (handoff.reason). Пример из документа Syntony — complaint; остальные
+# коды и подписи — из словаря её кабинета, раздел «Уведомления» (сверено 15.12.2026).
 HANDOFF_REASONS = {
+    'low_confidence': 'ИИ не уверен в ответе',
+    'non_standard_request': 'нестандартное обращение',
+    'crm_action_required': 'нужно действие в системе',
+    'finance_question': 'вопрос по деньгам',
+    'explicit_request': 'просит оператора',
+    'repeated_misunderstanding': 'ИИ не понимает водителя',
+    'verifier_failed_after_escalation': 'ответ ИИ дважды не прошёл проверку',
+    'followup_exhausted': 'водитель не ответил на напоминания',
+    'emotional_crisis': 'водитель в тяжёлом состоянии',
+    'legal': 'юридический вопрос',
+    'unspecified': '',
     'complaint': 'жалоба',
     'operator_request': 'просит оператора',
     'human_request': 'просит оператора',

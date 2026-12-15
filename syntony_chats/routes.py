@@ -68,7 +68,10 @@ def _is_data_error(exc):
     return isinstance(exc, (ValueError, UnicodeError))
 
 
-def build_syntony_chats_blueprint(*, db, environ=None, clock=time.time, monotonic=time.monotonic):
+def build_syntony_chats_blueprint(*, db, environ=None, clock=time.time, monotonic=time.monotonic,
+                                  on_message=None):
+    """on_message() — сообщение записано и транзакция закрыта: будит отбивку об отказах ИИ
+    (syntony_alerts). Вызов обязан вернуться сразу — Syntony ждёт ответа 10 секунд."""
     blueprint = Blueprint('syntony_chats', __name__, url_prefix='/api/syntony/chats')
     throttle = _Throttle(monotonic)
     seen_first = {}
@@ -147,6 +150,8 @@ def build_syntony_chats_blueprint(*, db, environ=None, clock=time.time, monotoni
                          type(exc).__name__)
             return _refuse('storage_unavailable', 503)
 
+        if on_message is not None and kind == rules.EVENT_MESSAGE_CREATED:
+            on_message()
         if kind not in seen_first:
             seen_first[kind] = True
             logger.info('Syntony, вебхук чатов: первое событие %s с запуска записано (%s)',

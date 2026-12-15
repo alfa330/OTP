@@ -33,6 +33,7 @@ NAMES = {
 
 # Роли в user-кортеже db.get_user: (id, login, name, role, ...)
 ADMIN = (1, 'admin', 'Админ', 'admin')
+SUPER_ADMIN = (4, 'root', 'Супер-админ', 'super_admin')
 SV = (2, 'sv', 'Супервайзер', 'sv')
 OPERATOR = (3, 'op', 'Оператор', 'operator')
 
@@ -105,6 +106,14 @@ class HelpFlagsTests(unittest.TestCase):
         # /report отвечает только в чате контроля опозданий — в личке его нет.
         self.assertFalse(flags['report'])
         self.assertNotIn('/report', _commands(ns['_bot_help_text'](flags)))
+
+    def test_syntony_refusals_are_only_for_a_super_admin(self):
+        """Группу к отказам ИИ Syntony привязывает только супер-админ (IC-381) — другим не показываем."""
+        ns = _namespace(_FakeDB())
+        for user, expected in ((SUPER_ADMIN, True), (ADMIN, False), (SV, False), (OPERATOR, False)):
+            flags = ns['_bot_help_flags'](user, is_private=True, group_late_chat=None)
+            self.assertEqual(flags['otkazy'], expected, user)
+            self.assertEqual('/otkazy_subscribe' in _commands(ns['_bot_help_text'](flags)), expected)
 
     def test_szov_supervisor_gets_tablo_and_chats_but_not_leads(self):
         ns = _namespace(_FakeDB(department={SV[0]: SZOV_ID}))

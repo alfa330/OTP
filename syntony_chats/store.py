@@ -39,6 +39,18 @@ _MESSAGE_COLUMNS = ('id',) + _MESSAGE_CONTENT + ('content_at',) + _MESSAGE_STATU
 _STUB_COLUMNS = ('id', 'conversation_id') + _MESSAGE_STATUS + ('first_seen_via',)
 
 
+# Кому ещё нужна записанная переписка — отбивке об отказах ИИ (syntony_alerts). Через эти две
+# функции пишут и вебхук, и сторож API, поэтому слушатель видит каждое новое сообщение и снимок,
+# каким бы путём они ни пришли. Зовётся в той же транзакции; свои ошибки ловит сам.
+_listener = None
+
+
+def set_listener(listener):
+    """listener(cursor, message=строка) или listener(cursor, conversation=строка); None — никого."""
+    global _listener
+    _listener = listener
+
+
 def _values(row, columns):
     return [Json(row[name]) if name in _JSON_COLUMNS and row[name] is not None else row[name]
             for name in columns]
@@ -112,7 +124,12 @@ _APPLY_STATUS_SQL = """
 def upsert_conversation(cursor, row):
     """Снимок диалога. True — записан (новый или новее прежнего)."""
     cursor.execute(_UPSERT_CONVERSATION_SQL, _values(row, _CONVERSATION_COLUMNS))
-    return cursor.rowcount > 0
+    written = cursor.rowcount > 0
+    # И не записанный снимок — новость: у двух сообщений одной секунды время события одно, и
+    # передача оператору из второго снимка в таблицу диалогов не попала.
+    if _listener is not None:
+        _listener(cursor, conversation=row)
+    return written
 
 
 def apply_status(cursor, row):
@@ -125,6 +142,10 @@ def upsert_message(cursor, row):
     """Сообщение целиком (содержимое и статус) → 'inserted' / 'updated' / 'unchanged'."""
     cursor.execute(_UPSERT_MESSAGE_SQL, _values(row, _MESSAGE_COLUMNS))
     result = cursor.fetchone()
+    # Содержимое записано: строка новая либо её заполнили (событие статуса могло завести
+    # заготовку раньше самого сообщения). Смена одного статуса слушателю не новость.
+    if result is not None and _listener is not None:
+        _listener(cursor, message=row)
     if result is not None and result[0]:
         return 'inserted'
     status_changed = apply_status(cursor, row)
