@@ -854,15 +854,15 @@ const DialListView = ({ user, showToast, apiBaseUrl, withAccessTokenHeader, canE
                                             showToast={showToast}
                                         />
                                     )}
-                                    {tez && (
-                                        <TezWhatsAppPanel
-                                            apiBaseUrl={apiBaseUrl}
-                                            authHeaders={authHeaders}
-                                            departmentId={selected.department_id}
-                                            canEdit={canEdit}
-                                            showToast={showToast}
-                                        />
-                                    )}
+                                    <TezWhatsAppPanel
+                                        key={`wa-${selected.department_id}`}
+                                        apiBaseUrl={apiBaseUrl}
+                                        authHeaders={authHeaders}
+                                        departmentId={selected.department_id}
+                                        canEdit={canEdit}
+                                        showToast={showToast}
+                                        provider={tez ? 'chatapp' : 'syntony'}
+                                    />
                                     {hostedLines ? (
                                         <div className={`${iosCard} px-4 py-3 text-[13px] text-slate-600`}>
                                             Операторы — на линиях удалённого КЦ: кому включить «Активацию водителей», выбирают во вкладке «Линии».

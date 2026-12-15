@@ -1224,7 +1224,8 @@ const ActivationSection = ({ lead, canCheck, checking, onCheck }) => {
     );
 };
 
-/* Сообщения WhatsApp, которые операторы отправили водителю из карточки звонка. */
+/* Сообщения WhatsApp, которые операторы отправили водителю: у Тез — шаблоны ChatApp, у удалённого КЦ — сообщение о
+   подписании через Syntony (15.12.2026). */
 const WaSection = ({ messages }) => (
     <section className="space-y-1.5">
         <div className={iosGroupLabel}>WhatsApp</div>
@@ -1464,11 +1465,11 @@ const LeadSheet = ({
                                         onRemove={onRemovePhone}
                                     />
                                 )}
-                                {historyReady && Array.isArray(lead.wa_messages) && lead.wa_messages.length > 0 && (
-                                    <WaSection messages={lead.wa_messages} />
-                                )}
                             </>
                         ) : historyReady && lead.sign && <SignSection lead={lead} />}
+                        {historyReady && Array.isArray(lead.wa_messages) && lead.wa_messages.length > 0 && (
+                            <WaSection messages={lead.wa_messages} />
+                        )}
 
                         <NoteSection lead={lead} canEdit={canEdit && historyReady} busy={busy} draft={noteDraft} setDraft={setNoteDraft} onSave={saveNote} />
                     </aside>

@@ -9,7 +9,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 
 import {
-    LIMITS, PROFILE_REMOTE_CC, PROFILE_TEZ, WA_MEDIA, attemptDueText, attemptModeText, departmentsOfProfile,
+    LIMITS, PROFILE_REMOTE_CC, PROFILE_TEZ, WA_MEDIA, WA_TEXT, attemptDueText, attemptModeText, departmentsOfProfile,
     formatFileSize, formatMinutes, leadDue, mediaFileProblem, mirrorSummary,
     normalizeProfile, previewTemplate, registrationLabel, retryPlanText, scheduleFromInputs, serializeOffers,
     serializeWaAllowed, templateBlockReason, templateFileReason, templateMedia, tezSettingsPayload, tripLabel,
@@ -223,4 +223,25 @@ test('пункт меню в обеих ветках, страж маршрут�
     const screen = appSource.slice(appSource.indexOf('{( view === "tez_autodial"'));
     assert.ok(screen.slice(0, 900).includes('profile="tez"'), 'экран раздела — с профилем tez');
     assert.ok(appSource.includes("tez_autodial: ['tez'],"));
+});
+
+test('сообщение о подписании удалённого КЦ: та же панель, слова — Syntony', () => {
+    // Наборы слов одинаковые: пропущенный ключ показал бы на экране undefined.
+    assert.deepEqual(Object.keys(WA_TEXT.syntony).sort(), Object.keys(WA_TEXT.chatapp).sort());
+    const shown = Object.values(WA_TEXT.syntony).filter((v) => typeof v === 'string').join(' ');
+    assert.doesNotMatch(shown, /ChatApp|[Лл]ицензи/);
+    assert.equal(WA_TEXT.syntony.senderName({ id: 77005550100, name: '+7 700 555 01 00' }), '+7 700 555 01 00');
+    assert.equal(WA_TEXT.syntony.senderName({ id: '77005550100' }), '+77005550100');
+    assert.equal(WA_TEXT.chatapp.senderName({ id: 70651, name: 'Тез' }), 'Тез · 70651');
+    // Почему шаблон не включить — словами сервера.
+    assert.equal(templateBlockReason({ status: 'APPROVED', type: 'TEXT', supported: false,
+        block_reason: 'рекламный — Syntony не разрешила' }), 'рекламный — Syntony не разрешила');
+    assert.equal(templateBlockReason({ status: 'APPROVED', type: 'TEXT', supported: true, block_reason: '' }), '');
+});
+
+test('карточка водителя показывает отправки WhatsApp и удалённому КЦ, не только Тез', () => {
+    const card = readFileSync(new URL('../src/components/dial_list/DialListJournal.jsx', import.meta.url), 'utf8');
+    // Блок стоит после развилки «Тез — поездки, удалённый КЦ — подписание», а не внутри ветки Тез.
+    const fork = card.indexOf(') : historyReady && lead.sign && <SignSection lead={lead} />}');
+    assert.ok(fork > 0 && card.indexOf('<WaSection messages={lead.wa_messages} />') > fork);
 });

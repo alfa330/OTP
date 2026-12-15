@@ -480,6 +480,40 @@ export const WA_SUBSTITUTIONS = [
     { key: '{operator}', label: 'имя оператора' },
 ];
 
+/* Через кого отдел пишет водителям. Тез и обзвоны СЗоК — ChatApp («Лицензия» — их номер WhatsApp), удалённый КЦ —
+   Syntony: сообщение о подписании (владелец 15.12.2026). Настройка одна и та же, слова — свои. */
+const mediaHint = 'Разрешить можно утверждённые в WhatsApp шаблоны: текстовые и с вложением. К шаблону с вложением загрузите файл — картинку (JPEG или PNG до 5 МБ), видео (MP4 до 16 МБ) или PDF (до 16 МБ): водитель получит его вместе с текстом, без файла шаблон не включается.';
+export const WA_TEXT = {
+    chatapp: {
+        service: 'ChatApp',
+        title: 'WhatsApp',
+        hint: 'Оператор отправляет водителю сообщение по разрешённому шаблону кнопкой «WhatsApp» в карточке звонка. Отправляет сервер через ChatApp; номер водителя не уходит ни в телефон, ни на сайт. Одному водителю — не чаще раза в сутки.',
+        sender: 'Лицензия ChatApp',
+        senderHint: 'Через какую лицензию (номер WhatsApp Тез) уходят сообщения. «Выключен» — кнопки «WhatsApp» у операторов нет.',
+        senderName: (l) => (l.name ? `${l.name} · ${l.id}` : `Лицензия ${l.id}`),
+        saveFirst: 'Сохраните лицензию — после этого здесь появятся её шаблоны',
+        pickFirst: 'Выберите лицензию и сохраните — появятся её шаблоны',
+        noTemplates: 'В ChatApp нет шаблонов',
+        templatesHint: mediaHint,
+        saved: 'WhatsApp сохранён. Телефоны подхватят шаблоны при следующем обновлении',
+        off: 'WhatsApp выключен',
+    },
+    syntony: {
+        service: 'Syntony',
+        title: 'Сообщение о подписании',
+        hint: 'Оператор отправляет водителю шаблон WhatsApp кнопкой в телефоне: из списка, во время звонка и в окне итога. Отправляет сервер через Syntony, номер водителя оператор не видит. Одному водителю — раз в сутки; подписавшему — нельзя.',
+        sender: 'Номер отправки',
+        senderHint: 'С какого номера WhatsApp водитель получит сообщение. В списке — официальные номера Syntony. «Выключен» — кнопки у операторов нет.',
+        senderName: (l) => l.name || `+${l.id}`,
+        saveFirst: 'Сохраните номер — после этого здесь появятся его шаблоны',
+        pickFirst: 'Выберите номер и сохраните — появятся его шаблоны',
+        noTemplates: 'У этого номера нет одобренных шаблонов',
+        templatesHint: 'Включите шаблон, который отправляют операторы. Включено несколько — оператор выбирает.',
+        saved: 'Сохранено. Телефоны подхватят шаблон при следующем обновлении списка',
+        off: 'Сообщения о подписании выключены',
+    },
+};
+
 /** Имя водителя по правилу {first_name}: второе слово ФИО, нет — первое. */
 export const firstNameOf = (fullName) => {
     const parts = String(fullName ?? '').trim().split(/\s+/).filter(Boolean);
@@ -520,6 +554,8 @@ export const templateMedia = (template) => WA_MEDIA[String(template?.type ?? '')
 export const templateBlockReason = (template) => {
     if (!template) return 'нет в ChatApp';
     if (template.supported === true) return '';
+    // Syntony сама говорит, почему шаблон не отправить.
+    if (template.block_reason) return template.block_reason;
     if (String(template.status ?? '').toUpperCase() !== 'APPROVED') return 'не утверждён в WhatsApp';
     const type = String(template.type ?? '').toUpperCase();
     if (type !== 'TEXT' && !WA_MEDIA[type]) return 'не поддерживается';

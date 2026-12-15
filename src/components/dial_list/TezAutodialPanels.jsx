@@ -8,7 +8,7 @@ import useStableCallback from '../wiki/useStableCallback';
 import { TEZ_STATUS_STYLE } from '../monitoring/tezWallboardShared';
 import ResetListButton from './ResetListButton';
 import {
-    OFFERS_MAX, OFFER_DESCRIPTION_MAX, OFFER_TITLE_MAX, WA_PARAM_MAX, WA_SUBSTITUTIONS, WA_TEMPLATES_MAX,
+    OFFERS_MAX, OFFER_DESCRIPTION_MAX, OFFER_TITLE_MAX, WA_PARAM_MAX, WA_SUBSTITUTIONS, WA_TEMPLATES_MAX, WA_TEXT,
     formatFileSize, liveStatusMeta, mediaFileProblem, offersSnapshot, previewTemplate, serializeOffers,
     serializeWaAllowed, templateBlockReason, templateFileReason, templateMedia, templateVariableCount,
     validateOffers, validateWaAllowed, waSnapshot,
@@ -16,8 +16,9 @@ import {
 
 /*
  * Панели раздела «Воронка ОП Tez» (15.10.2026, до 03.11.2026 — «Автообзвон Тез»), которых у «Удаленного КЦ» нет:
- * строка оператора с живым статусом, «Акции и офферы», «WhatsApp». Остальное раздел
- * берёт у удалённого КЦ с параметром profile='tez' (DialListView и соседи).
+ * строка оператора с живым статусом, «Акции и офферы». «WhatsApp» — общая: у удалённого КЦ это «Сообщение о
+ * подписании» через Syntony (15.12.2026). Остальное раздел берёт у удалённого КЦ с параметром profile='tez'
+ * (DialListView и соседи).
  *
  * Правила владельца: пояснения — под «i», на экране числа и названия; цвет — только
  * со смыслом; showToast нестабилен — только через useStableCallback, в зависимости
@@ -417,8 +418,10 @@ const MediaThumb = ({ apiBaseUrl, authHeaders, departmentId, templateId, media }
  * (владелец 06.11.2026), он уходит в ChatApp вместе с шаблоном. У каждого разрешённого —
  * параметры {{1}}, {{2}}… с подстановками {name}, {first_name}, {operator}. Номер
  * водителя не уходит ни в телефон, ни на сайт: сообщение отправляет сервер.
+ * provider 'syntony' — удалённый КЦ: вместо лицензии номер отправки, шаблоны — его же (WA_TEXT).
  */
-export const TezWhatsAppPanel = ({ apiBaseUrl, authHeaders, departmentId, canEdit = true, showToast }) => {
+export const TezWhatsAppPanel = ({ apiBaseUrl, authHeaders, departmentId, canEdit = true, showToast, provider = 'chatapp' }) => {
+    const words = WA_TEXT[provider] || WA_TEXT.chatapp;
     const toast = useStableCallback((msg, kind = 'success') => showToast?.(msg, kind));
     const [data, setData] = useState(null);
     const [licenseId, setLicenseId] = useState(LICENSE_OFF);
@@ -489,10 +492,10 @@ export const TezWhatsAppPanel = ({ apiBaseUrl, authHeaders, departmentId, canEdi
     const licenses = Array.isArray(data?.licenses) ? data.licenses : [];
     const licenseOptions = [
         { value: LICENSE_OFF, label: 'Выключен' },
-        ...licenses.map((l) => ({ value: String(l.id), label: l.name ? `${l.name} · ${l.id}` : `Лицензия ${l.id}` })),
-        // Лицензия из базы, которой нет в ответе ChatApp (ChatApp не ответил): не теряем её.
+        ...licenses.map((l) => ({ value: String(l.id), label: words.senderName(l) })),
+        // Лицензия (номер) из базы, которой нет в ответе ChatApp или Syntony (не ответили): не теряем её.
         ...(licenseId !== LICENSE_OFF && !licenses.some((l) => String(l.id) === licenseId)
-            ? [{ value: licenseId, label: `Лицензия ${licenseId}` }] : []),
+            ? [{ value: licenseId, label: words.senderName({ id: licenseId }) }] : []),
     ];
 
     const isAllowed = (id) => allowed.some((t) => t.id === String(id));
@@ -562,7 +565,7 @@ export const TezWhatsAppPanel = ({ apiBaseUrl, authHeaders, departmentId, canEdi
             const body = await resp.json().catch(() => ({}));
             // Ответ со списком шаблонов — как GET; без него перечитываем.
             if (Array.isArray(body?.allowed) && Array.isArray(body?.templates)) accept(body); else await load();
-            toast(licenseValue == null ? 'WhatsApp выключен' : 'WhatsApp сохранён. Телефоны подхватят шаблоны при следующем обновлении', 'success');
+            toast(licenseValue == null ? words.off : words.saved, 'success');
         } catch (e) {
             toast(e.message || 'Не удалось сохранить WhatsApp', 'error');
         } finally {
@@ -578,8 +581,8 @@ export const TezWhatsAppPanel = ({ apiBaseUrl, authHeaders, departmentId, canEdi
         <section className="space-y-1.5">
             <div className="flex items-center justify-between gap-3 px-1">
                 <div className="flex items-center gap-1.5">
-                    <span className={iosGroupLabel}>WhatsApp</span>
-                    <IosHint text="Оператор отправляет водителю сообщение по разрешённому шаблону кнопкой «WhatsApp» в карточке звонка. Отправляет сервер через ChatApp; номер водителя не уходит ни в телефон, ни на сайт. Одному водителю — не чаще раза в сутки." />
+                    <span className={iosGroupLabel}>{words.title}</span>
+                    <IosHint text={words.hint} />
                 </div>
                 {data && <span className="text-[11.5px] text-slate-500">Разрешено: {allowed.length} из {WA_TEMPLATES_MAX}</span>}
             </div>
@@ -595,8 +598,8 @@ export const TezWhatsAppPanel = ({ apiBaseUrl, authHeaders, departmentId, canEdi
                     <>
                         <div className="flex flex-col gap-2 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
                             <div className="flex items-center gap-1.5 text-[13.5px] text-slate-800">
-                                Лицензия ChatApp
-                                <IosHint text="Через какую лицензию (номер WhatsApp Тез) уходят сообщения. «Выключен» — кнопки «WhatsApp» у операторов нет." />
+                                {words.sender}
+                                <IosHint text={words.senderHint} />
                             </div>
                             <CustomSelect
                                 className="w-full sm:w-72"
@@ -605,17 +608,17 @@ export const TezWhatsAppPanel = ({ apiBaseUrl, authHeaders, departmentId, canEdi
                                 onChange={changeLicense}
                                 options={licenseOptions}
                                 disabled={!canEdit}
-                                ariaLabel="Лицензия ChatApp"
+                                ariaLabel={words.sender}
                             />
                         </div>
                         {data.error && (
                             <div className="border-t border-slate-100 bg-amber-50 px-4 py-2.5 text-[12.5px] text-amber-800">
-                                ChatApp: {data.error}
+                                {words.service}: {data.error}
                             </div>
                         )}
                         <div className="flex items-center gap-1.5 border-t border-slate-100 px-4 pb-1 pt-3">
                             <span className="text-[12px] font-medium text-slate-500">Шаблоны</span>
-                            <IosHint text={`Разрешить можно утверждённые в WhatsApp шаблоны: текстовые и с вложением. К шаблону с вложением загрузите файл — картинку (JPEG или PNG до 5 МБ), видео (MP4 до 16 МБ) или PDF (до 16 МБ): водитель получит его вместе с текстом, без файла шаблон не включается. В параметрах {{1}}, {{2}}… можно подставить: ${substitutions}. Под параметрами — текст, каким его получит водитель (подстановки — образцом).`} />
+                            <IosHint text={`${words.templatesHint} В параметрах {{1}}, {{2}}… можно подставить: ${substitutions}. Под параметрами — текст, каким его получит водитель (подстановки — образцом).`} />
                         </div>
                         <input
                             ref={fileRef}
@@ -626,14 +629,13 @@ export const TezWhatsAppPanel = ({ apiBaseUrl, authHeaders, departmentId, canEdi
                         <ul className="divide-y divide-slate-100">
                             {licenseSwitched && (
                                 <li className="px-4 py-5 text-center text-[13px] text-slate-500">
-                                    Сохраните лицензию — после этого здесь появятся её шаблоны
+                                    {words.saveFirst}
                                 </li>
                             )}
                             {!licenseSwitched && templates.length === 0 && !orphans.length && (
                                 <li className="px-4 py-5 text-center text-[13px] text-slate-500">
-                                    {data.error ? 'Список шаблонов ChatApp сейчас недоступен'
-                                        : savedLicense === LICENSE_OFF ? 'Выберите лицензию и сохраните — появятся её шаблоны'
-                                            : 'В ChatApp нет шаблонов'}
+                                    {data.error ? `Список шаблонов ${words.service} сейчас недоступен`
+                                        : savedLicense === LICENSE_OFF ? words.pickFirst : words.noTemplates}
                                 </li>
                             )}
                             {!licenseSwitched && templates.map((t) => {
@@ -688,7 +690,7 @@ export const TezWhatsAppPanel = ({ apiBaseUrl, authHeaders, departmentId, canEdi
                                         <div className="min-w-0 flex-1">
                                             <div className="flex flex-wrap items-center gap-1.5">
                                                 <span className="truncate text-[13.5px] font-medium text-slate-800">{t.title || t.id}</span>
-                                                <IosBadge tone="amber">нет в ответе ChatApp</IosBadge>
+                                                <IosBadge tone="amber">нет в ответе {words.service}</IosBadge>
                                             </div>
                                         </div>
                                         {canEdit && (
