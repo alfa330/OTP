@@ -11,6 +11,7 @@ from datetime import timedelta, timezone
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
+from syntony_chats import szov
 from syntony_inbox.rules import handoff_reason_label
 
 from . import phrases
@@ -89,6 +90,12 @@ HANDOFF_SOURCES = {
 }
 
 
+def is_support(channel_id):
+    """Номер техподдержки (СЗоВ) — тот же список, что у табло и «Чатов Syntony». Пишут туда
+    действующие водители: «хочу работать» и «тіркеп беріңіз» там чаще про тариф."""
+    return str(channel_id or '') in szov.channel_ids()
+
+
 def classify(text):
     """Ответ ИИ → (вид, что именно, ясна ли регистрация из самого ответа) или None."""
     verdict = phrases.classify(text)
@@ -130,18 +137,18 @@ def unanswered(messages):
     return [message for message in messages[start:] if _is_inbound(message)]
 
 
-def topic(messages, *, certain=False, ai_text='', summary=''):
+def topic(messages, *, certain=False, ai_text='', summary='', support=False):
     """О чём случай: 'registration', 'reregistration' или None — не про регистрацию.
 
     certain — регистрация названа в самом ответе ИИ. Иначе её ищем в кратком содержании передачи,
     в словах водителя и в том, что ИИ сам вёл регистрацию, — но только после последней
-    состоявшейся."""
+    состоявшейся. support — чат на номере техподдержки: от водителя нужна прямая просьба."""
     recent = after_done(list(messages))
     words = [message.get('text') or '' for message in recent if _is_inbound(message)]
-    asked = [text for text in words if phrases.wants_registration(text)]
-    if not (certain or asked or phrases.summary_about_registration(summary)
-            or any(phrases.is_flow(message.get('text')) for message in recent
-                   if message.get('direction') == 'outbound' and message.get('sender_type') != 'human')):
+    asked = [text for text in words if phrases.wants_registration(text, support)]
+    led = any(phrases.is_flow(message.get('text')) for message in recent
+              if message.get('direction') == 'outbound' and message.get('sender_type') != 'human')
+    if not (certain or asked or led or phrases.summary_about_registration(summary)):
         return None
     again = phrases.is_again(ai_text, summary, *asked) or phrases.is_again(*words[-6:])
     return TOPIC_REREGISTRATION if again else TOPIC_REGISTRATION
@@ -168,6 +175,8 @@ def silent_needs_reply(messages):
                for message in waiting)
 
 
+VOICE_PREFIX = 'голосовое: '     # так в словах водителя подписана расшифровка
+WORDS_BETWEEN = ' / '
 _MEDIA_WORDS = {'audio': 'голосовое', 'image': 'фото', 'document': 'файл', 'video': 'видео',
                 'location': 'геопозиция', 'sticker': 'стикер'}
 
@@ -182,7 +191,7 @@ def client_words(messages, limit=400):
         if not _is_inbound(message):
             continue
         text = ' '.join(str(message.get('text') or '').split())
-        shown = ('голосовое: ' + text if message.get('voice') else text) if text \
+        shown = (VOICE_PREFIX + text if message.get('voice') else text) if text \
             else _MEDIA_WORDS.get(message.get('content_type'), '')
         if not shown or (words and words[-1] == shown):
             continue
@@ -190,7 +199,7 @@ def client_words(messages, limit=400):
             asked.append(len(words))
         words.append(shown)
     picked = sorted(set(asked[-1:]) | set(range(len(words))[-2:]))
-    return short(' / '.join(words[index] for index in picked), limit)
+    return short(WORDS_BETWEEN.join(words[index] for index in picked), limit)
 
 
 # ── Подписи ─────────────────────────────────────────────────────────────────
@@ -214,6 +223,13 @@ def local(moment):
 
 def day_start(now):
     return local(now).replace(hour=0, minute=0, second=0, microsecond=0)
+
+
+def asked_in(client_text, support=False):
+    """Есть ли просьба о регистрации в словах водителя, записанных в самом случае (client_words):
+    они остаются, когда переписку уже убрали, и в них же расшифровка голосового."""
+    return any(phrases.wants_registration(part.strip().removeprefix(VOICE_PREFIX), support)
+               for part in str(client_text or '').split(WORDS_BETWEEN))
 
 
 def short(text, limit):

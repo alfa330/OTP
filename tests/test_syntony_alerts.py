@@ -175,6 +175,56 @@ def test_driver_talks_about_something_else(text):
     assert not phrases.wants_registration(text)
 
 
+@pytest.mark.parametrize('text', [
+    'Тіркеп бересізбе', 'Хочу зарегистрироваться у вас', 'Перерегистрация', 'Перерегистрация аккаунта на грузовой тариф',
+    'хотел подключиться к вашему таксопарку', 'Пеши курьер ашып бере аласыздарма',
+])
+def test_direct_request_counts_on_a_support_line_too(text):
+    assert phrases.wants_registration(text, support=True)
+
+
+@pytest.mark.parametrize('text', [
+    'Грузовои тариф тыркеп бересзба', 'М кузовқа тіркеу керек 2 грузчик', 'Осы өлшемдерді тіркеп берсеңіз',
+    'Я хотел регистрироваться как ип. Что нужно сделать?', 'Хочу работать на комфорте', 'Можно работать без тарифа курьер?',
+    'Я перерегистрировался',
+])
+def test_service_request_of_an_acting_driver_is_not_registration(text):
+    """На номера техподдержки пишут те, кто уже ездит: «тіркеп беріңіз» там — это и тариф, и кузов."""
+    assert not phrases.wants_registration(text, support=True)
+
+
+@pytest.mark.parametrize('text', [
+    'Водитель из Шымкента хотел перерегистрироваться с легкового такси на грузовой, но оператор не смог решить это.',
+    'Водитель хочет зарегистрироваться пешим курьером в Астане, прислал удостоверение',
+    'Новый водитель, документы собраны, нужно оформить заявку вручную',
+    'Водитель хочет перейти в наш парк из другого таксопарка', 'Аккаунт водителя в архиве, нужно восстановить',
+    'Заявка на регистрацию не прошла, права привязаны к другому профилю', 'Водитель спрашивает статус регистрации',
+    'Клиент хочет работать водителем, есть своя машина', 'Жүргізуші паркке тіркелгісі келеді, құжаттарын жіберді',
+    'Водитель не прошёл регистрацию, система отклонила заявку', 'Просит удалить аккаунт и зарегистрировать заново',
+    'Водитель просит перерегистрацию на грузовой тариф', 'Водитель просит перевести его в наш парк',
+    'Нужна регистрация курьером на авто', 'Хочет пройти регистрацию, отправил номер телефона и фото удостоверения',
+    'Водитель просит зарегистрировать номер супруга курьером',
+])
+def test_summary_about_registration(text):
+    assert phrases.summary_about_registration(text)
+
+
+@pytest.mark.parametrize('text', [
+    'Водитель просит подключить тариф «Грузовой» к аккаунту, указал размеры кузова',
+    'Водитель зарегистрирован в парке, не приходят заказы', 'Город регистрации — Алматы, не может войти в приложение',
+    'Номер регистрации указан, просит подключить брендинг', 'Почему не начислен бонус после регистрации друга',
+    'Водитель просит удалить аккаунт, прислал селфи с удостоверением', 'Водитель хочет сменить номер телефона в профиле',
+    'Водитель просит перевести аккаунт на самозанятость', 'Водитель зарегистрировался сам, но заказов нет',
+    'Водитель хочет работать на двух тарифах одновременно', 'Тіркелген нөмірі бойынша баланс шықпай тұр', '', None,
+    'Водитель прошёл регистрацию, но не видит заказы', 'Регистрационный номер автомобиля указан, просит Комфорт',
+    'Прислал свидетельство о регистрации ТС, просит сменить автомобиль', 'Просит зарегистрировать термокороб',
+    'Водитель просит зарегистрировать грузовой тариф', 'Водитель парка Центр регистрации просит вывести деньги',
+    'Водитель просит зарегистрировать новую машину вместо старой', 'Нужна регистрация брендинга, фото отправлены',
+])
+def test_summary_about_something_else(text):
+    assert not phrases.summary_about_registration(text)
+
+
 @pytest.mark.parametrize('text, expected', [
     ('Спасибо большое!', True), ('рахмет', True), ('ок 👍', True), ('5 ⭐⭐⭐⭐⭐', True), ('Жақсы, рақмет', True),
     ('👍', True), ('Да', False), ('иә', False), ('Астана', False), ('А когда ответят?', False),
@@ -212,6 +262,26 @@ def test_topic_forgets_what_was_before_a_successful_registration():
     before = [msg('Хочу зарегистрироваться'), msg(ASKS_TO_REGISTER, 'ai'), done]
     assert rules.topic(before + [msg('Как вывести деньги?')]) is None
     assert rules.topic(before + [msg('Нужна перерегистрация на грузовой')]) == rules.TOPIC_REREGISTRATION
+
+
+def test_request_is_found_in_the_saved_words_of_the_driver():
+    words = rules.client_words([msg('Мені тіркеп беріңізші'), msg('Алматы'), dict(msg('Камри 50'), voice=True)])
+    assert words == 'Мені тіркеп беріңізші / Алматы / голосовое: Камри 50'
+    assert rules.asked_in(words, support=True) and rules.asked_in('голосовое: Тіркеп беріңізші', support=True)
+    assert rules.asked_in('Хочу работать на комфорте') and not rules.asked_in('Хочу работать на комфорте', support=True)
+    assert not rules.asked_in('Алматы / фото', support=True) and not rules.asked_in(None)
+
+
+def test_support_line_needs_a_direct_request():
+    """«Хочу работать на комфорте» и «грузовой тариф тіркеп беріңіз» на номере техподдержки — не
+    регистрация. А если её вёл сам ИИ — да: за месяц там таких чатов семь, и почти все о ней."""
+    words = [msg('Хочу работать на комфорте')]
+    assert rules.topic(words) == rules.TOPIC_REGISTRATION and rules.topic(words, support=True) is None
+    assert rules.topic([msg(ASKS_TO_REGISTER, 'ai'), msg('Алматы')], support=True) == rules.TOPIC_REGISTRATION
+    assert rules.topic([msg('Грузовой тариф тіркеп беріңізші')], support=True) is None
+    assert rules.topic([msg('Мені тіркеп беріңізші')], support=True) == rules.TOPIC_REGISTRATION
+    assert rules.topic([], certain=True, support=True) == rules.TOPIC_REGISTRATION
+    assert rules.is_support('b40df588-75cc-4562-be29-b1e73580fd49') and not rules.is_support('op') and not rules.is_support(None)
 
 
 @pytest.mark.parametrize('messages, ai_text, summary', [
@@ -669,6 +739,38 @@ def test_subscribe_binds_the_group_and_shows_the_kinds(commands):
     again = Message()
     commands.run('otkazy_subscribe', again)
     assert 'Группа уже привязана' in again.replies[0]
+
+
+def test_group_that_is_upgraded_while_being_bound_still_gets_the_answer(commands):
+    """15.12.2026: только что созданная группа стала супергруппой между командой и ответом бота."""
+    moved, sent = [], []
+
+    class MigrateToChat(Exception):
+        migrate_to_chat_id = -100777
+
+    class Upgraded(Message):
+        bot = None
+
+        async def reply(self, text, parse_mode=None, reply_markup=None):
+            raise MigrateToChat()
+
+    async def send_message(chat_id, text, parse_mode, reply_markup):
+        sent.append((chat_id, text))
+
+    commands.db.migrate_telegram_chat_id = lambda old, new: moved.append((old, new))
+    message = Upgraded()
+    message.bot = SimpleNamespace(send_message=send_message)
+    commands.run('otkazy_subscribe', message)
+    assert moved == [(-100500, -100777)] and sent[0][0] == -100777 and 'Группа привязана' in sent[0][1]
+
+
+def test_other_telegram_failure_is_not_taken_for_an_upgrade(commands):
+    class Broken(Message):
+        async def reply(self, text, parse_mode=None, reply_markup=None):
+            raise ConnectionError()
+
+    with pytest.raises(ConnectionError):
+        commands.run('otkazy_subscribe', Broken())
 
 
 def test_private_chat_is_never_bound(commands):

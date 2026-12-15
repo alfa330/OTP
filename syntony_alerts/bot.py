@@ -139,7 +139,17 @@ def register(dp, db, types_module, is_super_admin):
             await message.reply('Не получилось привязать группу, попробуйте ещё раз.')
             return
         logger.info('Отказы ИИ Syntony: группа %s привязана, учётка %s', message.chat.id, user[0])
-        await message.reply(subscribed_text(is_new), parse_mode='HTML', reply_markup=_keyboard(kinds))
+        text, markup = subscribed_text(is_new), _keyboard(kinds)
+        try:
+            await message.reply(text, parse_mode='HTML', reply_markup=markup)
+        except Exception as exc:
+            # Только что созданная группа становится супергруппой, когда боту дают права: id меняется
+            # между командой и ответом (так и вышло 15.12.2026). Привязку — на новый id, ответ — туда.
+            moved_to = getattr(exc, 'migrate_to_chat_id', None)
+            if moved_to is None:
+                raise
+            await _run(db.migrate_telegram_chat_id, message.chat.id, moved_to)
+            await message.bot.send_message(moved_to, text, parse_mode='HTML', reply_markup=markup)
 
     @dp.message_handler(commands=['otkazy_unsubscribe'], state='*')
     async def otkazy_unsubscribe(message):

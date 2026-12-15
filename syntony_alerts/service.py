@@ -116,7 +116,8 @@ def describe(item, conversation, messages):
         requested = parse_time(handoff.get('requestedAt')) if isinstance(handoff, dict) else None
         if requested is not None and abs(requested - item['event_at']) <= HANDOFF_NEAR:
             summary, reason = rules.handoff_summary(handoff), rules.handoff_reason(handoff)
-    topic = rules.topic(messages, certain=item['certain'], ai_text=item['ai_text'] or '', summary=summary)
+    topic = rules.topic(messages, certain=item['certain'], ai_text=item['ai_text'] or '', summary=summary,
+                        support=rules.is_support(conversation.get('channel_id')))
     if topic is None:
         if item['detail'] != phrases.NO_MANAGER:
             return None
@@ -248,13 +249,14 @@ def scan_silent(db, *, now=None):
     with db._get_cursor() as cursor:
         if not store.snapshots_are_fresh(cursor):
             return 0
-        for conversation_id, inbound_at in store.silent_conversations(cursor, now):
+        for conversation_id, inbound_at, channel_id in store.silent_conversations(cursor, now):
             key = 'silent:%s:%d' % (conversation_id, int(inbound_at.timestamp()))
             if key in _silent_seen:
                 continue
             messages = store.load_messages(cursor, conversation_id, now)
             if rules.silent_needs_reply(messages) and (
-                    rules.topic(messages) or any(rules.is_voice(item) for item in rules.unanswered(messages))):
+                    rules.topic(messages, support=rules.is_support(channel_id))
+                    or any(rules.is_voice(item) for item in rules.unanswered(messages))):
                 added += store.add_candidate(
                     cursor, source_key=key, conversation_id=conversation_id, kind=rules.KIND_SILENT,
                     detail=rules.DETAIL_SILENT, event_at=inbound_at)
