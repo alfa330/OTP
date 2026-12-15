@@ -5,6 +5,7 @@
     GET    /api/knowledge/parks                парки, по которым можно спрашивать
     POST   /api/knowledge/search               {"park_id": 5, "question": "…", "limit": 8}
     GET    /api/knowledge/articles             список статей (ETag; If-None-Match → 304)
+    GET    /api/knowledge/articles/{id}        статья целиком: то же + text в Markdown
     GET    /api/knowledge/webhook              подписка на событие articles.changed
     PUT    /api/knowledge/webhook              {"url", "secret"?, "events"?}
     DELETE /api/knowledge/webhook              снять подписку
@@ -41,7 +42,9 @@
   а считается в asked_count.
 
 * **Список и подписка — свой предел** (LIGHT_PER_MINUTE): опрос списка не
-  должен съедать вызовы поиска, которыми ИИ партнёра отвечает водителям.
+  должен съедать вызовы поиска, которыми ИИ партнёра отвечает водителям. Тексты
+  статей — тоже свой (TEXT_PER_MINUTE): первая загрузка — это вызов на каждую
+  статью, и она не должна закрывать партнёру ни поиск, ни подписку.
 """
 
 import logging
@@ -73,6 +76,9 @@ RETRY_AFTER_BUSY_SEC = 2
 # Список статей и подписка: вызываются редко (подписка раз, список — при старте
 # и для сверки), предел — свой и маленький.
 LIGHT_PER_MINUTE = 30
+# Тексты статей: первая загрузка — вызов на каждую из ~60 статей списка подряд, и
+# она должна пройти за минуту с запасом.
+TEXT_PER_MINUTE = 120
 
 STATUSES = ('ok', 'no_data')
 
@@ -109,7 +115,7 @@ def etag_matches(header, version):
 
 def build_knowledge_blueprint(*, db, client_ip=None, search=None, environ=None,
                               per_minute=None, lanes=None, escalate=None, portal_url=None,
-                              catalog=None, light_per_minute=None):
+                              catalog=None, light_per_minute=None, text_per_minute=None):
     """Фабрика: зависимости аргументами, bot_schedule2 не импортируется.
 
     search(cursor, key=, question=, park_id=, park=, limit=) — подменяется в тестах;
@@ -117,7 +123,7 @@ def build_knowledge_blueprint(*, db, client_ip=None, search=None, environ=None,
     wiki.questions.escalate_external;
     portal_url — адрес портала для ссылок на статьи (TASK_WEB_APP_BASE_URL);
     catalog — модуль списка статей (knowledge_api.catalog) или двойник с build,
-    forget и sync.
+    read_article, forget и sync.
     """
     bp = Blueprint('knowledge_api', __name__, url_prefix='/api/knowledge')
     environ = environ if environ is not None else os.environ
@@ -126,6 +132,7 @@ def build_knowledge_blueprint(*, db, client_ip=None, search=None, environ=None,
     lanes = lanes or _setting(environ, 'KNOWLEDGE_API_LANES', DEFAULT_LANES, MAX_LANES)
     limiter = RateLimiter(per_minute)
     light_limiter = RateLimiter(light_per_minute or LIGHT_PER_MINUTE)
+    text_limiter = RateLimiter(text_per_minute or TEXT_PER_MINUTE)
     slots = threading.BoundedSemaphore(lanes)
     run_search = search or knowledge_search.run
     run_escalate = escalate or wiki_questions.escalate_external
@@ -384,9 +391,9 @@ def build_knowledge_blueprint(*, db, client_ip=None, search=None, environ=None,
             http_status=status, latency_ms=_elapsed(started), summary=summary, details=details,
             ip=_ip(), user_agent=request.headers.get('User-Agent'))
 
-    def _light(key, started):
-        """Предел списка и подписки: None — можно, иначе готовый ответ 429."""
-        allowed, retry_after = light_limiter.allow(key['id'])
+    def _light(key, started, limiter=light_limiter):
+        """Предел списка и подписки (или текстов): None — можно, иначе готовый ответ 429."""
+        allowed, retry_after = limiter.allow(key['id'])
         if allowed:
             return None
         _record(key, outcome='limit', status=429, summary='%s: предел вызовов' % request.path,
@@ -415,23 +422,56 @@ def build_knowledge_blueprint(*, db, client_ip=None, search=None, environ=None,
                 document = catalog.build(cursor, key=key, portal_url=portal_url)
         except Exception:                                # noqa: BLE001
             return _failure(key, started, 'список статей не собран')
-        details = {'version': document['version'], 'count': document['count']}
-        matched = etag_matches(request.headers.get('If-None-Match'), document['version'])
+        return _versioned(key, started, document, document['version'],
+                          details={'version': document['version'], 'count': document['count']},
+                          summary='список статей: %d' % document['count'],
+                          unchanged='список статей: без изменений')
+
+    def _versioned(key, started, document, version, *, details, summary, unchanged):
+        """Ответ с версией в ETag: та же версия у клиента — 304 без тела."""
+        matched = etag_matches(request.headers.get('If-None-Match'), version)
         if matched:
             # 304 не сжимается, и метку он несёт ту, что у клиента на руках, —
             # со сжатым представлением она с суффиксом.
             response = current_app.response_class(status=304)
             response.headers['ETag'] = '"%s"' % matched
             _record(key, outcome='not_modified', status=304, started=started, details=details,
-                    summary='список статей: без изменений')
+                    summary=unchanged)
         else:
             response = jsonify(document)
             # Сжатие (после всех обработчиков) сменит её на «…-gzip», если сожмёт.
-            response.headers['ETag'] = '"%s"' % document['version']
+            response.headers['ETag'] = '"%s"' % version
             _record(key, outcome='ok', status=200, started=started, details=details,
-                    summary='список статей: %d' % document['count'])
+                    summary=summary)
         response.headers['Cache-Control'] = 'private, no-cache'
         return response
+
+    @bp.route('/articles/<article_id>', methods=['GET'])
+    def knowledge_article(article_id):
+        key, refusal = _authenticate()
+        if refusal is not None:
+            return refusal
+        started = time.monotonic()
+        refusal = _light(key, started, text_limiter)
+        if refusal is not None:
+            return refusal
+        document = None
+        # Не число — тоже «статьи нет», нашим ответом, а не страницей Flask.
+        if article_id.isdecimal():
+            try:
+                with db._get_cursor() as cursor:
+                    document = catalog.read_article(cursor, int(article_id), key=key, portal_url=portal_url)
+            except Exception:                            # noqa: BLE001
+                return _failure(key, started, 'текст статьи %s не собран' % article_id[:20])
+        if document is None:
+            # «Нет» и «закрыта» — один ответ: чужой статьи для ключа не существует.
+            _record(key, outcome='bad_request', status=404, started=started,
+                    summary='текст статьи %s: нет или закрыта оператору' % article_id[:20])
+            return _refuse(404, 'KNOWLEDGE_API_ARTICLE_NOT_FOUND', 'Статьи нет или она закрыта оператору')
+        title = 'текст статьи «%s»' % document['title']
+        return _versioned(key, started, document, knowledge_catalog.version_of(document),
+                          details={'article_id': document['id'], 'chars': len(document['text'])},
+                          summary=title, unchanged='%s: без изменений' % title)
 
     def _subscription_public(item, stats=None):
         if not item:

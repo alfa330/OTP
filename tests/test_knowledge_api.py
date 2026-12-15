@@ -578,6 +578,7 @@ def catalog_item(**extra):
 
 DOCUMENT = {'version': 'v1abc', 'generated_at': '2026-12-09T15:15:33.363+05:00', 'count': 1,
             'articles': [catalog_item()]}
+ARTICLE = dict(catalog_item(), text='# Акции\n\n- ✕ Не действует')
 
 
 class FakeCatalog:
@@ -585,9 +586,12 @@ class FakeCatalog:
 
     EVENTS = knowledge_catalog.EVENTS
 
-    def __init__(self, document=DOCUMENT, build_error=None, queued=1, sync_error=None):
+    def __init__(self, document=DOCUMENT, build_error=None, queued=1, sync_error=None,
+                 article=ARTICLE, article_error=None):
         self.document = document
         self.build_error = build_error
+        self.article = article
+        self.article_error = article_error
         self.queued = queued
         self.sync_error = sync_error
         self.calls = []
@@ -597,6 +601,12 @@ class FakeCatalog:
         if self.build_error:
             raise self.build_error
         return self.document
+
+    def read_article(self, cursor, article_id, *, key, portal_url):
+        self.calls.append(('article', article_id, key['id'], portal_url))
+        if self.article_error:
+            raise self.article_error
+        return self.article if self.article and article_id == self.article['id'] else None
 
     def forget(self, cursor, key_id):
         self.calls.append(('forget', key_id))
@@ -611,7 +621,8 @@ class FakeCatalog:
 @unittest.skipIf(Flask is None, 'flask не установлен')
 class Harness(unittest.TestCase):
     def build(self, *, ready=True, key_row=KEY_ROW, park_row=PARK_ROW, result_=None,
-              raise_=None, per_minute=None, lanes=None, catalog_=None, light=None, compress=False):
+              raise_=None, per_minute=None, lanes=None, catalog_=None, light=None, texts=None,
+              compress=False):
         self.cursor = _Cursor(ready=ready, key_row=key_row, park_row=park_row)
         self.catalog = catalog_ or FakeCatalog()
         self.searches = []
@@ -645,7 +656,8 @@ class Harness(unittest.TestCase):
         self.app.register_blueprint(build_knowledge_blueprint(
             db=db, client_ip=lambda: '203.0.113.7', search=fake_search, environ={},
             per_minute=per_minute, lanes=lanes, escalate=fake_escalate,
-            portal_url='https://icorehub.kz', catalog=self.catalog, light_per_minute=light))
+            portal_url='https://icorehub.kz', catalog=self.catalog, light_per_minute=light,
+            text_per_minute=texts))
         return self.app.test_client()
 
     def post(self, client, body, key=KEY):
@@ -1140,6 +1152,84 @@ class ArticlesRouteTests(Harness):
         self.assertIsNone(routes.etag_matches('""', 'v1'))
 
 
+class ArticleTextRouteTests(Harness):
+    """GET /api/knowledge/articles/{id}: та же статья, что в списке, и её текст."""
+
+    def get(self, client, article_id=33, key=KEY, **headers):
+        if key is not None:
+            headers[keys.HEADER] = key
+        return client.get('%s/%s' % (ARTICLES_URL, article_id), headers=headers)
+
+    def test_the_text_needs_the_key_and_the_door(self):
+        client = self.build()
+        self.assertEqual(self.get(client, key=None).status_code, 401)
+        client = self.build(key_row=OTHER_DOOR_ROW)
+        self.assertEqual(self.get(client).status_code, 403)
+        self.assertEqual(self.catalog.calls, [])
+
+    def test_the_article_is_the_list_entry_plus_its_text(self):
+        client = self.build()
+        response = self.get(client)
+        self.assertEqual(response.status_code, 200)
+        body = response.get_json()
+        self.assertEqual(body.pop('text'), '# Акции\n\n- ✕ Не действует')
+        self.assertEqual(body, DOCUMENT['articles'][0])
+        self.assertEqual(response.headers['Cache-Control'], 'private, no-cache')
+        self.assertEqual(self.catalog.calls, [('article', 33, 7, PORTAL)])
+        entry = self.cursor.journal()[0]
+        self.assertEqual((entry['scope'], entry['endpoint'], entry['outcome'], entry['status'], entry['summary']),
+                         ('knowledge', ARTICLES_URL + '/33', 'ok', 200, 'текст статьи «Все акции»'))
+        # В журнале — какая статья и сколько знаков, не сам текст.
+        self.assertEqual(json.loads(entry['details']), {'article_id': 33, 'chars': len(ARTICLE['text'])})
+
+    def test_the_same_text_is_304_and_a_changed_one_is_sent(self):
+        client = self.build()
+        etag = self.get(client).headers['ETag']
+        again = self.get(client, **{'If-None-Match': etag})
+        self.assertEqual((again.status_code, again.get_data(), again.headers['ETag']), (304, b'', etag))
+        self.assertEqual((self.cursor.journal()[1]['outcome'], self.cursor.journal()[1]['status']),
+                         ('not_modified', 304))
+        self.catalog.article = dict(ARTICLE, text='# Акции\n\nНовый текст')
+        changed = self.get(client, **{'If-None-Match': etag})
+        self.assertEqual((changed.status_code, changed.get_json()['text']), (200, '# Акции\n\nНовый текст'))
+        self.assertNotEqual(changed.headers['ETag'], etag)
+
+    def test_a_gzip_client_gets_304_with_the_tag_it_was_given(self):
+        client = self.build(catalog_=FakeCatalog(article=dict(ARTICLE, text='Шаг. ' * 500)), compress=True)
+        first = self.get(client, **{'Accept-Encoding': 'gzip'})
+        self.assertEqual(first.headers['Content-Encoding'], 'gzip')
+        again = self.get(client, **{'Accept-Encoding': 'gzip', 'If-None-Match': first.headers['ETag']})
+        self.assertEqual(again.status_code, 304)
+
+    def test_missing_closed_and_not_a_number_are_one_404(self):
+        for article_id in (34, '999999999999999999999', 'vse-akcii', '-1', '%C2%B2'):
+            client = self.build()
+            response = self.get(client, article_id)
+            self.assertEqual(response.status_code, 404, article_id)
+            self.assertEqual(response.get_json(), {'error': 'Статьи нет или она закрыта оператору',
+                                                   'code': 'KNOWLEDGE_API_ARTICLE_NOT_FOUND'}, article_id)
+            self.assertEqual(response.headers['Cache-Control'], 'no-store')
+            entry = self.cursor.journal()[0]
+            self.assertEqual((entry['outcome'], entry['status']), ('bad_request', 404), article_id)
+
+    def test_a_broken_text_is_500_and_journaled(self):
+        client = self.build(catalog_=FakeCatalog(article_error=RuntimeError('разметка')))
+        response = self.get(client)
+        self.assertEqual((response.status_code, response.get_json()['code']), (500, 'KNOWLEDGE_API_FAILED'))
+        self.assertNotIn('разметка', response.get_data(as_text=True))
+        self.assertEqual(self.cursor.journal()[0]['outcome'], 'error')
+
+    def test_texts_have_their_own_limit(self):
+        client = self.build(texts=1, light=1)
+        self.assertEqual(self.get(client).status_code, 200)
+        response = self.get(client)
+        self.assertEqual((response.status_code, response.get_json()['code']), (429, 'KNOWLEDGE_API_LIMIT'))
+        self.assertTrue(int(response.headers['Retry-After']) >= 1)
+        # Ни список, ни поиск первая загрузка текстов не закрывает.
+        self.assertEqual(client.get(ARTICLES_URL, headers={keys.HEADER: KEY}).status_code, 200)
+        self.assertEqual(self.post(client, {'park_id': 5, 'question': 'акции'}).status_code, 200)
+
+
 class _Hooks:
     """Двойник подписок partner_keys.webhooks: что сохранили, сняли и отправили."""
 
@@ -1347,6 +1437,7 @@ class WiringTests(unittest.TestCase):
     def test_the_keys_tab_names_the_new_doors(self):
         endpoints = partner_scopes.BY_CODE['knowledge'].endpoints
         self.assertIn('GET /api/knowledge/articles', endpoints)
+        self.assertIn('GET /api/knowledge/articles/{id}', endpoints)
         self.assertIn('GET|PUT|DELETE /api/knowledge/webhook', endpoints)
 
     def test_the_partner_document_and_the_readme_name_the_contract(self):
@@ -1362,7 +1453,7 @@ class WiringTests(unittest.TestCase):
         for kind in ('article', 'park', 'office', 'offices', 'city', 'cities', 'classifier',
                      'registration'):
             self.assertIn('`%s`' % kind, doc, kind)
-        for token in ('outdated_note', '`today`', 'Версия 1.3'):
+        for token in ('outdated_note', '`today`', 'Версия 1.4'):
             self.assertIn(token, doc, token)
         for name in knowledge_search.FOUND_BY.values():
             self.assertIn('`%s`' % name, doc, name)
@@ -1384,6 +1475,19 @@ class WiringTests(unittest.TestCase):
         readme = README.read_text(encoding='utf-8')
         for token in (ARTICLES_URL, 'articles.changed', 'partner_feed_state', 'knowledge_catalog_watch'):
             self.assertIn(token, readme, token)
+
+    def test_the_partner_document_names_the_text_contract(self):
+        from wiki import markdown_export
+        doc = DOC.read_text(encoding='utf-8')
+        section = doc[doc.index('## Текст статьи'):doc.index('## Свежий список без опроса')]
+        # Условные знаки текста партнёр узнаёт только отсюда.
+        for token in (ARTICLES_URL + '/338', '| `text` |', 'KNOWLEDGE_API_ARTICLE_NOT_FOUND', 'changes.updated',
+                      'If-None-Match', '`- %s …`' % markdown_export.CHECK, '`- %s …`' % markdown_export.CROSS,
+                      '[Изображение: подпись]', '[Видео, 1:23]', '[Кнопка «…»]'):
+            self.assertIn(token, section, token)
+        self.assertIn('%d вызовов в минуту' % routes.TEXT_PER_MINUTE, doc)
+        self.assertIn('| 404 | `KNOWLEDGE_API_ARTICLE_NOT_FOUND` |', doc)
+        self.assertIn(ARTICLES_URL + '/{id}', README.read_text(encoding='utf-8'))
 
     def test_partner_questions_have_a_source_and_a_park_in_the_queue(self):
         from wiki import questions as wiki_questions

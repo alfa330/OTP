@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Список статей для партнёра и событие о том, что список изменился.
+"""Список статей для партнёра, событие о том, что список изменился, и текст статьи.
 
 Запрос Syntony 09.12.2026: «для проверки чатов ИИ нужен список статей базы
 знаний — по нему операторы будут выбирать тему чата и ссылку на инструкцию»;
@@ -50,6 +50,19 @@
 
 * version — отпечаток содержимого без времени сборки: один и тот же список даёт
   одну версию в любом процессе; ею живут и ETag, и решение сторожа «слать ли».
+
+Текст статьи (запрос Syntony 15.12.2026: «инструкцию по подписанию агент должен
+дать целиком», а поиск отдаёт куски вперемешку со справочниками):
+
+    GET /api/knowledge/articles/{id}   элемент списка с теми же полями + text —
+                                       вся статья в Markdown (wiki/markdown_export.py)
+
+Открыта ровно та статья, которую открыл бы оператор: опубликованная и из того же
+периметра, что у поиска. Снятая с публикации («В архиве», «Устарела») стоит в
+списке со статусом, но текста не отдаёт — оператор её тоже не откроет. Партнёр
+хранит текст у себя и забирает снова, когда статья изменилась: правка текста
+меняет updated_at, а значит, и список, — id приходит в changes.updated события
+articles.changed.
 """
 
 import hashlib
@@ -61,10 +74,12 @@ from zoneinfo import ZoneInfo
 
 from partner_keys import scopes as partner_scopes
 from partner_keys import webhooks as partner_webhooks
+from wiki import markdown_export as wiki_markdown
 from wiki import perimeter as wiki_perimeter
 from wiki.ai import currency as ai_currency
 
 from . import perimeter
+from .search import PRIVATE_URL
 
 log = logging.getLogger(__name__)
 
@@ -86,6 +101,17 @@ SELECT a.id, a.slug, a.title, a.status, a.historical, a.updated_at
   FROM wiki_articles a
  WHERE a.id = ANY(%(ids)s)
  ORDER BY a.id
+"""
+
+# Одна статья с текстом. Дата правки и тело — одним запросом: прочитай их порознь,
+# и правка между запросами отдала бы старый текст с новой датой, а по ней партнёр
+# решает, забирать ли статью снова. Статус — ещё раз здесь: статью могли снять с
+# публикации между расчётом периметра и этой строкой.
+_ARTICLE_SQL = """
+SELECT a.id, a.slug, a.title, a.status, a.historical, a.updated_at, a.summary, a.content
+  FROM wiki_articles a
+ WHERE a.id = %(id)s
+   AND a.status = 'published'
 """
 
 # Места статей в разделах, открытых ключу, и путь каждого раздела от верхнего.
@@ -232,6 +258,28 @@ def build(cursor, *, key, portal_url):
         'count': len(articles),
         'articles': articles,
     }
+
+
+def read_article(cursor, article_id, *, key, portal_url):
+    """Статья целиком: элемент списка и text в Markdown. None — статьи нет или
+    оператору она не открыта (в том числе снята с публикации)."""
+    ctx = perimeter.service_context(cursor, otp_role=key['otp_role'],
+                                    department_id=key['department_id'])
+    published, sections = set(), set()
+    for space_id in perimeter.spaces(cursor, ctx):
+        scope = perimeter.scope(cursor, ctx, space_id)
+        published |= {int(value) for value in scope['article_ids']}
+        sections |= {int(value) for value in scope['section_ids']}
+    if article_id not in published:
+        return None
+    cursor.execute(_ARTICLE_SQL, {'id': article_id})
+    found = cursor.fetchone()
+    if not found:
+        return None
+    row = dict(zip(('id', 'slug', 'title', 'status', 'historical', 'updated_at', 'summary', 'content'), found))
+    places = _places(cursor, [article_id], sections).get(article_id, [])
+    return dict(item(row, places, portal_url), text=wiki_markdown.article_markdown(
+        row, article_url=lambda slug: article_url(portal_url, slug), private_url=PRIVATE_URL))
 
 
 # ── Что партнёр уже получил и событие об изменении ───────────────────────────

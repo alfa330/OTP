@@ -20,7 +20,9 @@ KNOWLEDGE_CATALOG_TEST_PORT — порт локального Postgres (своя
   в added; без изменений — тишина; правка, архив, закрытие доступа, новая статья —
   событие с перечнем; отозванный ключ — ничего; забытое — снова весь список; две
   сверки одного ключа разом не идут (замок ключа);
-* ручки на живой схеме: подписка сразу ставит в очередь весь список, список с ETag и 304.
+* ручки на живой схеме: подписка сразу ставит в очередь весь список, список с ETag и 304;
+* текст статьи: у опубликованных из списка — те же поля и text, у снятых, закрытых и
+  чужих — 404; правка текста меняет и метку, и список.
 
 Статьи и отделы выдуманы.
 """
@@ -367,6 +369,68 @@ def test_two_syncs_of_one_key_do_not_run_together(db):
     assert len(_events(db)) == 1
 
 
+# ── Текст статьи ─────────────────────────────────────────────────────────────────
+
+def _read(db, key, article_id):
+    with db._get_cursor() as cur:
+        return catalog.read_article(cur, article_id, key=key, portal_url=PORTAL)
+
+
+def test_every_published_article_of_the_list_gives_the_same_entry_with_its_text(db):
+    key, _secret = _key(db)
+    _q(db, """UPDATE wiki_articles SET summary = 'Что проверить.',
+                     content = '<h1>Шаги</h1><ul data-variant="crosses"><li><p>Сообщать код</p></li></ul>
+                                <p><a href="?view=wiki&amp;article=akcii">Акции</a></p>' WHERE id = 101""")
+    for entry in _build(db, key)['articles']:
+        article = _read(db, key, entry['id'])
+        if entry['status'] != 'published':
+            assert article is None, entry
+            continue
+        text = article.pop('text')
+        assert article == entry
+        if entry['id'] == 101:
+            assert text == ('Что проверить.\n\n# Шаги\n\n- ✕ Сообщать код\n\n'
+                            '[Акции](https://icorehub.kz/?view=wiki&article=akcii)')
+
+
+def test_closed_articles_do_not_exist_for_the_key(db):
+    key, _secret = _key(db)
+    # Чужой отдел, снятые, черновики, с рубильником, строгая, под закрытым разделом, несуществующая.
+    for article_id in (103, 104, 105, 106, 107, 108, 109, 112, 113, 999999):
+        assert _read(db, key, article_id) is None, article_id
+    op_key, _secret = _key(db, department=OP)
+    assert _read(db, op_key, 103)['title'] == 'Скрипт ОП'
+    _q(db, 'DELETE FROM wiki_article_sections WHERE article_id = 101')
+    assert _read(db, key, 101) is None
+
+
+def test_an_article_withdrawn_between_the_two_reads_is_not_handed_over(db, monkeypatch):
+    # Периметр посчитан, а статью в этот миг убрали в архив: текста уже нет.
+    key, _secret = _key(db)
+    monkeypatch.setattr(catalog.perimeter, 'scope', lambda cursor, ctx, space_id: {
+        'article_ids': {101, 104}, 'section_ids': {11}})
+    assert _read(db, key, 101)['id'] == 101
+    assert _read(db, key, 104) is None
+
+
+def test_an_edit_of_the_text_reaches_the_list_the_event_and_the_tag(db):
+    from wiki import edit as wiki_edit
+    key, _secret = _key(db, subscribe=True)
+    assert catalog.watch(db, portal_url=PORTAL) == 1
+    before = _read(db, key, 101)
+    _q(db, "INSERT INTO users (id, name, role) VALUES (1, 'Редактор', 'admin')")
+    with db._get_cursor() as cur:
+        wiki_edit.update_article(cur, 101, {'content': '<p>Новый порядок</p>'}, editor_id=1,
+                                 session_id=None, comment='правка')
+    after = _read(db, key, 101)
+    assert after['text'] == 'Новый порядок'
+    assert after['updated_at'] > before['updated_at']
+    assert catalog.version_of(after) != catalog.version_of(before)
+    # Партнёр узнаёт о правке из события и забирает текст снова.
+    assert catalog.watch(db, portal_url=PORTAL) == 1
+    assert _events(db)[-1][1]['changes'] == {'added': [], 'updated': [101], 'removed': []}
+
+
 # ── Ручки на живой схеме ─────────────────────────────────────────────────────────
 
 def test_routes_subscribe_send_the_list_at_once_and_answer_304(db, monkeypatch):
@@ -407,6 +471,11 @@ def test_routes_subscribe_send_the_list_at_once_and_answer_304(db, monkeypatch):
     assert response.status_code == 304
     assert response.get_data() == b''
 
+    response = client.get('/api/knowledge/articles/101', headers={partner_keys.HEADER: secret})
+    assert response.status_code == 200
+    assert response.get_json() == dict(_by_id(document)[101], text='')
+    assert client.get('/api/knowledge/articles/104', headers={partner_keys.HEADER: secret}).status_code == 404
+
     # Повторная подписка (новый адрес) — снова весь список, приёмник новый.
     response = client.put('/api/knowledge/webhook', headers=headers,
                           json={'url': 'https://api.syntony.example/icore/v2/articles'})
@@ -415,4 +484,5 @@ def test_routes_subscribe_send_the_list_at_once_and_answer_304(db, monkeypatch):
 
     calls = _q(db, 'SELECT endpoint, outcome, http_status FROM partner_key_calls ORDER BY id')
     assert calls == [('/api/knowledge/webhook', 'ok', 200), ('/api/knowledge/articles', 'ok', 200),
-                     ('/api/knowledge/articles', 'not_modified', 304), ('/api/knowledge/webhook', 'ok', 200)]
+                     ('/api/knowledge/articles', 'not_modified', 304), ('/api/knowledge/articles/101', 'ok', 200),
+                     ('/api/knowledge/articles/104', 'bad_request', 404), ('/api/knowledge/webhook', 'ok', 200)]

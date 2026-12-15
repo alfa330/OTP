@@ -444,7 +444,7 @@ SIGN_LINKS_API_LANES=4              # одновременных обращен�
 
 | Область | Что открывает | Ручки |
 |---|---|---|
-| Ручка знаний | материал помощника вики в правах оператора СЗоВ: парк + вопрос → куски статей, куда регистрировать водителя, карточка парка с акциями, офисы, комиссии; список статей со ссылками для выбора темы чата — целиком и вебхуком `articles.changed` при каждом его изменении; для ИИ Syntony (`knowledge_api/`, инструкция партнёру — `docs/SYNTONY_KNOWLEDGE_API.md`) | `POST /api/knowledge/search`, `GET /api/knowledge/parks`, `GET /api/knowledge/ping`, `GET /api/knowledge/articles`, `GET|PUT|DELETE /api/knowledge/webhook` |
+| Ручка знаний | материал помощника вики в правах оператора СЗоВ: парк + вопрос → куски статей, куда регистрировать водителя, карточка парка с акциями, офисы, комиссии; список статей со ссылками для выбора темы чата — целиком и вебхуком `articles.changed` при каждом его изменении; текст статьи целиком в Markdown; для ИИ Syntony (`knowledge_api/`, инструкция партнёру — `docs/SYNTONY_KNOWLEDGE_API.md`) | `POST /api/knowledge/search`, `GET /api/knowledge/parks`, `GET /api/knowledge/ping`, `GET /api/knowledge/articles`, `GET /api/knowledge/articles/{id}`, `GET|PUT|DELETE /api/knowledge/webhook` |
 | Ссылки на подписание | внешний вход раздела «Ссылка на подписание»: ссылки eGov по списку ИИН; открыта и ключу Syntony — их ИИ выдаёт ссылку водителю в чате (инструкция партнёру — `docs/SYNTONY_SIGN_LINKS_API.md`) | `POST /api/sign_links/external/links` |
 | Окно «Чатов ОП» в CRM | сервер CRM получает ссылку на окно чатов для своего пользователя (принимается и `Authorization: Bearer`); с `window: "syntony"` — одноразовую ссылку на окно Syntony за его учётку iCORE (из списка доступа окна Syntony, без QR; `phone` — переписка водителя, `scope: "leads"` — «Заявки») | `POST /api/wazzup/embed/launch` |
 | Чаты OLX | чаты девяти кабинетов OLX: кабинеты, список чатов, переписка живьём, ответ кандидату, журнал откликов робота и подписка на события вебхуком (`olx_amo/partner_routes.py`, инструкция партнёру — `docs/OLX_PARTNER_API.md`) | `GET /api/olx/cabinets`, `GET /api/olx/threads…`, `POST /api/olx/threads/{cabinet}/{thread}/messages`, `GET /api/olx/journal`, `GET|PUT|DELETE /api/olx/webhook` |
@@ -528,6 +528,14 @@ no_data`, а вопрос ложится в «Вопросы операторо�
 (`partner_feed_state`) и при изменении шлёт его целиком событием `articles.changed`
 с перечнем добавленного, изменённого и пропавшего. Подписка (`PUT
 /api/knowledge/webhook`) сразу ставит в очередь весь список.
+
+Текст статьи целиком (15.12.2026) — `GET /api/knowledge/articles/{id}`: тот же
+элемент списка и `text` в Markdown (`wiki/markdown_export.py`). Отдаётся только
+то, что открыл бы оператор: опубликованная статья из периметра поиска; снятая с
+публикации, закрытая и несуществующая — один ответ `404`. Галочки и крестики
+списков в тексте стоят знаком «✓» и «✕» (на сайте их рисует CSS), картинки и
+ролики — пометкой без адреса: файлы вики открываются только под учёткой. Предел
+— 120 текстов в минуту на ключ, отдельно от поиска и списка.
 
 **События партнёрам.** У OLX вебхуков нет — новое в чатах узнаёт наш опрос раз в
 30 секунд, и события партнёру шлём мы сами (`partner_keys/webhooks.py`; так же —

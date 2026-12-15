@@ -23,6 +23,7 @@ const errText = (e, fallback) => e?.response?.data?.error || e?.message || fallb
 
 const OUTCOMES = {
     ok: { label: 'Выполнен', tone: 'emerald' },
+    not_modified: { label: 'Без изменений', tone: 'slate' },
     no_data: { label: 'Нет данных', tone: 'amber' },
     no_link: { label: 'Без учётки', tone: 'amber' },
     bad_request: { label: 'Плохой запрос', tone: 'slate' },

@@ -58,13 +58,14 @@ FOUND_BY = {0: 'words', 1: 'meaning', 2: 'typo', 3: 'title', 4: 'directory'}
 PARK_OWN_KINDS = frozenset(('registration', 'park'))
 
 # Ссылки во внутреннюю сеть (старая вика, стенды) наружу не нужны и не откроются.
-_PRIVATE_URL = re.compile(
+# Этим же правилом чистится текст статьи целиком (catalog.read_article).
+PRIVATE_URL = re.compile(
     r'\(?\bhttps?://(?:localhost|127\.|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)[^\s)]*\)?')
 
 
 def clean_text(text):
     """Без внутренних ссылок и лишних пробелов; переводы строк остаются."""
-    value = _PRIVATE_URL.sub('', str(text or ''))
+    value = PRIVATE_URL.sub('', str(text or ''))
     lines = [' '.join(line.split()) for line in value.splitlines()]
     return '\n'.join(line for line in lines if line).strip()
 
