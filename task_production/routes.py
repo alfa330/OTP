@@ -607,7 +607,8 @@ def build_production_blueprint(*, db, require_api_key, build_cors_preflight_resp
     # ── «Медиатека»: просто загрузить файл, без задачи ───────────────────────
     # Просьба владельца 16.10.2026: «как можно просто загружать ролики — данная
     # возможность тоже должна быть на сайте», и в тот же день — категории: баннеры
-    # (фото), анимационные, рекламные ролики и рилсы. Полка маркетинга: видит и
+    # (фото), анимационные, рекламные ролики и рилсы; 15.12.2026 — «Блогеры» и
+    # «Инстаграм» (фото и ролики, materials.LIBRARY_CATEGORIES). Полка маркетинга: видит и
     # грузит тот, у кого в разделе охват «всё» (маркетинг, админ со всеми задачами).
     # Путь файла тот же, что у материалов задач: сессия докачки, сверка, обложка.
 
@@ -719,8 +720,7 @@ def build_production_blueprint(*, db, require_api_key, build_cors_preflight_resp
                 raise ApiError('Менять файл могут загрузивший, глава маркетинга и супер-админ',
                                403, 'PRODUCTION_MOVE_FORBIDDEN')
             if category is not None and not materials.library_kind_fits(material, category):
-                code = (materials.LIBRARY_ONLY_IMAGE if materials.LIBRARY_CATEGORY_KIND[category] == materials.KIND_IMAGE
-                        else materials.LIBRARY_ONLY_VIDEO)
+                code = materials.library_kind_error(category)
                 raise ApiError(materials.error_message(code), 400, code)
             name = material['name']
             if 'name' in data:

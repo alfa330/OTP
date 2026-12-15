@@ -141,9 +141,43 @@ class ClassifyTests(unittest.TestCase):
         self.assertFalse(materials.library_kind_fits({'kind': 'video'}, 'banner'))
         self.assertFalse(materials.library_kind_fits({'kind': 'video'}, 'нет такой'))
         texts = {materials.error_message(code) for code in (
-            materials.LIBRARY_ONLY_VIDEO, materials.LIBRARY_ONLY_IMAGE, materials.LIBRARY_BAD_CATEGORY)}
-        self.assertEqual(len(texts), 3)
+            materials.LIBRARY_ONLY_VIDEO, materials.LIBRARY_ONLY_IMAGE, materials.LIBRARY_ONLY_MEDIA,
+            materials.LIBRARY_BAD_CATEGORY)}
+        self.assertEqual(len(texts), 4)
         self.assertFalse(any(text.startswith('PRODUCTION_') for text in texts))
+
+    def test_bloggers_and_instagram_take_photos_and_videos(self):
+        """15.12.2026: «Блогеры» и «Инстаграм» — и фото, и ролики; другое — отказ, называющий оба вида."""
+        for category in ('bloggers', 'instagram'):
+            with self.subTest(category=category):
+                self.assertEqual(materials.classify_library('Пост.HEIC', 10, category)[2:],
+                                 ('image', 'image/heic', category))
+                self.assertEqual(materials.classify_library('Сторис.MOV', 10, category)[2:],
+                                 ('video', 'video/quicktime', category))
+                for args, code in ((('макет.pdf', 10, category), materials.LIBRARY_ONLY_MEDIA),
+                                   (('архив.zip', 10, category), materials.LIBRARY_ONLY_MEDIA),
+                                   (('макет.pdf', 0, category), materials.LIBRARY_ONLY_MEDIA),
+                                   (('пост.png', 0, category), materials.EMPTY_FILE)):
+                    with self.assertRaises(ValueError) as caught:
+                        materials.classify_library(*args)
+                    self.assertEqual(str(caught.exception), code, args)
+                self.assertTrue(materials.library_kind_fits({'kind': 'image'}, category))
+                self.assertTrue(materials.library_kind_fits({'kind': 'video'}, category))
+                self.assertFalse(materials.library_kind_fits({'kind': 'file'}, category))
+                self.assertEqual(materials.library_kind_error(category), materials.LIBRARY_ONLY_MEDIA)
+        self.assertEqual(materials.library_kind_error('banner'), materials.LIBRARY_ONLY_IMAGE)
+        self.assertEqual(materials.library_kind_error('reels'), materials.LIBRARY_ONLY_VIDEO)
+        self.assertEqual(materials.library_category(' Instagram '), 'instagram')
+        # Код ложится в колонку VARCHAR(16) (schema.py).
+        self.assertTrue(all(len(code) <= 16 for code, _label, _kind in materials.LIBRARY_CATEGORIES))
+
+    def test_kind_errors_read_the_same_on_site(self):
+        """Отказ «не тот вид» сайт показывает до загрузки — теми же словами, что сервер."""
+        source = _read(META_JS)
+        for code in (materials.LIBRARY_ONLY_IMAGE, materials.LIBRARY_ONLY_VIDEO, materials.LIBRARY_ONLY_MEDIA,
+                     materials.LIBRARY_BAD_CATEGORY):
+            with self.subTest(code=code):
+                self.assertIn("'%s'" % materials.error_message(code), source)
 
     def test_renamed_file_keeps_extension(self):
         self.assertEqual(materials.renamed_file('Рилс — неделя водителей', 'mp4'), 'Рилс — неделя водителей.mp4')
@@ -1059,7 +1093,7 @@ class RouteTests(unittest.TestCase):
         body = self.http.get('/api/production/library?category=ad&q=рекл').get_json()
         self.assertEqual([item['id'] for item in body['items']], [ad])
         self.assertEqual(self.library_calls[-1], {'query': 'рекл', 'category': 'ad'})
-        self.assertEqual(body['counts'], {'': 3, 'banner': 1, 'animation': 0, 'ad': 1, 'reels': 1})
+        self.assertEqual(body['counts'], {'': 3, 'banner': 1, 'animation': 0, 'ad': 1, 'reels': 1, 'bloggers': 0, 'instagram': 0})
         self.assertEqual(body['category'], 'ad')
         everything = self.http.get('/api/production/library').get_json()
         self.assertEqual({item['id'] for item in everything['items']}, {reels, ad, banner})
@@ -1068,7 +1102,7 @@ class RouteTests(unittest.TestCase):
         legacy = self._library_ready('старый.mp4', 'reels')
         self.store['materials'][legacy]['library_category'] = None
         counts = self.http.get('/api/production/library').get_json()['counts']
-        self.assertEqual(counts, {'': 4, 'banner': 1, 'animation': 0, 'ad': 1, 'reels': 1})
+        self.assertEqual(counts, {'': 4, 'banner': 1, 'animation': 0, 'ad': 1, 'reels': 1, 'bloggers': 0, 'instagram': 0})
         wrong = self.http.get('/api/production/library?category=nope')
         self.assertEqual(wrong.status_code, 400)
         self.assertEqual(wrong.get_json()['code'], 'PRODUCTION_LIBRARY_BAD_CATEGORY')
@@ -1090,6 +1124,32 @@ class RouteTests(unittest.TestCase):
         bad = self.http.patch('/api/production/library/%s' % mid, json={'category': None})
         self.assertEqual(bad.get_json()['code'], 'PRODUCTION_LIBRARY_BAD_CATEGORY')
         self.assertEqual(self.store['materials'][mid]['library_category'], 'reels')
+
+    def test_library_bloggers_and_instagram_take_photos_and_videos(self):
+        post = self._library_ready('пост.png', 'instagram')
+        clip = self._library_ready('интеграция.mp4', 'bloggers')
+        self.assertEqual((self.store['materials'][post]['library_category'], self.store['materials'][post]['kind']),
+                         ('instagram', 'image'))
+        self.assertEqual((self.store['materials'][clip]['library_category'], self.store['materials'][clip]['kind']),
+                         ('bloggers', 'video'))
+        counts = self.http.get('/api/production/library').get_json()['counts']
+        self.assertEqual((counts['instagram'], counts['bloggers'], counts['']), (1, 1, 2))
+        wrong = self._library_start(name='бриф.pdf', category='bloggers')
+        self.assertEqual((wrong.status_code, wrong.get_json()['code']), (400, 'PRODUCTION_LIBRARY_ONLY_MEDIA'))
+        # Перенос: картинка — между баннерами и «фото и ролики», ролик — между роликами и ими же.
+        banner = self._library_ready('баннер.png', 'banner')
+        for mid, target in ((banner, 'instagram'), (banner, 'bloggers'), (banner, 'banner'),
+                            (clip, 'instagram'), (clip, 'reels'), (clip, 'bloggers')):
+            with self.subTest(mid=mid, target=target):
+                response = self.http.patch('/api/production/library/%s' % mid, json={'category': target})
+                self.assertEqual(response.status_code, 200, response.get_json())
+                self.assertEqual(self.store['materials'][mid]['library_category'], target)
+        for mid, target, code in ((post, 'reels', 'PRODUCTION_LIBRARY_ONLY_VIDEO'),
+                                  (clip, 'banner', 'PRODUCTION_LIBRARY_ONLY_IMAGE')):
+            with self.subTest(mid=mid, target=target):
+                response = self.http.patch('/api/production/library/%s' % mid, json={'category': target})
+                self.assertEqual((response.status_code, response.get_json()['code']), (400, code))
+        self.assertEqual(self.store['materials'][post]['library_category'], 'instagram')
 
     def test_library_move_rights(self):
         mid = self._library_ready(category='ad')
@@ -1191,7 +1251,7 @@ class RouteTests(unittest.TestCase):
         top = self.http.get('/api/production/library/history').get_json()['events'][0]
         self.assertEqual((top['action'], top['name'], top['from_name']), ('renamed', 'новое.mp4', 'остался.mp4'))
         self.assertEqual(top['material']['name'], 'новое.mp4')
-        self.assertEqual(body['counts'], {'': 1, 'banner': 0, 'animation': 1, 'ad': 0, 'reels': 0})
+        self.assertEqual(body['counts'], {'': 1, 'banner': 0, 'animation': 1, 'ad': 0, 'reels': 0, 'bloggers': 0, 'instagram': 0})
         # Плитка «Рилсы» показывает и перенос ИЗ неё.
         reels = self.http.get('/api/production/library/history?category=reels').get_json()
         self.assertEqual([e['action'] for e in reels['events']], ['moved', 'added'])

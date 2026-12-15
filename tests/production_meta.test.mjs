@@ -10,6 +10,7 @@ import {
   LIBRARY_CATEGORIES,
   MAX_MATERIAL_BYTES,
   canCapturePoster,
+  categoryTakes,
   classifyFile,
   classifyLibraryFile,
   columnOf,
@@ -146,7 +147,8 @@ test('загрузка: 408 от хранилища — повторить, а �
 
 test('«Медиатека»: категория принимает свой вид файла — отказ ещё до загрузки', () => {
   assert.deepEqual(LIBRARY_CATEGORIES.map((c) => [c.value, c.kind]),
-    [['banner', 'image'], ['animation', 'video'], ['ad', 'video'], ['reels', 'video']]);
+    [['banner', 'image'], ['animation', 'video'], ['ad', 'video'], ['reels', 'video'],
+      ['bloggers', 'media'], ['instagram', 'media']]);
   assert.equal(libraryCategory('reels').label, 'Рилсы');
   assert.equal(libraryCategory('нет'), null);
   const reels = classifyLibraryFile({ name: 'монтаж.mov', size: 10 }, 'reels');
@@ -174,6 +176,38 @@ test('«Медиатека»: категория принимает свой в�
   assert.equal(videosLabel(1), '1 ролик');
   assert.equal(videosLabel(3), '3 ролика');
   assert.equal(videosLabel(12), '12 роликов');
+});
+
+test('«Медиатека»: «Блогеры» и «Инстаграм» принимают и фото, и ролики — и только их', () => {
+  for (const value of ['bloggers', 'instagram']) {
+    const photo = classifyLibraryFile({ name: 'пост.HEIC', size: 10 }, value);
+    assert.deepEqual([photo.ok, photo.kind, photo.category], [true, 'image', value], value);
+    const video = classifyLibraryFile({ name: 'сторис.mov', size: 10 }, value);
+    assert.deepEqual([video.ok, video.kind, video.category], [true, 'video', value], value);
+    // Вид — раньше размера, и отказ называет оба вида.
+    assert.equal(classifyLibraryFile({ name: 'макет.pdf', size: 0 }, value).error,
+      'Это не картинка и не ролик: в эту категорию подходят картинки (JPG, PNG, WebP, GIF, SVG, HEIC, TIFF) и ролики (MP4, MOV, WebM, MKV, AVI)');
+    assert.equal(classifyLibraryFile({ name: 'пост.png', size: 0 }, value).error, 'Файл пустой');
+    const accept = libraryAccept(value).split(',');
+    assert.ok(accept.includes('.png') && accept.includes('.mp4') && !accept.includes('.pdf'), value);
+  }
+  assert.equal(libraryCategory('bloggers').label, 'Блогеры');
+  assert.equal(libraryCategory('instagram').label, 'Инстаграм');
+  // Прежние категории своих видов не меняют.
+  assert.equal(classifyLibraryFile({ name: 'пост.png', size: 10 }, 'reels').ok, false);
+  assert.equal(classifyLibraryFile({ name: 'ролик.mp4', size: 10 }, 'banner').ok, false);
+  assert.match(classifyLibraryFile({ name: 'ролик.mp4', size: 10 }, null).error, /рилсы, блогеры или инстаграм/);
+});
+
+test('«Медиатека»: какой категории какой вид файла подходит', () => {
+  const takes = (kind) => LIBRARY_CATEGORIES.filter((c) => categoryTakes(c, kind)).map((c) => c.value);
+  assert.deepEqual(takes('image'), ['banner', 'bloggers', 'instagram']);
+  assert.deepEqual(takes('video'), ['animation', 'ad', 'reels', 'bloggers', 'instagram']);
+  assert.deepEqual(takes('file'), []);
+  assert.equal(categoryTakes('instagram', 'image'), true);
+  assert.equal(categoryTakes('banner', 'video'), false);
+  assert.equal(categoryTakes('нет такой', 'image'), false);
+  assert.equal(categoryTakes(null, 'video'), false);
 });
 
 test('«История»: дни, время и слова действий', () => {

@@ -103,22 +103,39 @@ SUBMITTED_STATUSES = frozenset({'completed', 'accepted'})
 UNSUPPORTED_TYPE = 'PRODUCTION_UNSUPPORTED_TYPE'
 LIBRARY_ONLY_VIDEO = 'PRODUCTION_LIBRARY_ONLY_VIDEO'
 LIBRARY_ONLY_IMAGE = 'PRODUCTION_LIBRARY_ONLY_IMAGE'
+LIBRARY_ONLY_MEDIA = 'PRODUCTION_LIBRARY_ONLY_MEDIA'
 LIBRARY_BAD_CATEGORY = 'PRODUCTION_LIBRARY_BAD_CATEGORY'
 RENAME_EMPTY = 'PRODUCTION_RENAME_EMPTY'
 LIBRARY_FOLDER = 'library'
 
+# Вид категории «и фото, и ролики». Это не вид файла (у файла он один — image
+# или video), а их пара: так категория описывается одной строкой, как остальные.
+LIBRARY_MEDIA = 'media'
+
 # Категории «Медиатеки» — список владельца 16.10.2026 (с типичными размерами:
-# баннеры 2–4 МБ, анимационные 25–30 МБ, рекламные 60–80 МБ, рилсы 120–150 МБ).
-# (код, подпись, что принимаем). Баннеры — фото, остальное — ролики. Тот же
-# список — в src/components/production/productionMeta.js (LIBRARY_CATEGORIES),
-# совпадение сверяет тест.
+# баннеры 2–4 МБ, анимационные 25–30 МБ, рекламные 60–80 МБ, рилсы 120–150 МБ);
+# «Блогеры» и «Инстаграм» — его просьба 15.12.2026. Их файлы — и фото, и ролики:
+# у блогеров и в инстаграме бывают и посты-картинки, и видео (рилсы при этом
+# остаются своей категорией).
+# (код, подпись, что принимаем). Тот же список — в
+# src/components/production/productionMeta.js (LIBRARY_CATEGORIES), совпадение
+# сверяет тест.
 LIBRARY_CATEGORIES = (
     ('banner', 'Баннеры', KIND_IMAGE),
     ('animation', 'Анимационные ролики', KIND_VIDEO),
     ('ad', 'Рекламные ролики', KIND_VIDEO),
     ('reels', 'Рилсы', KIND_VIDEO),
+    ('bloggers', 'Блогеры', LIBRARY_MEDIA),
+    ('instagram', 'Инстаграм', LIBRARY_MEDIA),
 )
 LIBRARY_CATEGORY_KIND = {code: kind for code, _label, kind in LIBRARY_CATEGORIES}
+# Какие виды файлов принимает категория.
+LIBRARY_CATEGORY_ACCEPTS = {
+    code: frozenset({KIND_IMAGE, KIND_VIDEO}) if kind == LIBRARY_MEDIA else frozenset({kind})
+    for code, _label, kind in LIBRARY_CATEGORIES
+}
+_LIBRARY_KIND_ERRORS = {KIND_IMAGE: LIBRARY_ONLY_IMAGE, KIND_VIDEO: LIBRARY_ONLY_VIDEO,
+                        LIBRARY_MEDIA: LIBRARY_ONLY_MEDIA}
 TOO_LARGE = 'PRODUCTION_FILE_TOO_LARGE'
 EMPTY_FILE = 'PRODUCTION_FILE_EMPTY'
 BAD_NAME = 'PRODUCTION_BAD_NAME'
@@ -179,17 +196,21 @@ def library_category(value):
     return code
 
 
+def library_kind_error(category):
+    """Код отказа «не тот вид файла» для категории (известной, см. library_category)."""
+    return _LIBRARY_KIND_ERRORS[LIBRARY_CATEGORY_KIND[category]]
+
+
 def classify_library(name, size, category):
     """Для «Медиатеки»: classify плюс вид файла под категорию — в баннеры только
-    картинки, в остальные только ролики. Вид проверяется раньше размера: PDF в
-    «Баннеры» — «это не картинка», а не «файл великоват». Порядок тот же, что у
-    classifyLibraryFile на сайте, — и ответ тот же."""
+    картинки, в ролики только ролики, в «Блогеры» и «Инстаграм» то и другое. Вид
+    проверяется раньше размера: PDF в «Баннеры» — «это не картинка», а не «файл
+    великоват». Порядок тот же, что у classifyLibraryFile на сайте, — и ответ тот же."""
     code = library_category(category)
-    wanted = LIBRARY_CATEGORY_KIND[code]
     clean = clean_name(name)
     known = TYPES.get(extension_of(clean))
-    if known is None or known[0] != wanted:
-        raise ValueError(LIBRARY_ONLY_IMAGE if wanted == KIND_IMAGE else LIBRARY_ONLY_VIDEO)
+    if known is None or known[0] not in LIBRARY_CATEGORY_ACCEPTS[code]:
+        raise ValueError(library_kind_error(code))
     return classify(clean, size) + (code,)
 
 
@@ -214,7 +235,7 @@ def renamed_file(value, extension):
 
 def library_kind_fits(material, category):
     """Можно ли перенести файл в эту категорию: вид файла должен подходить."""
-    return LIBRARY_CATEGORY_KIND.get(category) == material.get('kind')
+    return material.get('kind') in LIBRARY_CATEGORY_ACCEPTS.get(category, ())
 
 
 def accepted_extensions():
@@ -448,7 +469,10 @@ def error_message(code):
     return {
         LIBRARY_ONLY_VIDEO: 'Это не ролик: в эту категорию подходят MP4, MOV, WebM, MKV или AVI',
         LIBRARY_ONLY_IMAGE: 'Это не картинка: в «Баннеры» подходят JPG, PNG, WebP, GIF, SVG, HEIC или TIFF',
-        LIBRARY_BAD_CATEGORY: 'Выберите категорию: баннеры, анимационные ролики, рекламные ролики или рилсы',
+        LIBRARY_ONLY_MEDIA: 'Это не картинка и не ролик: в эту категорию подходят картинки (JPG, PNG, WebP, GIF, '
+                            'SVG, HEIC, TIFF) и ролики (MP4, MOV, WebM, MKV, AVI)',
+        LIBRARY_BAD_CATEGORY: 'Выберите категорию: баннеры, анимационные ролики, рекламные ролики, рилсы, '
+                              'блогеры или инстаграм',
         RENAME_EMPTY: 'Введите название файла',
         UNSUPPORTED_TYPE: 'Такой файл не принимается. Подходят ролики (MP4, MOV, WebM), '
                           'картинки (JPG, PNG, WebP, GIF, SVG, HEIC, TIFF), PDF, PSD, AI, EPS, '

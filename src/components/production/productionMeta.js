@@ -81,21 +81,36 @@ export const classifyFile = (file) => {
 
 /* ── «Медиатека»: файлы без задачи ─────────────────────────────────────── */
 
-/* Категории — список владельца 16.10.2026, с его же обычными размерами файлов.
-   Баннеры — картинки, остальные — ролики. Тот же список (код, подпись, вид) — в
-   task_production/materials.py (LIBRARY_CATEGORIES): сервер принимает только свои
-   коды и сверяет вид файла; тест сверяет блок между отметками буквально.
-   short — подпись там, где тесно (телефон, меню); note — обычный размер файла. */
+/* Категории — список владельца 16.10.2026, с его же обычными размерами файлов;
+   «Блогеры» и «Инстаграм» — его просьба 15.12.2026. Баннеры — картинки, ролики —
+   ролики, а у блогеров и в инстаграме бывает и то и другое (посты-картинки и
+   видео), поэтому их вид — 'media': фото и ролики. Обычного размера для них
+   владелец не назвал — в подписи только вид файла, как «фото» у баннеров.
+   Тот же список (код, подпись, вид) — в task_production/materials.py
+   (LIBRARY_CATEGORIES): сервер принимает только свои коды и сверяет вид файла;
+   тест сверяет блок между отметками буквально.
+   short — подпись там, где тесно (узкая плитка, меню); note — обычный размер файла. */
 /* categories:start */
 export const LIBRARY_CATEGORIES = [
     { value: 'banner', label: 'Баннеры', kind: 'image', short: 'Баннеры', note: 'фото · обычно 2–4 МБ' },
     { value: 'animation', label: 'Анимационные ролики', kind: 'video', short: 'Анимация', note: 'обычно 25–30 МБ' },
     { value: 'ad', label: 'Рекламные ролики', kind: 'video', short: 'Реклама', note: 'обычно 60–80 МБ' },
     { value: 'reels', label: 'Рилсы', kind: 'video', short: 'Рилсы', note: 'обычно 120–150 МБ' },
+    { value: 'bloggers', label: 'Блогеры', kind: 'media', short: 'Блогеры', note: 'фото и ролики' },
+    { value: 'instagram', label: 'Инстаграм', kind: 'media', short: 'Инстаграм', note: 'фото и ролики' },
 ];
 /* categories:end */
 
 export const libraryCategory = (value) => LIBRARY_CATEGORIES.find((category) => category.value === value) || null;
+
+/** Виды файлов, которые принимает категория: 'media' — и картинки, и ролики. */
+const kindsOf = (category) => (category.kind === 'media' ? ['image', 'video'] : [category.kind]);
+
+/** Принимает ли категория (код или запись списка) файл этого вида. */
+export const categoryTakes = (category, kind) => {
+    const target = typeof category === 'string' ? libraryCategory(category) : category;
+    return Boolean(target) && kindsOf(target).includes(kind);
+};
 
 /** Имя файла без расширения — то, что человек правит при переименовании; расширение
     остаётся от файла (сервер допишет его сам, materials.renamed_file). */
@@ -113,15 +128,17 @@ const acceptOfKinds = (kinds) => Object.entries(PRODUCTION_FILE_TYPES)
     .map(([ext]) => `.${ext}`)
     .join(',');
 
-/** Атрибут accept выбора файлов: картинки для баннеров, ролики для остальных. */
+/** Атрибут accept выбора файлов: картинки для баннеров, ролики для роликов, то и
+    другое для «Блогеров», «Инстаграма» и «Все файлы». */
 export const libraryAccept = (category) => {
     const target = libraryCategory(category);
-    return acceptOfKinds(target ? [target.kind] : ['image', 'video']);
+    return acceptOfKinds(target ? kindsOf(target) : ['image', 'video']);
 };
 
 const LIBRARY_KIND_ERRORS = {
     image: 'Это не картинка: в «Баннеры» подходят JPG, PNG, WebP, GIF, SVG, HEIC или TIFF',
     video: 'Это не ролик: в эту категорию подходят MP4, MOV, WebM, MKV или AVI',
+    media: 'Это не картинка и не ролик: в эту категорию подходят картинки (JPG, PNG, WebP, GIF, SVG, HEIC, TIFF) и ролики (MP4, MOV, WebM, MKV, AVI)',
 };
 
 /** Годится ли файл в категорию «Медиатеки» — теми же словами и в том же порядке,
@@ -131,10 +148,10 @@ export const classifyLibraryFile = (file, category) => {
     const target = libraryCategory(category);
     if (!target) {
         return ['image', 'video'].includes(fileKindOf(file))
-            ? { ok: false, error: 'Выберите категорию: баннеры, анимационные ролики, рекламные ролики или рилсы' }
+            ? { ok: false, error: 'Выберите категорию: баннеры, анимационные ролики, рекламные ролики, рилсы, блогеры или инстаграм' }
             : { ok: false, error: 'Такой файл в медиатеку не подходит: сюда загружают баннеры (картинки) и ролики' };
     }
-    if (fileKindOf(file) !== target.kind) return { ok: false, error: LIBRARY_KIND_ERRORS[target.kind] };
+    if (!categoryTakes(target, fileKindOf(file))) return { ok: false, error: LIBRARY_KIND_ERRORS[target.kind] };
     const check = classifyFile(file);
     return check.ok ? { ...check, category: target.value } : check;
 };

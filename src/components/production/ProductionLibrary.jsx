@@ -1,8 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import axios from 'axios';
 import {
-    ArrowRight, ArrowRightLeft, Check, FileText, Film, FolderInput, Image as ImageIcon, LayoutGrid, Loader2,
-    Megaphone, Pencil, Plus, Search, Smartphone, Sparkles, Trash2, Upload, X,
+    ArrowRight, ArrowRightLeft, Check, FileText, Film, FolderInput, Image as ImageIcon, Instagram, LayoutGrid, Loader2,
+    Megaphone, Pencil, Plus, Search, Smartphone, Sparkles, Trash2, Upload, UserRound, X,
 } from 'lucide-react';
 import { iosBtnGhost, iosBtnPrimary, iosBtnSecondary, iosGroupLabel, iosInput, IosHint, IosSegmented } from '../ui/ios';
 import { startFileDownload } from '../../utils/fileDownload';
@@ -10,9 +10,10 @@ import ProductionViewer from './ProductionViewer';
 import { Avatar, MaterialTile, UploadRow } from './ProductionTaskSheet';
 import { uploadOwnerId, uploadStore } from './productionUpload';
 import {
-    HISTORY_ACTION_LABELS, LIBRARY_CATEGORIES, fileKindOf, formatBytes, formatShortDate, formatTime, groupByDay,
-    libraryAccept, libraryCategory, shortName, videosLabel,
+    HISTORY_ACTION_LABELS, LIBRARY_CATEGORIES, categoryTakes, fileKindOf, formatBytes, formatShortDate, formatTime,
+    groupByDay, libraryAccept, libraryCategory, shortName, videosLabel,
 } from './productionMeta';
+import './production-library.css';
 
 /*
  * «Медиатека» раздела «Продакшн»: просто загрузить файл, без задачи.
@@ -20,7 +21,8 @@ import {
  * Просьбы владельца 16.10.2026: «как можно просто загружать ролики — данная
  * возможность тоже должна быть на сайте»; категории — баннеры (фото),
  * анимационные ролики, рекламные ролики, рилсы; «сделай разделы более красивыми
- * переключатели, историю кто когда добавлял».
+ * переключатели, историю кто когда добавлял». 15.12.2026 — ещё «Блогеры» и
+ * «Инстаграм»: в них и фото, и ролики.
  *
  * Категории — плитки, как списки в «Напоминаниях» iOS: значок, число файлов,
  * название и обычный размер файла (его назвал владелец). «История» — кто и когда
@@ -28,9 +30,9 @@ import {
  *
  * Загрузка — тот же путь, что у материалов задачи (productionUpload.js): прямо в
  * облако, с докачкой и сверкой. В выбранную категорию файл ложится сразу; из «Все»
- * картинки уходят в «Баннеры» (других картиночных категорий нет), а про ролики
- * экран спрашивает, куда их положить: анимационный он или рекламный, по файлу не
- * понять.
+ * экран спрашивает, куда положить картинки и куда ролики: по файлу не понять,
+ * баннер это или пост блогера, анимационный ролик или рекламный. Файл такого
+ * вида, который принимает одна-единственная категория, лёг бы в неё сам.
  *
  * Видит и загружает тот, у кого в разделе охват «всё» — маркетинг и админ со
  * всеми задачами. Переносят и удаляют загрузивший, глава маркетинга и
@@ -49,6 +51,8 @@ const CATEGORY_LOOK = {
     animation: { icon: Sparkles, tone: 'bg-violet-500' },
     ad: { icon: Megaphone, tone: 'bg-blue-500' },
     reels: { icon: Smartphone, tone: 'bg-pink-500' },
+    bloggers: { icon: UserRound, tone: 'bg-teal-500' },
+    instagram: { icon: Instagram, tone: 'bg-fuchsia-500' },
 };
 
 const TILES = [
@@ -56,7 +60,15 @@ const TILES = [
     ...LIBRARY_CATEGORIES,
 ];
 
-const VIDEO_CATEGORIES = LIBRARY_CATEGORIES.filter((category) => category.kind === 'video');
+/** Категории, куда можно положить файл этого вида ('image' или 'video'). */
+const categoriesFor = (kind) => LIBRARY_CATEGORIES.filter((category) => categoryTakes(category, kind));
+
+/* Что принимает категория — подсказкой у пустого списка. */
+const KIND_HINTS = {
+    image: 'картинки JPG, PNG, WebP, GIF, SVG, HEIC или TIFF',
+    video: 'ролики MP4, MOV, WebM, MKV или AVI',
+    media: 'картинки (JPG, PNG, WebP, GIF, SVG, HEIC, TIFF) и ролики (MP4, MOV, WebM, MKV, AVI)',
+};
 
 const Dot = ({ value, size = 'md', className = '' }) => {
     const look = CATEGORY_LOOK[value] || CATEGORY_LOOK[''];
@@ -74,13 +86,14 @@ const Dot = ({ value, size = 'md', className = '' }) => {
 
 /* Плитка-переключатель категории, как списки «Напоминаний»: значок и число
    сверху, название и обычный размер файла снизу. На телефоне — компактной
-   строкой «значок · название · число»: пять больших плиток заняли бы пол-экрана
+   строкой «значок · название · число»: семь больших плиток заняли бы пол-экрана
    до самих файлов. Выбор — мягкая голубая заливка с галочкой, наведение —
    лёгкий фон (правило владельца для плиток выбора).
 
    Раскладка — flex с перестановкой порядка, а не сетка: оболочка телефона
    (mobile-shell.css) схлопывает любую сетку с произвольными колонками в одну, а
-   ряд с gap без скругления переводит в перенос. */
+   ряд с gap без скругления переводит в перенос. Полное название или короткое —
+   по ширине ряда плиток (production-library.css), а не экрана. */
 const CategoryTile = ({ tile, count, active, onSelect, className = '' }) => (
     <button
         type="button"
@@ -101,8 +114,8 @@ const CategoryTile = ({ tile, count, active, onSelect, className = '' }) => (
         <span className="order-1 min-w-0 grow basis-0 sm:order-none sm:mt-2.5 sm:basis-full">
             <span className="flex min-w-0 items-center">
                 <span className={`min-w-0 truncate text-[14px] font-semibold xl:text-[15px] ${active ? 'text-blue-700' : 'text-slate-800'}`}>
-                    <span className="lg:hidden">{tile.short}</span>
-                    <span className="hidden lg:inline">{tile.label}</span>
+                    <span className="pl-cat-short">{tile.short}</span>
+                    <span className="pl-cat-full">{tile.label}</span>
                 </span>
                 {active && <Check size={15} strokeWidth={2.4} className="ml-1 shrink-0 text-blue-600" />}
             </span>
@@ -226,8 +239,8 @@ const ProductionLibrary = ({ apiBaseUrl, headers, showToast }) => {
     const [eventsLoadingMore, setEventsLoadingMore] = useState(false);
 
     const [dragOver, setDragOver] = useState(false);
-    // Ролики, брошенные в «Все файлы»: ждут, пока человек скажет, в какую они категорию.
-    const [pendingVideos, setPendingVideos] = useState([]);
+    // Картинки и ролики, брошенные в «Все файлы»: ждут, пока человек скажет, в какую они категорию.
+    const [pending, setPending] = useState([]);
     // Просмотр помнит id и откуда открыт, а сами файлы берёт из свежего списка:
     // истекла подпись ссылки — список перечитан, и плеер получает новую.
     const [viewer, setViewer] = useState({ ids: [], index: -1, from: 'files' });
@@ -337,16 +350,23 @@ const ProductionLibrary = ({ apiBaseUrl, headers, showToast }) => {
     };
 
     /* Файлы без выбранной категории (выбор из «Все файлы» или брошенные туда):
-       картинки — в «Баннеры», ролики ждут ответа «куда», прочее сразу получает
-       понятный отказ строкой загрузки. */
+       картинки и ролики ждут ответа «куда» — каждый вид своим вопросом, потому
+       что у них разные категории; вид, который принимает одна-единственная
+       категория, лёг бы в неё сам. Прочее сразу получает понятный отказ строкой
+       загрузки. */
     const sortIntoCategories = (files) => {
         const list = Array.from(files || []);
-        const images = list.filter((file) => fileKindOf(file) === 'image');
-        const videos = list.filter((file) => fileKindOf(file) === 'video');
         const others = list.filter((file) => !['image', 'video'].includes(fileKindOf(file)));
-        if (images.length) addFiles(images, 'banner');
         if (others.length) addFiles(others, null);
-        if (videos.length) setPendingVideos((prev) => [...prev, ...videos]);
+        const ask = [];
+        ['image', 'video'].forEach((kind) => {
+            const group = list.filter((file) => fileKindOf(file) === kind);
+            const targets = categoriesFor(kind);
+            if (!group.length) return;
+            if (targets.length === 1) addFiles(group, targets[0].value);
+            else ask.push(...group);
+        });
+        if (ask.length) setPending((prev) => [...prev, ...ask]);
     };
 
     const takeFiles = (files) => {
@@ -362,9 +382,14 @@ const ProductionLibrary = ({ apiBaseUrl, headers, showToast }) => {
         input.click();
     };
 
+    // Спрашиваем по одному виду за раз: сначала про картинки, потом про ролики.
+    const pendingKind = pending.some((file) => fileKindOf(file) === 'image') ? 'image' : 'video';
+    const pendingGroup = pending.filter((file) => fileKindOf(file) === pendingKind);
+    const pendingTargets = categoriesFor(pendingKind);
+    const dropPendingGroup = () => setPending((prev) => prev.filter((file) => !pendingGroup.includes(file)));
     const placePending = (target) => {
-        addFiles(pendingVideos, target);
-        setPendingVideos([]);
+        addFiles(pendingGroup, target);
+        dropPendingGroup();
     };
 
     const download = async (material) => {
@@ -425,7 +450,7 @@ const ProductionLibrary = ({ apiBaseUrl, headers, showToast }) => {
     const moveActions = (material) => {
         if (!material.can_delete) return [];
         return LIBRARY_CATEGORIES
-            .filter((target) => target.kind === material.kind && target.value !== material.category)
+            .filter((target) => categoryTakes(target, material.kind) && target.value !== material.category)
             .map((target, index) => ({
                 key: `move-${target.value}`,
                 label: `В категорию «${target.short}»`,
@@ -458,8 +483,8 @@ const ProductionLibrary = ({ apiBaseUrl, headers, showToast }) => {
     const historyGroups = useMemo(() => groupByDay(events || []), [events]);
 
     const uploadHint = `${current
-        ? `${current.label} — ${current.kind === 'image' ? 'картинки JPG, PNG, WebP, GIF, SVG, HEIC или TIFF' : 'ролики MP4, MOV, WebM, MKV или AVI'}.`
-        : 'Картинки лягут в «Баннеры», а про ролики спросим, в какую они категорию.'
+        ? `${current.label} — ${KIND_HINTS[current.kind]}.`
+        : 'Про картинки и ролики спросим, в какую они категорию.'
     } Файл до 2 ГБ едет прямо в облако; оборвётся связь — загрузка продолжится с того же места.`;
 
     return (
@@ -481,17 +506,19 @@ const ProductionLibrary = ({ apiBaseUrl, headers, showToast }) => {
                 }}
             />
 
-            <div role="tablist" aria-label="Категории" className="grid grid-cols-2 gap-2 sm:grid-cols-5 sm:gap-2.5 xl:gap-3">
-                {TILES.map((tile) => (
-                    <CategoryTile
-                        key={tile.value || 'all'}
-                        tile={tile}
-                        count={tileCount(tile.value)}
-                        active={category === tile.value}
-                        onSelect={setCategory}
-                        className={tile.value ? '' : 'col-span-2 sm:col-span-1'}
-                    />
-                ))}
+            <div className="pl-cats">
+                <div role="tablist" aria-label="Категории" className="pl-cats-grid gap-2 sm:gap-2.5 xl:gap-3">
+                    {TILES.map((tile) => (
+                        <CategoryTile
+                            key={tile.value || 'all'}
+                            tile={tile}
+                            count={tileCount(tile.value)}
+                            active={category === tile.value}
+                            onSelect={setCategory}
+                            className={tile.value ? '' : 'pl-cat-all'}
+                        />
+                    ))}
+                </div>
             </div>
 
             <div className="flex flex-col gap-2.5 md:flex-row md:items-center">
@@ -530,31 +557,40 @@ const ProductionLibrary = ({ apiBaseUrl, headers, showToast }) => {
                 </div>
             </div>
 
-            {pendingVideos.length > 0 && (
+            {pendingGroup.length > 0 && (
                 <div className="rounded-2xl bg-white p-4 ring-1 ring-blue-200 shadow-[0_2px_10px_rgba(37,99,235,0.08)]">
                     <div className="flex items-start justify-between gap-3">
                         <p className="text-[14.5px] font-semibold text-slate-900">
-                            {pendingVideos.length === 1 ? `Куда положить «${pendingVideos[0].name}»?` : `Куда положить ${videosLabel(pendingVideos.length)}?`}
+                            {pendingGroup.length === 1
+                                ? `Куда положить «${pendingGroup[0].name}»?`
+                                : `Куда положить ${pendingKind === 'image' ? `${pendingGroup.length} фото` : videosLabel(pendingGroup.length)}?`}
                         </p>
-                        <button type="button" className={`${iosBtnGhost} -mr-2 -mt-1.5 shrink-0 px-2.5`} onClick={() => setPendingVideos([])}>
+                        <button type="button" className={`${iosBtnGhost} -mr-2 -mt-1.5 shrink-0 px-2.5`} onClick={dropPendingGroup}>
                             Отмена
                         </button>
                     </div>
-                    <div role="group" aria-label="Категория для роликов" className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-3">
-                        {VIDEO_CATEGORIES.map((target) => (
-                            <button
-                                key={target.value}
-                                type="button"
-                                onClick={() => placePending(target.value)}
-                                className="flex items-center gap-3 rounded-xl bg-slate-50 px-3 py-2.5 text-left ring-1 ring-slate-200/70 transition hover:bg-slate-100 active:scale-[0.98]"
-                            >
-                                <Dot value={target.value} />
-                                <span className="min-w-0">
-                                    <span className="block truncate text-[14px] font-semibold text-slate-800">{target.label}</span>
-                                    <span className="block truncate text-[12px] text-slate-500">{target.note}</span>
-                                </span>
-                            </button>
-                        ))}
+                    <div className="pl-pick-wrap mt-3">
+                        <div
+                            role="group"
+                            aria-label={pendingKind === 'image' ? 'Категория для фото' : 'Категория для роликов'}
+                            className="pl-pick"
+                            data-count={pendingTargets.length}
+                        >
+                            {pendingTargets.map((target) => (
+                                <button
+                                    key={target.value}
+                                    type="button"
+                                    onClick={() => placePending(target.value)}
+                                    className="flex items-center gap-3 rounded-xl bg-slate-50 px-3 py-2.5 text-left ring-1 ring-slate-200/70 transition hover:bg-slate-100 active:scale-[0.98]"
+                                >
+                                    <Dot value={target.value} />
+                                    <span className="min-w-0">
+                                        <span className="block truncate text-[14px] font-semibold text-slate-800">{target.label}</span>
+                                        <span className="block truncate text-[12px] text-slate-500">{target.note}</span>
+                                    </span>
+                                </button>
+                            ))}
+                        </div>
                     </div>
                 </div>
             )}

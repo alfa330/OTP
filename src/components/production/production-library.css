@@ -1,0 +1,97 @@
+/*
+ * «Медиатека» раздела «Продакшн»: раскладка плиток категорий и вопроса «Куда положить?».
+ *
+ * Колонки считаются от ширины самого блока (container query), а не экрана: при
+ * открытом и свёрнутом сайдбаре у раздела разная ширина, а ряды должны быть
+ * ровными всегда (правило владельца «всё симметрично»).
+ *
+ * Классы свои, а не grid-cols-*: оболочка телефона (mobile-shell.css) переводит
+ * grid-cols-3…6 в две колонки и схлопывает grid-cols-[…] в одну.
+ */
+
+/* ── Плитки категорий: «Все файлы» + 6 категорий ───────────────────────────
+   Узко  — 2 колонки: «Все файлы» во всю ширину, под ней три ряда по две.
+   Средне — 4 колонки: «Все файлы» на две, ряды 4 + 4 места.
+   Широко — один ряд из семи. */
+.pl-cats {
+    container-type: inline-size;
+}
+
+.pl-cats-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.pl-cats-grid > .pl-cat-all {
+    grid-column: span 2;
+}
+
+@container (min-width: 560px) {
+    .pl-cats-grid {
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+    }
+}
+
+@container (min-width: 1200px) {
+    .pl-cats-grid {
+        grid-template-columns: repeat(7, minmax(0, 1fr));
+    }
+
+    .pl-cats-grid > .pl-cat-all {
+        grid-column: auto;
+    }
+}
+
+/* Полное название («Анимационные ролики») — когда плитка его вмещает, иначе
+   короткое («Анимация»). Плитка шире всего в четырёх колонках и в широком ряду. */
+.pl-cat-full {
+    display: none;
+}
+
+@container (min-width: 790px) and (max-width: 1199.98px) {
+    .pl-cat-full {
+        display: inline;
+    }
+
+    .pl-cat-short {
+        display: none;
+    }
+}
+
+@container (min-width: 1400px) {
+    .pl-cat-full {
+        display: inline;
+    }
+
+    .pl-cat-short {
+        display: none;
+    }
+}
+
+/* ── «Куда положить?»: категории для фото (3) или для роликов (5) ──────────
+   Одним рядом, если все помещаются с полным названием, иначе — списком, а не
+   рваной сеткой (3 + 2). Другое число вариантов — тоже списком. */
+.pl-pick-wrap {
+    container-type: inline-size;
+}
+
+.pl-pick {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+    max-width: 30rem;
+}
+
+@container (min-width: 600px) {
+    .pl-pick[data-count="3"] {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        max-width: none;
+    }
+}
+
+@container (min-width: 1080px) {
+    .pl-pick[data-count="5"] {
+        grid-template-columns: repeat(5, minmax(0, 1fr));
+        max-width: none;
+    }
+}
