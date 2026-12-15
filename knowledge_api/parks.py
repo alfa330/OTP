@@ -9,10 +9,15 @@
 
     named      запрошенный парк назван — отдаём, даже если рядом названы другие;
     general    парков не названо вовсе — общая информация, отдаём;
-    all_parks  «все парки», «парки партнёры Такси Про», «кроме …» — отдаём как
-               есть: владелец 29.10.2026 — «если уверенность низкая, отдавать
-               чуть больше информации, ИИ сама догадается»;
+    all_parks  «все парки», «парки партнёры Такси Про», «кроме …», «недоступна
+               для парков …» — отдаём как есть: владелец 29.10.2026 — «если
+               уверенность низкая, отдавать чуть больше информации, ИИ сама
+               догадается»;
     other      названы только чужие парки — не отдаём.
+
+У кусков-таблиц («№: 7; Парк: Tenge Taxi; …») решают поля «Парк:» строк, а не
+подпись раздела над ними: «ВСЕ ПАРКИ АРХИВ» — ярлык архива, и строки чужих
+парков под ним остаются чужими (разбор 15.12.2026).
 
 Как узнаём парк. Названия берутся из справочника парков пространства
 (wiki_taxi_parks) и дополняются известными написаниями из статей
@@ -84,6 +89,31 @@ _ALL_PARKS = re.compile(
 _CONTEXT = re.compile(r'(?<!\w)(?:парк\w*|таксопарк\w*|такси|taxi|park)(?!\w)')
 _BANK = re.compile(r'(?<!\w)(?:банк\w*|bank\w*|homebank|kaspi\w*|каспи)(?!\w)')
 _NON_WORD = re.compile(r'[^\w]')
+
+# Список исключений: «кроме …», «за исключением …», «Исключение 2Донгелек»,
+# «Акция недоступна для парков Eki Dongelek и Tenge», «не действует для …».
+# Парки, названные ПОСЛЕ такого слова и до конца предложения, — те, к кому
+# фрагмент как раз НЕ относится; сам фрагмент — про все остальные парки.
+#
+# Разбор журнала ключа Syntony 15.12.2026: кусок сценария ОАК «Быстрый старт …
+# Акция недоступна для парков Eki Dongelek и Tenge» сито читало наоборот —
+# отдавало ровно Tenge и Eki Dongelek, а для iTaxi, Jana и прочих выбрасывало
+# как «про чужие парки»: за вечер он дошёл до партнёра один раз из 537 вызовов,
+# хотя про «Быстрый старт» спросили десять раз.
+_EXCLUSION = re.compile(
+    r'(?<!\w)(?:кроме|исключени\w*|исключая|недоступн\w*|не доступн\w*|не действу\w*'
+    r'|не распространя\w*|не участву\w*)(?!\w)')
+_CLAUSE_END = re.compile(r'[.;!?\n]')
+
+# Строка таблицы с полем парка: «№: 7; Парк: Tenge Taxi; Город: …» — так
+# wiki/ai/tables.py разворачивает таблицы. Кому относится такая строка, решает
+# значение поля, а не слова вокруг: подпись раздела «ВСЕ ПАРКИ АРХИВ» над
+# строками Tenge, Jana и Каспия — ярлык архива, а не «акция для всех парков».
+# Разбор 15.12.2026: за вечер 162 архивных фрагмента ушли партнёру с park_match
+# all_parks только из-за этой подписи. Метка поля остаётся в строке: без
+# «Таксопарк:» рядом двусмысленное «Халык» парком не засчиталось бы.
+_PARK_FIELD = re.compile(r'(?:^|;)[ \t]*((?:таксо)?парки?[ \t]*:[^;\n]*)',
+                         re.IGNORECASE | re.MULTILINE)
 # Сколько знаков вокруг двусмысленного слова ищем слово-контекст.
 WINDOW = 40
 MIN_ALIAS = 3
@@ -127,6 +157,20 @@ def _in_context(text, start, end):
     return bool(_CONTEXT.search(before) or _CONTEXT.search(after))
 
 
+def _excluded_spans(text):
+    """Участки текста после слова-исключения до конца предложения.
+
+    Координаты — те же, что у normalize(): обе строки собраны из одной свёртки
+    регистра и казахских букв, а normalize меняет знак на пробел той же длины.
+    Конец предложения ищется здесь, до замены знаков пробелами."""
+    folded = wiki_text.fold_kazakh(str(text or '').lower())
+    spans = []
+    for cue in _EXCLUSION.finditer(folded):
+        end = _CLAUSE_END.search(folded, cue.end())
+        spans.append((cue.end(), end.start() if end else len(folded)))
+    return spans
+
+
 class ParkMatcher:
     """Парки пространства + их написания. Один на запрос, строится за миллисекунды."""
 
@@ -142,11 +186,8 @@ class ParkMatcher:
             self.names[-index] = name
             self._patterns.append((-index, _compile(alias), False))
 
-    def mentions(self, text):
-        """{id парка: название} — кто назван в тексте. Чужие из FOREIGN_PARKS — с id < 0."""
-        norm = normalize(text)
-        if not norm.strip():
-            return {}
+    def _hits(self, norm):
+        """[(начало, конец, id парка)] в нормализованном тексте, без перекрытий."""
         hits = []
         for park_id, regex, ambiguous in self._patterns:
             for match in regex.finditer(norm):
@@ -156,23 +197,57 @@ class ParkMatcher:
         # «iTaxi VIP» подходит и под «iTaxi»: остаётся более длинное совпадение.
         hits.sort(key=lambda hit: (-(hit[1] - hit[0]), hit[0]))
         taken = []
-        found = {}
         for start, end, park_id in hits:
-            if any(start < t_end and end > t_start for t_start, t_end in taken):
+            if any(start < t_end and end > t_start for t_start, t_end, _id in taken):
                 continue
-            taken.append((start, end))
-            found[park_id] = self.names.get(park_id)
-        return found
+            taken.append((start, end, park_id))
+        return taken
 
-    def classify(self, park_id, text):
-        found = self.mentions(text)
-        if int(park_id) in found:
-            return NAMED
-        if _ALL_PARKS.search(normalize(text)):
+    def mentions(self, text):
+        """{id парка: название} — кто назван в тексте. Чужие из FOREIGN_PARKS — с id < 0."""
+        norm = normalize(text)
+        if not norm.strip():
+            return {}
+        return {park_id: self.names.get(park_id) for _start, _end, park_id in self._hits(norm)}
+
+    def _scope(self, text):
+        """Кому относится текст, в котором запрошенный парк не назван.
+
+        all_parks — «все парки …» или список исключений («кроме …», «недоступна
+        для парков …»): текст про все парки, кроме названных; other — названы
+        чужие парки и только они; general — парков не названо."""
+        norm = normalize(text)
+        if _ALL_PARKS.search(norm):
             return ALL_PARKS
-        if found:
+        hits = self._hits(norm)
+        if not hits:
+            return GENERAL
+        spans = _excluded_spans(text)
+        if any(low <= start and end <= high
+               for start, end, _id in hits for low, high in spans):
+            return ALL_PARKS
+        return OTHER
+
+    def classify(self, park_id, text, *, title=None, heading=None):
+        """Вердикт фрагмента для запрошенного парка: named | all_parks | general | other.
+
+        text — тело куска; title и heading — название статьи и путь заголовков.
+        Запрошенный парк назван где угодно — named. Иначе у кусков-таблиц решают
+        поля «Парк:» строк (одна строка про все парки или без парка — фрагмент
+        отдаётся; все строки про чужие парки — нет), у остальных — весь текст
+        вместе с подписью."""
+        whole = ' '.join(str(part) for part in (title, heading, text) if part)
+        if int(park_id) in self.mentions(whole):
+            return NAMED
+        fields = [match.group(1) for match in _PARK_FIELD.finditer(str(text or ''))]
+        if fields:
+            verdicts = {self._scope(field) for field in fields}
+            if ALL_PARKS in verdicts:
+                return ALL_PARKS
+            if GENERAL in verdicts:
+                return GENERAL
             return OTHER
-        return GENERAL
+        return self._scope(whole)
 
     def others_in(self, park_id, text):
         """Названия чужих парков в тексте — для пометки «в вопросе другой парк»."""

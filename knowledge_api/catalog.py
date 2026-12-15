@@ -26,15 +26,14 @@
   оператора отдела ключа, без черновиков, строгих статей и статей с рубильником
   ai_opt_out. Второго периметра не заводится.
 
-* «В архиве» и «Устарела» (статусы archived, expired) — тоже в списке, со своим
-  статусом и без ссылки: у оператора такая статья уже не откроется, а партнёру
-  нужно снять тему у себя, а не гадать, куда она делась
-  (wiki/perimeter.withdrawn_article_ids). Пропадает статья из списка, только
-  если её убрали из разделов оператора или закрыли ему доступ.
-
-* historical — статья открыта, но описывает уже недействующее («Архивные
-  акции»): тумблер редактора или слово-ярлык в названии — то же правило, что у
-  пометок фрагментов поиска (wiki/ai/currency.historical_label).
+* Архива в ручке нет ни в одной двери (владелец 16.12.2026: «вытесним с данной
+  ручки архивные, так как это же не актуальные данные»; «проверить всю ручку,
+  чтобы в ней не было архивных»). В списке — только опубликованные статьи без
+  пометки архива: снятая с публикации («В архиве», «Устарела») и архивная по
+  тумблеру или ярлыку в названии (wiki/ai/currency.historical_label) из списка
+  пропадает — у партнёра она приходит в changes.removed, как статья, которую
+  убрали из разделов оператора. Поля status и historical остались в договоре:
+  status всегда published, historical — false.
 
 * Разделы — места статьи в дереве вики из тех, что открыты оператору: верхний
   раздел, раздел статьи и путь между ними. Разделы этой вики — ветки отделов и
@@ -57,9 +56,10 @@
     GET /api/knowledge/articles/{id}   элемент списка с теми же полями + text —
                                        вся статья в Markdown (wiki/markdown_export.py)
 
-Открыта ровно та статья, которую открыл бы оператор: опубликованная и из того же
-периметра, что у поиска. Снятая с публикации («В архиве», «Устарела») стоит в
-списке со статусом, но текста не отдаёт — оператор её тоже не откроет. Партнёр
+Открыта ровно та статья, что стоит в списке: опубликованная, из того же
+периметра, что у поиска, и не архивная. Архивные разделы внутри статьи
+(«Акции СМЗ > ВСЕ ПАРКИ АРХИВ» в «Все акции») из текста вырезаются
+(wiki/ai/chunker.drop_sections) — те же, чьи куски не отдаёт поиск. Партнёр
 хранит текст у себя и забирает снова, когда статья изменилась: правка текста
 меняет updated_at, а значит, и список, — id приходит в changes.updated события
 articles.changed.
@@ -75,7 +75,7 @@ from zoneinfo import ZoneInfo
 from partner_keys import scopes as partner_scopes
 from partner_keys import webhooks as partner_webhooks
 from wiki import markdown_export as wiki_markdown
-from wiki import perimeter as wiki_perimeter
+from wiki.ai import chunker as ai_chunker
 from wiki.ai import currency as ai_currency
 
 from . import perimeter
@@ -186,6 +186,12 @@ def item(row, places, portal_url):
     }
 
 
+def current(row):
+    """Статья в ручке: опубликована и не архивная (тумблер или ярлык в названии)."""
+    return (row['status'] == PUBLISHED and not row.get('historical')
+            and not ai_currency.historical_label(row['title']))
+
+
 def _canonical(value):
     return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
 
@@ -239,17 +245,15 @@ def build(cursor, *, key, portal_url):
     """Список статей ключа: {'version', 'generated_at', 'count', 'articles'}."""
     ctx = perimeter.service_context(cursor, otp_role=key['otp_role'],
                                     department_id=key['department_id'])
-    published, withdrawn, sections = set(), set(), set()
+    published, sections = set(), set()
     for space_id in perimeter.spaces(cursor, ctx):
         scope = perimeter.scope(cursor, ctx, space_id)
         published |= {int(value) for value in scope['article_ids']}
         sections |= {int(value) for value in scope['section_ids']}
-        withdrawn |= {int(value) for value in wiki_perimeter.withdrawn_article_ids(cursor, ctx, space_id)}
-    rows = _load(cursor, published | withdrawn)
+    rows = _load(cursor, published)
     # Статус — из той же выборки, что название: статья, которую убрали в архив
-    # между расчётом периметра и этой строкой, приходит уже со статусом архива.
-    # Ушедшая в черновики не приходит вовсе.
-    rows = [row for row in rows if row['status'] == PUBLISHED or row['status'] in WITHDRAWN]
+    # или в черновики между расчётом периметра и этой строкой, уже не приходит.
+    rows = [row for row in rows if current(row)]
     places = _places(cursor, [row['id'] for row in rows], sections)
     articles = [item(row, places.get(int(row['id']), []), portal_url) for row in rows]
     return {
@@ -277,6 +281,9 @@ def read_article(cursor, article_id, *, key, portal_url):
     if not found:
         return None
     row = dict(zip(('id', 'slug', 'title', 'status', 'historical', 'updated_at', 'summary', 'content'), found))
+    if not current(row):
+        return None
+    row['content'], _dropped = ai_chunker.drop_sections(row['content'], ai_currency.historical_label)
     places = _places(cursor, [article_id], sections).get(article_id, [])
     return dict(item(row, places, portal_url), text=wiki_markdown.article_markdown(
         row, article_url=lambda slug: article_url(portal_url, slug), private_url=PRIVATE_URL))

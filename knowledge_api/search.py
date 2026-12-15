@@ -26,9 +26,11 @@ classifier_rows; статьи — wiki/ai/retrieve.search_hybrid), в права
 Фрагменты статей проходят два сита. Парк (parks.py): строки про чужие парки
 выпадают, общие и «все парки, кроме…» остаются. Порог (wiki/ai/answer.py:
 usable_chunks) — тот же, что у помощника: ниже него — не источник. Свежесть —
-то же правило, что у помощника (wiki/ai/currency.py): архив и прошедшие сроки
-помечаются. Если после сит ничего не осталось и справочники молчат — status
-no_data.
+то же правило, что у помощника (wiki/ai/currency.py), но помощник недействующее
+лишь помечает, а ручка его не отдаёт вовсе (drop_outdated): владелец 16.12.2026 —
+«вытесним с данной ручки архивные, так как это же не актуальные данные».
+Потолок «три куска на статью» — после сит и свежести (cap_per_article). Если
+после сит ничего не осталось и справочники молчат — status no_data.
 """
 
 import logging
@@ -47,8 +49,16 @@ from . import perimeter
 DEFAULT_LIMIT = 8
 MAX_LIMIT = 20
 PER_ARTICLE = 3
-# Кандидатов берём с запасом: фильтр по парку и порог что-то отбросят.
-CANDIDATE_FACTOR = 3
+# Сколько кандидатов приносит каждая ветка поиска (лексика и вектор) — вдвое
+# больше, чем у помощника: дальше идут сито парка и свежесть, и они отбрасывают
+# много. В статье «Все акции» 17 кусков из 24 — архив, и по вопросу про акцию
+# они занимали весь верх векторной выдачи. Вектор перебирается целиком при
+# любом LIMIT, так что лишнего это не стоит.
+CANDIDATES = 48
+# Пул сливается БЕЗ потолка на статью: потолок ставится после сита и свежести.
+# Иначе три места статьи «Все акции» занимали архивные куски чужих парков,
+# сито их выбрасывало — и действующий кусок той же статьи уже не возвращался.
+POOL = 4 * CANDIDATES
 
 # Номер ветки поиска → слово в ответе партнёру (wiki/ai/retrieve.py, directory.py).
 FOUND_BY = {0: 'words', 1: 'meaning', 2: 'typo', 3: 'title', 4: 'directory'}
@@ -250,6 +260,55 @@ def _count(rows, kinds):
     return sum(1 for row in rows if row.get('source_kind') in kinds)
 
 
+def outdated(row, on_date=None):
+    """Фрагмент целиком не действует — то же, что поле outdated партнёру."""
+    state = ai_currency.chunk_currency(row, on_date)
+    return bool(state['stale'] and not state.get('partial'))
+
+
+def drop_outdated(rows, on_date=None):
+    """Куски статей без недействующих: (оставшиеся, сколько выброшено).
+
+    Разбор 15.12.2026: на «бонус 5000 тенге за 20 поездок» верх выдачи занимали
+    куски «ВСЕ ПАРКИ АРХИВ» — архивные строки похожи на вопрос сильнее, чем
+    действующая таблица, и вытесняли её. Владелец 16.12.2026: «вытесним с данной
+    ручки архивные, так как это же не актуальные данные» — без исключения и для
+    вопроса «а была ли акция …»: водителю такой ответ даёт оператор.
+
+    Выбрасывается то же, что раньше уходило с outdated: true, — архив (тумблер
+    или ярлык в названии и пути заголовков) и кусок, где прошли ВСЕ сроки. Кусок,
+    где истекла только часть сроков, остаётся: в нём есть живые строки, а
+    пометка outdated_note просит сверить даты (см. fragment)."""
+    kept = [row for row in rows if not outdated(row, on_date)]
+    return kept, len(rows) - len(kept)
+
+
+# Строка описания парка с прошедшим сроком: park_cards._dated ставит в её начало
+# «(срок истёк дд.мм.гггг)». Помощник видит её с этой пометкой, ручка не отдаёт.
+_EXPIRED_LINE = re.compile(r'^\(срок истёк \d{2}\.\d{2}\.\d{4}\) ')
+
+
+def drop_expired_lines(row):
+    """Карточка парка без строк с прошедшим сроком; прочие строки — как есть."""
+    if row.get('source_kind') != 'park':
+        return row
+    lines = [line for line in str(row.get('text') or '').split('\n')
+             if not _EXPIRED_LINE.match(line)]
+    return dict(row, text='\n'.join(lines))
+
+
+def cap_per_article(rows, per_article=PER_ARTICLE):
+    """Не больше per_article кусков одной статьи — первые по порядку."""
+    out, seen = [], {}
+    for row in rows:
+        article_id = row.get('article_id')
+        if seen.get(article_id, 0) >= per_article:
+            continue
+        seen[article_id] = seen.get(article_id, 0) + 1
+        out.append(row)
+    return out
+
+
 def run(cursor, *, key, question, park_id=None, park=None, limit=DEFAULT_LIMIT, embed=None,
         on_date=None):
     """Ответ на вопрос партнёра.
@@ -282,28 +341,31 @@ def run(cursor, *, key, question, park_id=None, park=None, limit=DEFAULT_LIMIT, 
         vector_error = str(error).splitlines()[0][:200] if str(error) else type(error).__name__
         logging.warning('knowledge_api: вектор вопроса не посчитан, ищем словами: %s', vector_error)
 
+    # Порядок важен: сито парка, порог и свежесть — до потолка на статью и
+    # до limit, иначе места занимают куски, которые потом выпадут.
     found = ai_retrieve.search_hybrid(
         cursor, article_ids=article_ids, query=question, query_vector=query_vector,
-        limit=limit * CANDIDATE_FACTOR, per_article=PER_ARTICLE)
+        limit=POOL, per_article=POOL, candidates=CANDIDATES)
 
     matcher = park_match.ParkMatcher(load_parks(cursor, [space_id]))
     kept = []
     dropped = 0
     for row in found['rows']:
-        verdict = matcher.classify(park['id'], ' '.join(
-            str(part) for part in (row.get('title'), row.get('heading_path'), row.get('text')) if part))
+        verdict = matcher.classify(park['id'], row.get('text'), title=row.get('title'),
+                                   heading=row.get('heading_path'))
         if verdict not in park_match.KEEP:
             dropped += 1
             continue
         row['park_match'] = verdict
         kept.append(row)
-    articles = ai_answer.usable_chunks(kept)[:limit]
+    current, dropped_outdated = drop_outdated(ai_answer.usable_chunks(kept), day)
+    articles = cap_per_article(current)[:limit]
 
     # Справочники — сборкой помощника, в том же порядке: регистрация, офисы и
     # города, карточка парка. Парк из запроса известен заранее.
-    directory = assistant.directory_rows(
+    directory = [drop_expired_lines(row) for row in assistant.directory_rows(
         cursor, ctx, question, space_id, park={'id': park['id'], 'name': park['name']},
-        narrow=office_sieve(cursor, space_id, park))
+        narrow=office_sieve(cursor, space_id, park))]
     # Карточка «Парков» встаёт ПОСЛЕ сита офисов и метки от него не получает:
     # она, как и регистрация, собрана за запрошенный парк.
     for row in directory:
@@ -330,7 +392,7 @@ def run(cursor, *, key, question, park_id=None, park=None, limit=DEFAULT_LIMIT, 
         'branches': dict(found['branches'], directory=len(directory),
                          registration=_count(directory, ('registration',)),
                          park=_count(directory, ('park',)), classifier=len(cars),
-                         dropped_other_park=dropped),
+                         dropped_other_park=dropped, dropped_outdated=dropped_outdated),
         'perimeter': {'articles': len(article_ids), 'hash': scope['hash'], 'space_id': space_id},
         'today': day.isoformat(),
     }

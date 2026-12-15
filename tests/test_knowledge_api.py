@@ -144,6 +144,55 @@ class ParkMatcherTests(unittest.TestCase):
         text = 'Парк: «Global» — Алматы!'
         self.assertEqual(len(park_match.normalize(text)), len(text))
 
+    # Разбор журнала ключа Syntony 15.12.2026 — дословные тексты кусков с прода.
+    QUICK_START = ('3. Предложения для новых и неактивных водителей «Быстрый старт» После '
+                   'первых 20 поездок за 3 дня водитель получает бонус 5 000 ₸. 5 000 ₸ бонус за '
+                   'поездки 20 поездок за первые 3 дня Акция недоступна для парков Eki Dongelek '
+                   'и Tenge.')
+    TENGE_AND_WEEK = ('Условия для новых водителей Tenge Для новых водителей парка Tenge '
+                      'предусмотрен бонус 2 000 ₸ автоматически после регистрации. «Неделя без '
+                      'комиссии парка» Водитель может получить одну неделю без комиссии парка. '
+                      'Акция недоступна для парков Eki Dongelek, Anytime и Ноль такси.')
+
+    def test_exclusion_list_without_all_parks_words_is_for_everyone_else(self):
+        """«Акция недоступна для парков Eki Dongelek и Tenge» — акция всех остальных.
+        Раньше кусок уходил ровно Tenge и Eki Dongelek, а Global и iTaxi не получали."""
+        verdicts = {park_id: self.classify(self.QUICK_START, park_id=park_id)
+                    for park_id in (1, 5, 12, 13, 14, 16)}
+        self.assertEqual(verdicts, {1: 'all_parks', 5: 'all_parks', 12: 'all_parks',
+                                    13: 'named', 14: 'named', 16: 'all_parks'})
+        # Исключённый парк назван — кусок ему отдаётся, и ИИ партнёра видит «недоступна».
+        self.assertEqual(self.classify(self.TENGE_AND_WEEK), 'all_parks')
+        self.assertEqual(self.classify(self.TENGE_AND_WEEK, park_id=16), 'named')
+        self.assertEqual(self.classify('Бонус не действует для водителей Jana такси'), 'all_parks')
+
+    def test_exclusion_ends_with_its_sentence(self):
+        """«кроме» про выходные парк не исключает, а исключение в одном предложении
+        не делает чужим всё остальное."""
+        self.assertEqual(self.classify('Бонус водителям Jana такси, кроме выходных'), 'other')
+        self.assertEqual(self.classify('Работает в Jana такси. Скидка кроме субботы.'), 'other')
+
+    def test_archive_label_over_rows_is_not_all_parks(self):
+        """У строк таблицы решает поле «Парк:», а не подпись «ВСЕ ПАРКИ АРХИВ»:
+        162 архивных фрагмента за вечер ушли партнёру как all_parks."""
+        rows = ('Акции СМЗ\nВСЕ ПАРКИ АРХИВ\nФОКУС ГРУППА / СПЕЦ. ПРЕДЛОЖЕНИЯ\n'
+                '№: 7; Парк: Tenge Taxi; Город: Все города; Название: 100 поездок 5000 тенге\n'
+                '№: 9; Парк: Jana Taxi; Город: Все города; Название: 15000 тг за 300 поездок')
+        heading = 'Акции СМЗ > ВСЕ ПАРКИ АРХИВ'
+        self.assertEqual(self.matcher.classify(1, rows, title='Все акции', heading=heading), 'other')
+        self.assertEqual(self.matcher.classify(12, rows, title='Все акции', heading=heading),
+                         'named')
+        shared = rows + '\n№: 1; Парк: Все парки, где есть Платный найм; Название: 100п -5к'
+        self.assertEqual(self.matcher.classify(1, shared, heading=heading), 'all_parks')
+        # Строка без парка в поле — общая: кусок отдаётся.
+        loose = rows + '\n№: 1; Парк: Акция к 8 Марта. Участники: женщины-водители; Даты: март'
+        self.assertEqual(self.matcher.classify(1, loose, heading=heading), 'general')
+
+    def test_title_naming_another_park_still_drops_free_text(self):
+        self.assertEqual(self.matcher.classify(5, 'Здравствуйте! Предложите бонус.',
+                                               title='Скрипт обзвона таксопарка Ноль такси'),
+                         'other')
+
 
 # ── Поиск без базы ──────────────────────────────────────────────────────────────
 
@@ -243,8 +292,9 @@ class _RunPatches:
         self.calls['context'] = (otp_role, department_id)
         return {'user_id': 0, 'otp_role': otp_role, 'department_id': department_id}
 
-    def search(self, cursor, *, article_ids, query, query_vector, limit, per_article):
-        self.calls['search'] = {'article_ids': article_ids, 'query': query, 'limit': limit}
+    def search(self, cursor, *, article_ids, query, query_vector, limit, per_article, candidates):
+        self.calls['search'] = {'article_ids': article_ids, 'query': query, 'limit': limit,
+                                'per_article': per_article, 'candidates': candidates}
         return {'rows': [dict(row) for row in self.articles], 'branches': {'lexical': 1},
                 'degraded': False}
 
@@ -306,7 +356,11 @@ class RunTests(unittest.TestCase):
         self.assertEqual(patches.calls['context'], ('operator', 1))
         self.assertEqual(patches.calls['search']['article_ids'], PERIMETER['article_ids'])
         self.assertEqual(patches.calls['classifier'], PERIMETER['article_ids'])
-        self.assertEqual(patches.calls['search']['limit'], 8 * knowledge_search.CANDIDATE_FACTOR)
+        # Пул — без потолка на статью: потолок встаёт после сита и свежести.
+        self.assertEqual((patches.calls['search']['limit'], patches.calls['search']['per_article'],
+                          patches.calls['search']['candidates']),
+                         (knowledge_search.POOL, knowledge_search.POOL,
+                          knowledge_search.CANDIDATES))
 
     def test_perimeter_is_the_assistant_one_without_master_key(self):
         source = (ROOT / 'knowledge_api' / 'perimeter.py').read_text(encoding='utf-8')
@@ -331,24 +385,108 @@ class RunTests(unittest.TestCase):
         self.assertEqual(result['branches']['dropped_other_park'], 1)
 
     def test_freshness_is_the_assistant_rule(self):
-        rows = [article_row(chunk_id=1, historical=True, text='Парк: Global; акция'),
-                article_row(chunk_id=2, title='Архивные акции', text='Парк: Global'),
-                article_row(chunk_id=3, text='Парк: Global; Даты: по 30.09.2026'),
-                article_row(chunk_id=4, text='Парк: Global; Даты: по 30.09.2026\n'
-                                             'Парк: Global; Даты: по 31.12.2026'),
-                article_row(chunk_id=5, text='Парк: Global; Даты: по 31.12.2026')]
+        """Правило свежести — помощника (wiki/ai/currency.py), но недействующее ручка
+        не отдаёт: архив и кусок, где прошли все сроки, выпадают; кусок, где истекла
+        часть сроков, остаётся с пометкой."""
+        # Куски разных статей: потолок «три на статью» здесь ни при чём.
+        rows = [article_row(chunk_id=1, article_id=33, historical=True, text='Парк: Global; акция'),
+                article_row(chunk_id=2, article_id=34, title='Архивные акции', text='Парк: Global'),
+                article_row(chunk_id=3, article_id=35, text='Парк: Global; Даты: по 30.09.2026'),
+                article_row(chunk_id=4, article_id=36, text='Парк: Global; Даты: по 30.09.2026\n'
+                                                            'Парк: Global; Даты: по 31.12.2026'),
+                article_row(chunk_id=5, article_id=37, text='Парк: Global; Даты: по 31.12.2026')]
         result = _RunPatches(self, articles=rows, directory=[self.CARD]).run('акции', limit=10)
         marks = {item['chunk_id'] or item['kind']: (item['outdated'], item['outdated_note'])
                  for item in result['fragments']}
-        self.assertEqual(marks[1], (True, 'АРХИВ — сведения уже не действуют'))
-        self.assertEqual(marks[2], (True, 'АРХИВ — сведения уже не действуют'))
-        self.assertEqual(marks[3], (True, 'СРОК ИСТЁК 30.09.2026'))
+        self.assertFalse({1, 2, 3} & set(marks))
+        self.assertEqual(result['branches']['dropped_outdated'], 3)
         # Истекла часть сроков: фрагмент живой, пометка просит сверить даты.
         self.assertFalse(marks[4][0])
         self.assertIn('ЧАСТЬ СРОКОВ ИСТЕКЛА, последний 30.09.2026', marks[4][1])
         self.assertEqual(marks[5], (False, None))
         # Карточка парка — живые данные; истёкшую строку она помечает сама.
         self.assertEqual(marks['park'], (False, None))
+        # Пометки ставит то же правило, по которому куски выпали.
+        self.assertEqual(knowledge_search.fragment(1, rows[0], TODAY)['outdated_note'],
+                         'АРХИВ — сведения уже не действуют')
+        self.assertEqual(knowledge_search.fragment(1, rows[1], TODAY)['outdated_note'],
+                         'АРХИВ — сведения уже не действуют')
+        self.assertEqual(knowledge_search.fragment(1, rows[2], TODAY)['outdated_note'],
+                         'СРОК ИСТЁК 30.09.2026')
+
+    # Разбор 15.12.2026: на «бонус 5000 тенге за 20 поездок» верх выдачи занимали
+    # куски «ВСЕ ПАРКИ АРХИВ», а три места статьи — архивные строки чужих парков.
+    # Владелец 16.12.2026: «вытесним с данной ручки архивные, так как это же не
+    # актуальные данные» — недействующее ручка не отдаёт вовсе.
+    ARCHIVE = 'Акции СМЗ > ВСЕ ПАРКИ АРХИВ'
+    CURRENT = 'Розыгрыши Такси.Про 2026 > Актуальные акции 2026'
+
+    def test_archive_is_not_handed_over(self):
+        rows = [article_row(chunk_id=1, heading_path=self.ARCHIVE, similarity=0.81,
+                            text='№: 2; Парк: Все парки; Название: 100 поездок - 5.000тг'),
+                article_row(chunk_id=2, article_id=34, heading_path='Бонусы', similarity=0.80,
+                            text='Бонус 5000 за 20 поездок', title='Бонусы'),
+                article_row(chunk_id=3, heading_path=self.CURRENT, similarity=0.78,
+                            text='№: 1; Парк: Все таксопарки, кроме Tenge; Название: Быстрый старт')]
+        result = _RunPatches(self, articles=rows, directory=[]).run('бонус 5000 за 20 поездок')
+        self.assertEqual([(item['chunk_id'], item['outdated']) for item in result['fragments']],
+                         [(2, False), (3, False)])
+        self.assertEqual(result['branches']['dropped_outdated'], 1)
+
+    def test_archive_is_dropped_even_for_a_question_about_the_past(self):
+        """Без исключения для «была ли …»: водителю про прошлое ответит оператор."""
+        rows = [article_row(chunk_id=1, heading_path=self.ARCHIVE, similarity=0.81,
+                            text='№: 15; Парк: Все парки; Название: Лимонопад'),
+                article_row(chunk_id=3, heading_path=self.CURRENT, similarity=0.78,
+                            text='№: 1; Парк: Все парки; Название: Быстрый старт')]
+        for question in ('А была ли акция Лимонопад?', 'Какие акции были раньше, в архиве?'):
+            with self.subTest(question):
+                result = _RunPatches(self, articles=rows, directory=[]).run(question)
+                self.assertEqual([item['chunk_id'] for item in result['fragments']], [3])
+
+    def test_only_archive_found_is_no_data(self):
+        rows = [article_row(chunk_id=1, heading_path=self.ARCHIVE,
+                            text='№: 15; Парк: Все парки; Название: Лимонопад')]
+        result = _RunPatches(self, articles=rows, directory=[]).run('Лимонопад')
+        self.assertEqual((result['status'], result['fragments']), ('no_data', []))
+
+    def test_article_places_are_counted_after_the_sieve_and_freshness(self):
+        """Впереди действующих кусков статьи — три архивных куска чужих парков и три
+        общих архивных: первые выбрасывает сито, вторые — свежесть, и места статьи
+        достаются действующим. Потолок — три."""
+        foreign = [article_row(chunk_id=index, heading_path=self.ARCHIVE, similarity=0.82,
+                               text='№: %d; Парк: Jana Taxi; Название: 300 поездок' % index)
+                   for index in (1, 2, 3)]
+        shared_archive = [article_row(chunk_id=index, heading_path=self.ARCHIVE, similarity=0.81,
+                                      text='№: %d; Парк: Все парки; Название: 100 поездок' % index)
+                          for index in (4, 5, 6)]
+        current = [article_row(chunk_id=index, heading_path=self.CURRENT, similarity=0.76,
+                               text='№: %d; Парк: Все парки, кроме Tenge; Название: Быстрый старт'
+                                    % index)
+                   for index in (7, 8, 9, 10)]
+        result = _RunPatches(self, articles=foreign + shared_archive + current,
+                             directory=[]).run('20 поездок 5000')
+        self.assertEqual([item['chunk_id'] for item in result['fragments']], [7, 8, 9])
+        self.assertEqual((result['branches']['dropped_other_park'],
+                          result['branches']['dropped_outdated']), (3, 3))
+
+    def test_expired_lines_of_the_park_card_are_not_handed_over(self):
+        """Строку описания с прошедшим сроком карточка помечает «(срок истёк …)»
+        (park_cards._dated) — помощнику, а ручке она не нужна вовсе. Карточка
+        собрана настоящим park_cards.card_text: сменится вид пометки — тест упадёт."""
+        from wiki import park_cards
+        text = park_cards.card_text(
+            {'id': 5, 'name': 'Global', 'commission': 3,
+             'description': 'Розыгрыш авто до 30.09.2026.\nВывод средств без комиссии.'},
+            on_date=TODAY)
+        self.assertIn('(срок истёк 30.09.2026)', text)
+        card = dict(self.CARD, text=text)
+        result = _RunPatches(self, articles=[], directory=[card]).run('акции global')
+        handed = result['fragments'][0]['text']
+        self.assertNotIn('срок истёк', handed)
+        self.assertNotIn('Розыгрыш авто', handed)
+        for kept in ('Таксопарк «Global».', 'Комиссия парка Global', 'Вывод средств без комиссии.'):
+            self.assertIn(kept, handed)
 
     def test_no_fragments_is_no_data(self):
         result = _RunPatches(self, articles=[], directory=[]).run('есть ли парковка у офиса?')
@@ -851,6 +989,18 @@ class CatalogItemTests(unittest.TestCase):
         self.assertIn('%26view%3Dadmin', url)
         self.assertIsNone(knowledge_catalog.article_url('', 'smz_info'))
         self.assertIsNone(knowledge_catalog.article_url(PORTAL, ''))
+
+    def test_only_current_articles_are_in_the_handle(self):
+        """Владелец 16.12.2026: архива в ручке нет ни в одной двери — снятые и
+        архивные статьи не попадают ни в список, ни в текст (catalog.current)."""
+        current = knowledge_catalog.current
+        self.assertTrue(current(catalog_row()))
+        self.assertFalse(current(catalog_row(status='archived')))
+        self.assertFalse(current(catalog_row(status='expired')))
+        self.assertFalse(current(catalog_row(status='draft')))
+        self.assertFalse(current(catalog_row(historical=True)))
+        self.assertFalse(current(catalog_row(title='Архивные акции TEZ')))
+        self.assertTrue(current(catalog_row(title='Как убрать статью в архив')))
 
     def test_historical_by_the_editor_flag_or_by_a_label_in_the_title(self):
         self.assertTrue(catalog_item(historical=True)['historical'])
@@ -1453,7 +1603,7 @@ class WiringTests(unittest.TestCase):
         for kind in ('article', 'park', 'office', 'offices', 'city', 'cities', 'classifier',
                      'registration'):
             self.assertIn('`%s`' % kind, doc, kind)
-        for token in ('outdated_note', '`today`', 'Версия 1.4'):
+        for token in ('outdated_note', '`today`', 'Версия 1.5'):
             self.assertIn(token, doc, token)
         for name in knowledge_search.FOUND_BY.values():
             self.assertIn('`%s`' % name, doc, name)

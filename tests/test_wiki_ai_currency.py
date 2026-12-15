@@ -76,6 +76,24 @@ class HistoricalLabelTest(unittest.TestCase):
         self.assertIsNone(currency.historical_label(
             'Актуальные акции и спецпредложения для водителей Tez Taxi'))
 
+    def test_old_information_is_a_label(self):
+        """«8. Бонусные программы > СТАРАЯ ИНФОРМАЦИЯ» (Anytime, id 1021) — архив
+        по сути; сверка 16.12.2026 по 270 статьям — единственное совпадение."""
+        for text in ('8. Бонусные программы > СТАРАЯ ИНФОРМАЦИЯ', 'Старые акции',
+                     'Старые условия аренды'):
+            with self.subTest(text=text):
+                self.assertTrue(currency.historical_label(text), text)
+        # «Старый» без того, что устаревает, — живая инструкция.
+        for text in ('Как найти старый аккаунт', 'Старая версия Яндекс Про', 'Быстрый старт'):
+            with self.subTest(text=text):
+                self.assertIsNone(currency.historical_label(text), text)
+
+    def test_quoted_word_is_a_name_not_a_label(self):
+        """«9. «Отказ» и «Архив» — разные разделы» — раздел воронки CRM (id 1858)."""
+        self.assertIsNone(currency.historical_label('9. «Отказ» и «Архив» — разные разделы'))
+        self.assertIsNone(currency.historical_label('Кнопка "Архив" в карточке'))
+        self.assertTrue(currency.historical_label('Розыгрыши (архив)'))
+
 
 class DeadlineTest(unittest.TestCase):
     """Разбор сроков: дата берётся только с явным указателем конца."""

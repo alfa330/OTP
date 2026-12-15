@@ -152,3 +152,41 @@ class IndexSqlMatchesSchemaTest(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class _ReindexCursor:
+    """Двойник курсора для reindex_article: статья пригодна, хэша ещё нет."""
+
+    def __init__(self, html):
+        self.html = html
+        self.inserted = []
+        self.rowcount = 0
+        self._rows = []
+
+    def execute(self, sql, params=None):
+        self._rows = []
+        if sql == ai_index._SELECT_ARTICLE:
+            self._rows = [('published', self.html, '', True)]
+        elif sql == ai_index._INSERT_CHUNK:
+            self.inserted.append(dict(params))
+
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+
+class ReindexBadgeTest(unittest.TestCase):
+    """Индекс режет статью с пометкой архива как badge (chunker.chunk_article):
+    подразделы под заметкой «СТАРАЯ ИНФОРМАЦИЯ» несут её в пути (статья про
+    Anytime, id 1021, разбор 16.12.2026)."""
+
+    def test_archive_badge_reaches_the_subsection_chunks(self):
+        body = '<p>%s</p>' % ('Условие бонуса описано подробно и занимает место. ' * 6)
+        html = ('<h1>8. Бонусные программы</h1><div data-wiki-block="note"><h4>СТАРАЯ ИНФОРМАЦИЯ</h4>'
+                '<p>Актуальность не подтверждена.</p></div><h2>8.1. Бонус</h2>' + body
+                + '<h2>8.2. Реферальный бонус</h2>' + body + '<h1>9. Организационные</h1>' + body)
+        cursor = _ReindexCursor(html)
+        result = ai_index.reindex_article(cursor, 1021)
+        self.assertEqual(result['action'], 'indexed')
+        paths = [row['heading_path'] for row in cursor.inserted]
+        self.assertIn('8. Бонусные программы > СТАРАЯ ИНФОРМАЦИЯ > 8.2. Реферальный бонус', paths)
+        self.assertIn('9. Организационные', paths)

@@ -9,10 +9,11 @@ KNOWLEDGE_CATALOG_TEST_PORT — порт локального Postgres (своя
     KNOWLEDGE_CATALOG_TEST_PORT=55437 python -m pytest tests/test_knowledge_catalog_postgres.py
 
 Что сторожится:
-* в списке ровно статьи периметра оператора отдела ключа (те же, что у поиска) и
-  однажды выпущенные снятые — «В архиве», «Устарела» — без ссылки; черновик,
-  ни разу не выпущенная, строгая, с рубильником ai_opt_out (и под закрытым
-  разделом), статья чужого отдела — нет;
+* в списке ровно опубликованные статьи периметра оператора отдела ключа (те же,
+  что у поиска) без архива: снятые («В архиве», «Устарела»), архивные по тумблеру
+  и по ярлыку в названии, черновик, строгая, с рубильником ai_opt_out (и под
+  закрытым разделом), статья чужого отдела — нет (владелец 16.12.2026: «чтобы в
+  ручке не было архивных»);
 * места статьи — только в разделах, открытых оператору, путь от верхнего раздела;
   статья без разделов (классификатор, выданный ролям) — в списке без мест;
 * версия не зависит от времени сборки и меняется от правки строки;
@@ -21,8 +22,9 @@ KNOWLEDGE_CATALOG_TEST_PORT — порт локального Postgres (своя
   событие с перечнем; отозванный ключ — ничего; забытое — снова весь список; две
   сверки одного ключа разом не идут (замок ключа);
 * ручки на живой схеме: подписка сразу ставит в очередь весь список, список с ETag и 304;
-* текст статьи: у опубликованных из списка — те же поля и text, у снятых, закрытых и
-  чужих — 404; правка текста меняет и метку, и список.
+* текст статьи: у опубликованных из списка — те же поля и text без архивных
+  разделов, у снятых, архивных, закрытых и чужих — 404; правка текста меняет и
+  метку, и список.
 
 Статьи и отделы выдуманы.
 """
@@ -87,8 +89,10 @@ ARTICLES = [
     (112, 'old', 'Старая статья', 'published', True, [12], {}),
     (113, 'closed-archived', 'Закрытая в архиве', 'archived', True, [11], {'ai_opt_out': True}),
 ]
-SZOV_LIST = [CLASSIFIER, 101, 102, 104, 105, 110, 111]
-OP_LIST = [CLASSIFIER, 101, 102, 103, 104, 110, 111]
+SZOV_LIST = [CLASSIFIER, 101, 102]
+OP_LIST = [CLASSIFIER, 101, 102, 103]
+# В архиве, «Устарела», архивная по ярлыку в названии и по тумблеру редактора.
+ARCHIVE = [104, 105, 110, 111]
 
 
 class _Db:
@@ -217,15 +221,15 @@ def _by_id(document):
 
 # ── Что в списке ────────────────────────────────────────────────────────────────
 
-def test_the_list_is_the_operator_perimeter_plus_released_withdrawn_articles(db):
+def test_the_list_is_the_operator_perimeter_without_archive(db):
     key, _secret = _key(db)
     document = _build(db, key)
     assert [entry['id'] for entry in document['articles']] == SZOV_LIST
     assert document['count'] == len(SZOV_LIST)
     articles = _by_id(document)
     assert articles[101]['url'] == 'https://icorehub.kz/?view=wiki&article=smz'
-    assert (articles[104]['status'], articles[104]['url']) == ('archived', None)
-    assert (articles[105]['status'], articles[105]['url']) == ('expired', None)
+    assert {(entry['status'], entry['historical']) for entry in articles.values()} == {
+        ('published', False)}
     assert all(entry['parks'] is None for entry in articles.values())
     assert articles[101]['updated_at'] == '2026-12-01T10:00:00+05:00'
 
@@ -252,12 +256,14 @@ def test_another_department_gets_its_own_list(db):
         {'id': 23, 'section': 'Коммерческий отдел', 'subsection': 'ОП', 'path': ['Коммерческий отдел', 'ОП']}]
 
 
-def test_historical_by_flag_and_by_title(db):
+def test_archive_is_neither_listed_nor_readable(db):
+    """Снятые, архивные по ярлыку («Архивные акции TEZ») и по тумблеру — ни в
+    списке, ни текстом."""
     key, _secret = _key(db)
     articles = _by_id(_build(db, key))
-    assert articles[110]['historical'] is True
-    assert articles[111]['historical'] is True
-    assert articles[101]['historical'] is False
+    assert not set(ARCHIVE) & set(articles)
+    for article_id in ARCHIVE:
+        assert _read(db, key, article_id) is None, article_id
 
 
 def test_version_is_the_content_not_the_moment(db):
@@ -299,30 +305,35 @@ def test_the_list_follows_every_change_and_stays_quiet_otherwise(db):
     assert catalog.watch(db, portal_url=PORTAL) == 1
     assert _events(db)[-1][1]['changes'] == {'added': [], 'updated': [101], 'removed': []}
 
+    # Убрали в архив — из списка пропала, у партнёра она в removed.
     _q(db, "UPDATE wiki_articles SET status = 'archived' WHERE id = 102")
     assert catalog.watch(db, portal_url=PORTAL) == 1
     payload = _events(db)[-1][1]
-    assert payload['changes'] == {'added': [], 'updated': [102], 'removed': []}
-    archived = _by_id(payload)[102]
-    assert (archived['status'], archived['url']) == ('archived', None)
+    assert payload['changes'] == {'added': [], 'updated': [], 'removed': [102]}
+    assert 102 not in _by_id(payload)
 
     # Статью унесли в раздел другого отдела — у оператора её больше нет.
-    _q(db, 'DELETE FROM wiki_article_sections WHERE article_id = 110')
-    _q(db, 'INSERT INTO wiki_article_sections (article_id, section_id) VALUES (110, 23)')
+    _q(db, 'DELETE FROM wiki_article_sections WHERE article_id = 101')
+    _q(db, 'INSERT INTO wiki_article_sections (article_id, section_id) VALUES (101, 23)')
     assert catalog.watch(db, portal_url=PORTAL) == 1
-    assert _events(db)[-1][1]['changes'] == {'added': [], 'updated': [], 'removed': [110]}
+    assert _events(db)[-1][1]['changes'] == {'added': [], 'updated': [], 'removed': [101]}
 
     with db._get_cursor() as cur:
         _article(cur, 114, 'novaya', 'Новая инструкция', 'published', True, [22])
     assert catalog.watch(db, portal_url=PORTAL) == 1
     payload = _events(db)[-1][1]
     assert payload['changes'] == {'added': [114], 'updated': [], 'removed': []}
-    assert payload['count'] == len(SZOV_LIST)        # 110 ушла, 114 пришла
+    assert payload['count'] == 2                     # классификатор и новая
+
+    # Тумблер «Сведения уже не действуют» — статья уходит из ручки.
+    _q(db, 'UPDATE wiki_articles SET historical = TRUE WHERE id = 114')
+    assert catalog.watch(db, portal_url=PORTAL) == 1
+    assert _events(db)[-1][1]['changes'] == {'added': [], 'updated': [], 'removed': [114]}
 
     _q(db, "UPDATE partner_keys SET revoked_at = now() WHERE id = %s", (key['id'],))
-    _q(db, "UPDATE wiki_articles SET title = 'Все акции 2026' WHERE id = 102")
+    _q(db, "UPDATE wiki_articles SET title = 'Скрипт ОП 2026' WHERE id = 103")
     assert catalog.watch(db, portal_url=PORTAL) == 0
-    assert len(_events(db)) == 5
+    assert len(_events(db)) == 6
 
 
 def test_a_key_without_the_door_or_with_the_subscription_off_gets_nothing(db):
@@ -381,22 +392,30 @@ def test_every_published_article_of_the_list_gives_the_same_entry_with_its_text(
     _q(db, """UPDATE wiki_articles SET summary = 'Что проверить.',
                      content = '<h1>Шаги</h1><ul data-variant="crosses"><li><p>Сообщать код</p></li></ul>
                                 <p><a href="?view=wiki&amp;article=akcii">Акции</a></p>' WHERE id = 101""")
+    # «Все акции»: действующая таблица под жирной подписью и архив под h4 в заметке.
+    _q(db, """UPDATE wiki_articles SET content = '<h1>Розыгрыши</h1><p>Розыгрыш iPhone до конца года.</p>
+                     <p><strong>Актуальные акции 2026</strong></p>
+                     <table><tr><th>Название</th></tr><tr><td>Быстрый старт</td></tr></table>
+                     <h1>Акции СМЗ</h1><div data-wiki-block="note"><h4>ВСЕ ПАРКИ АРХИВ</h4>
+                     <p><strong>Техподдержка не предлагает</strong></p></div>
+                     <table><tr><th>Название</th></tr><tr><td>Лимонопад</td></tr></table>' WHERE id = 102""")
     for entry in _build(db, key)['articles']:
         article = _read(db, key, entry['id'])
-        if entry['status'] != 'published':
-            assert article is None, entry
-            continue
         text = article.pop('text')
         assert article == entry
         if entry['id'] == 101:
             assert text == ('Что проверить.\n\n# Шаги\n\n- ✕ Сообщать код\n\n'
                             '[Акции](https://icorehub.kz/?view=wiki&article=akcii)')
+        if entry['id'] == 102:
+            assert 'Быстрый старт' in text and 'Актуальные акции 2026' in text
+            for archived in ('Лимонопад', 'АРХИВ', 'Акции СМЗ', 'Техподдержка'):
+                assert archived not in text, archived
 
 
 def test_closed_articles_do_not_exist_for_the_key(db):
     key, _secret = _key(db)
     # Чужой отдел, снятые, черновики, с рубильником, строгая, под закрытым разделом, несуществующая.
-    for article_id in (103, 104, 105, 106, 107, 108, 109, 112, 113, 999999):
+    for article_id in (103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 999999):
         assert _read(db, key, article_id) is None, article_id
     op_key, _secret = _key(db, department=OP)
     assert _read(db, op_key, 103)['title'] == 'Скрипт ОП'

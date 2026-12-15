@@ -16,6 +16,7 @@ import hashlib
 
 from ..perimeter import AI_SECTION_GATE_SQL
 from .chunker import chunk_article
+from .currency import historical_label
 
 # Пригодность — тем же условием, что и у периметра: закрытый раздел действует и
 # на подразделы (wiki/perimeter.py). Разойдись они, статья из подпапки закрытого
@@ -101,7 +102,9 @@ def reindex_article(cursor, article_id, *, force=False):
         if known and known[0] == fresh_hash:
             return {'article_id': article_id, 'action': 'unchanged', 'chunks': 0}
 
-    chunks = chunk_article(html, plain)
+    # Пометка архива в заметке держится до конца раздела (chunker.chunk_article,
+    # badge): иначе подразделы под «СТАРАЯ ИНФОРМАЦИЯ» шли бы без неё.
+    chunks = chunk_article(html, plain, badge=historical_label)
     cursor.execute(_DELETE_CHUNKS, params)
     for index, chunk in enumerate(chunks):
         cursor.execute(_INSERT_CHUNK, {
