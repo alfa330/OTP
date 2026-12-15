@@ -169,6 +169,11 @@ ALTER TABLE fleet_edm_card_providers ADD COLUMN IF NOT EXISTS provider_changed_a
 ALTER TABLE fleet_edm_card_providers
     ADD COLUMN IF NOT EXISTS changed_at_read BOOLEAN NOT NULL DEFAULT FALSE;
 
+-- Кем водитель был до нынешнего провайдера: имя, которое стояло здесь, когда карточка назвала другое
+-- (queries.save_card_providers). Нужен ручке «ЭДО водителя» (driver_edo, 15.12.2026): документы за месяцы до
+-- перехода подписывают у прежнего провайдера, а карточка Fleet его не называет.
+ALTER TABLE fleet_edm_card_providers ADD COLUMN IF NOT EXISTS previous_provider_name TEXT;
+
 CREATE TABLE IF NOT EXISTS fleet_edm_session (
     id           INTEGER PRIMARY KEY DEFAULT 1 CHECK (id = 1),
     cookies      TEXT NOT NULL,

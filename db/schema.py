@@ -6492,6 +6492,7 @@ class SchemaMixin:
             self._init_line_watch_schema_tx(cursor)
             self._init_oktell_guard_schema_tx(cursor)
             self._init_fleet_edm_schema_tx(cursor)
+            self._init_driver_edo_schema_tx(cursor)
             self._init_driver_mailings_schema_tx(cursor)
             self._init_icore_phone_schema_tx(cursor)
             self._init_trainings_schema_tx(cursor)
@@ -7765,6 +7766,26 @@ class SchemaMixin:
             )
         else:
             cursor.execute("RELEASE SAVEPOINT partner_keys_schema")
+
+    def _init_driver_edo_schema_tx(self, cursor):
+        """Схема ручки «ЭДО водителя» для партнёров (driver_edo/schema.py): последние известные
+        статусы АВР по ИИН.
+
+        Внешних ключей нет, место в порядке безразлично. Под своим савпоинтом: при отказе ручка
+        отвечает ошибкой, остальное приложение стартует."""
+        import logging
+
+        cursor.execute("SAVEPOINT driver_edo_schema")
+        try:
+            from driver_edo.schema import init_driver_edo_schema
+            init_driver_edo_schema(cursor)
+        except Exception as exc:
+            if _is_schema_lock_conflict(exc):
+                raise
+            cursor.execute("ROLLBACK TO SAVEPOINT driver_edo_schema")
+            logging.exception("Схема ручки «ЭДО водителя» не применилась")
+        else:
+            cursor.execute("RELEASE SAVEPOINT driver_edo_schema")
 
     def _init_call_evaluation_trash_schema_tx(self, cursor):
         """«Недавно удалённые» журнала оценок (call_evaluation/trash.py): удалённая руководителем

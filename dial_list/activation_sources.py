@@ -88,11 +88,15 @@ class CrmSource:
             payload = response.json()
         except ValueError:
             raise SourceError("CRM вернула не JSON")
-        data = payload.get("data") if isinstance(payload, dict) else None
+        data = self._unwrap(payload)
         if not isinstance(data, dict):
             # Ловушка CRM: на кривой запрос — HTML-страница с кодом 200. Незнакомый ответ — ошибка, не ноль.
             raise SourceError("CRM вернула незнакомый ответ")
         return data
+
+    @staticmethod
+    def _unwrap(payload):
+        return payload.get("data") if isinstance(payload, dict) else None
 
     def orders(self, account_ids, date_from, date_to, timeout=None):
         """Завершённые заказы аккаунтов за даты (включительно) → {account_id: {'count': int, 'last_order_at':
@@ -179,13 +183,10 @@ class FleetSource:
             client = self._make_client()
         else:
             from fleet_edm import accounts
-            from fleet_edm.client import FleetClient
             candidates = self._sessions()
             if not any(row and row.get("cookies") for _name, row in candidates):
                 self._fail("Сессия кабинета Fleet не настроена (раздел «Провайдер ЭДО»)")
-            # Один поток на клиента: карточки идут по одной, общий шаг кабинета держит сам клиент (Pacer).
-            selection = accounts.choose(
-                candidates, lambda row: FleetClient(row["cookies"], row.get("user_agent"), concurrency=1))
+            selection = accounts.choose(candidates, self._connect)
             if selection.main is None:
                 error = selection.failures[0][1] if selection.failures else "нет живой учётки"
                 self._fail(f"Кабинет Fleet не пустил ни одну учётку: {str(error)[:160]}")
@@ -194,6 +195,12 @@ class FleetSource:
             self._client, self._client_at, self.last_error = client, self._clock(), ""
         return client
 
+    def _connect(self, row):
+        """Клиент кабинета под учётку. Один поток: карточки идут по одной, общий шаг держит сам клиент (Pacer).
+        Свой клиент — у ручки «ЭДО водителя» (driver_edo/sources.py): там ответа ждёт человек."""
+        from fleet_edm.client import FleetClient
+        return FleetClient(row["cookies"], row.get("user_agent"), concurrency=1)
+
     def _fail(self, message):
         with self._lock:
             self._client = None
@@ -201,13 +208,12 @@ class FleetSource:
             self.last_error = message
         raise SourceError(message)
 
-    def provider(self, park_id, driver_id):
-        """Провайдер водителя по карточке: (имя, есть ли карточка). ('', True) — карточка есть, провайдера нет
-        (сотрудник парка или ЭДО не подключено); ('', False) — в этом парке водителя нет (404)."""
-        from fleet_edm.client import FleetAccessDenied, FleetClient, FleetError, FleetSessionExpired
+    def profile(self, park_id, driver_id):
+        """Карточка водителя целиком (driver_profile) или None — в этом парке водителя нет (404)."""
+        from fleet_edm.client import FleetAccessDenied, FleetError, FleetSessionExpired
         client = self._get_client()
         try:
-            profile = client.driver_card(str(park_id), str(driver_id))
+            return client.driver_card(str(park_id), str(driver_id))
         except FleetSessionExpired as exc:
             self._fail(f"Сессия кабинета Fleet протухла: {str(exc)[:160]}")
         except FleetAccessDenied as exc:
@@ -215,6 +221,12 @@ class FleetSource:
                              "парк уточним у CRM заново") from exc
         except FleetError as exc:
             raise SourceError(f"Кабинет Fleet не ответил: {str(exc)[:160]}")
+
+    def provider(self, park_id, driver_id):
+        """Провайдер водителя по карточке: (имя, есть ли карточка). ('', True) — карточка есть, провайдера нет
+        (сотрудник парка или ЭДО не подключено); ('', False) — в этом парке водителя нет (404)."""
+        from fleet_edm.client import FleetClient
+        profile = self.profile(park_id, driver_id)
         if profile is None:
             return "", False
         return FleetClient.card_provider(profile), True

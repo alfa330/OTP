@@ -58121,6 +58121,19 @@ except Exception:
     logging.exception("«Ссылка на подписание»: внешний вход НЕ подключён")
 
 
+# ── «ЭДО водителя» для партнёрского ИИ (Syntony, 15.12.2026) ──────────────────
+# Партнёр присылает ИИН, получает статусы АВР за три месяца — живым запросом в Sapar — и
+# дату перехода водителя на Sapar (driver_edo/). Вход по ключу партнёра в заголовке X-Api-Key
+# (partner_keys, область «ЭДО водителя»): включается и выключается в «Сессии → Ключи».
+try:
+    from driver_edo.routes import build_driver_edo_blueprint  # noqa: E402
+
+    app.register_blueprint(build_driver_edo_blueprint(db=db, client_ip=_client_ip))
+    logging.info("«ЭДО водителя»: внешний вход подключён на /api/edo/external")
+except Exception:
+    logging.exception("«ЭДО водителя»: внешний вход НЕ подключён")
+
+
 # ── Ручка знаний для партнёрского ИИ (Syntony, 29.10.2026) ───────────────────
 # Партнёр присылает таксопарк и вопрос, получает фрагменты вики в правах
 # оператора СЗоВ (knowledge_api/). Сотрудником он не является: вход по ключу
@@ -62256,6 +62269,11 @@ def _partner_keys_retention():
     with db._get_cursor() as cursor:
         deleted = partner_queries.cleanup_calls(cursor, days)
     logging.info("partner_keys: из журнала вызовов удалено строк старше %d дней: %d", days, deleted)
+    # Статусы АВР водителей, о которых партнёр давно не спрашивал (ручка «ЭДО водителя»).
+    from driver_edo import store as driver_edo_store
+    with db._get_cursor() as cursor:
+        forgotten = driver_edo_store.cleanup(cursor)
+    logging.info("driver_edo: забыто водителей, о которых давно не спрашивали: %d", forgotten)
     return deleted
 
 

@@ -582,6 +582,9 @@ def save_card_providers(cursor, rows):
 
     Строка из трёх полей (без даты) — ответ без даты: пишется с changed_at_read =
     FALSE, и кеш её как подтверждение не отдаст (см. load_card_providers).
+
+    Имя сменилось — прежнее остаётся в previous_provider_name (пустое имя сменой не
+    считается: это ответ «провайдера нет» про сотрудника парка).
     """
     if not rows:
         return 0
@@ -599,6 +602,11 @@ def save_card_providers(cursor, rows):
         VALUES %s
         ON CONFLICT (contractor_id) DO UPDATE
             SET park_id = COALESCE(EXCLUDED.park_id, fleet_edm_card_providers.park_id),
+                previous_provider_name = CASE
+                    WHEN EXCLUDED.provider_name <> '' AND fleet_edm_card_providers.provider_name <> ''
+                         AND EXCLUDED.provider_name <> fleet_edm_card_providers.provider_name
+                    THEN fleet_edm_card_providers.provider_name
+                    ELSE fleet_edm_card_providers.previous_provider_name END,
                 provider_name = EXCLUDED.provider_name,
                 provider_changed_at = EXCLUDED.provider_changed_at,
                 changed_at_read = EXCLUDED.changed_at_read,

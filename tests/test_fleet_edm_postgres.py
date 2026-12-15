@@ -180,6 +180,26 @@ def test_card_cache_keeps_the_provider_change_date(cur):
     assert queries.load_card_providers(cur, [A_ID]) == {A_ID: {'provider_name': 'Payda', 'provider_changed_at': ''}}
 
 
+def test_card_cache_remembers_the_previous_provider(cur):
+    """Ручка «ЭДО водителя» (driver_edo, 15.12.2026): документы за месяцы до перехода подписывают у прежнего
+    провайдера, а карточка Fleet его не называет — помнит кеш. Повтор того же имени и пустая карточка
+    (сотрудник парка) прежнего не стирают и сменой не считаются."""
+    def previous():
+        cur.execute('SELECT provider_name, previous_provider_name FROM fleet_edm_card_providers WHERE contractor_id = %s',
+                    (A_ID,))
+        return cur.fetchone()
+
+    queries.save_card_providers(cur, [(A_ID, 'p1', 'ЦНТ', '')])
+    assert previous() == ('ЦНТ', None)
+    queries.save_card_providers(cur, [(A_ID, 'p1', 'Sapar', '2026-12-05')])
+    assert previous() == ('Sapar', 'ЦНТ')
+    queries.save_card_providers(cur, [(A_ID, 'p1', 'Sapar', '2026-12-05')])
+    queries.save_card_providers(cur, [(A_ID, 'p1', '', '')])
+    assert previous() == ('', 'ЦНТ')
+    queries.save_card_providers(cur, [(A_ID, 'p1', 'Sapar', '2026-12-05')])
+    assert previous() == ('Sapar', 'ЦНТ')
+
+
 def test_cache_rows_from_before_the_date_are_asked_again(cur):
     """Строка кеша, записанная до IC-371, после выкладки — не подтверждение: иначе первая выгрузка после
     выкладки взяла бы большую часть строк из вчерашнего кеша с пустой датой. Прежним провайдером

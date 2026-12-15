@@ -12,6 +12,7 @@ Scope = namedtuple('Scope', 'code title hint endpoints header')
 
 KNOWLEDGE = 'knowledge'
 SIGN_LINKS = 'sign_links'
+DRIVER_EDO = 'driver_edo'
 CRM_EMBED = 'crm_embed'
 OLX_CHATS = 'olx_chats'
 HIRING_LEADS = 'hiring_leads'
@@ -33,6 +34,12 @@ SCOPES = (
           'Ссылки eGov на подписание документов по списку ИИН — внешний вход раздела '
           '«Ссылка на подписание».',
           ('POST /api/sign_links/external/links',),
+          'X-Api-Key'),
+    Scope(DRIVER_EDO, 'ЭДО водителя',
+          'Статусы АВР водителя по ИИН за три последних месяца — живым запросом в Sapar, как '
+          'кнопка «Обновить статус» в CRM, — и с какого числа он на Sapar. ФИО, телефон и '
+          'суммы не отдаются. Для ИИ Syntony.',
+          ('POST /api/edo/external/driver',),
           'X-Api-Key'),
     Scope(CRM_EMBED, 'Окно «Чатов ОП» в CRM',
           'Сервер CRM получает ссылку на окно чатов для своего пользователя — вход без '
