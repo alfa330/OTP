@@ -7644,6 +7644,9 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
             return hoursScreenModelCode(group, operators);
         }, [selectedGroupId, groupsList, operators]);
         const isChatModel = activeCalcModelCode === 'chat_manager';
+        // Группа отдела продаж: звонки у неё — из «Касаний» (своя АТС), чаты верификаторов — из
+        // Syntony, оба приходят сами. Синхронизация с Oktell у ОП ничего бы не подтянула.
+        const isOpSalesScreen = OP_SALARY_CALCULATOR_MODELS.has(activeCalcModelCode);
         // Колонка «План успешек» (модель ОП TEZ): показываем, когда в выборке есть операторы tez_op.
         const hasTezOpRows = useMemo(
             () => (Array.isArray(operators) ? operators : []).some(
@@ -7874,8 +7877,12 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
             if (activeCalcModelCode && !LEGACY_TAB_MODEL_CODES.has(activeCalcModelCode)) {
                 const registryMetrics = calcModelMetrics?.[activeCalcModelCode];
                 if (Array.isArray(registryMetrics) && registryMetrics.length) {
-                    const registryKeys = new Set(registryMetrics.map((m) => m?.key));
-                    return TABS.filter((t) => registryKeys.has(t.key));
+                    // Состав и порядок — реестра. Подпись и единица — общей вкладки TABS, а
+                    // метрики, которой в TABS нет (чаты верификаторов ОП), — из реестра.
+                    const tabByKey = new Map(TABS.map((t) => [t.key, t]));
+                    return registryMetrics
+                        .filter((m) => m && m.key)
+                        .map((m) => tabByKey.get(m.key) || { key: m.key, label: m.label || m.key, unit: m.unit || '' });
                 }
             }
             if (isChatModel) {
@@ -10077,7 +10084,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                                     </button>
                                                 </div>
                                             )}
-                                            {!isChatModel && !isTezOpContext && groupHasCalls && (
+                                            {!isChatModel && !isTezOpContext && !isOpSalesScreen && groupHasCalls && (
                                                 <div className="mt-1 flex flex-col border-t border-slate-100 pt-1">
                                                     <button
                                                         type="button"

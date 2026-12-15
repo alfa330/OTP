@@ -41,23 +41,37 @@ class OpSalesModelRegistryTests(unittest.TestCase):
         ):
             self.assertIn(f"dict(CALCULATION_MODEL_DESCRIPTIONS[{const}])", self.src)
 
-    def test_metrics_are_only_hours_and_fines(self):
-        # Выделяем список _CALC_METRICS_OP_SALES и проверяем, что в нём ровно
-        # две метрики: отработанные часы (ручной ввод) и штрафы.
-        start = self.src.index("_CALC_METRICS_OP_SALES = [")
-        block = self.src[start:self.src.index("]", start)]
-        keys = re.findall(r"_calc_metric\('([^']+)'", block)
-        self.assertEqual(keys, ["work_time", "fines"])
-        self.assertIn("'daily_hours.work_time'", block)
-        self.assertIn("'daily_fines'", block)
-        # Все четыре модели ОП используют этот минимальный набор.
+    def _list_keys(self, name):
+        start = self.src.index(name + " = _CALC_METRICS_HEAD + [")
+        block = self.src[start:self.src.index("] + _CALC_METRICS_TAIL", start)]
+        return re.findall(r"_calc_metric\('([^']+)'", block), block
+
+    def test_call_groups_get_the_operator_set_and_verifiers_chats(self):
+        # Владелец 15.12.2026: «в учете часов ОП именно по их группам сделать такие же статы по
+        # типу на скриншоте» — «Работа / Показатели / Активности / Деньги» операторов.
+        calls, block = self._list_keys("_CALC_METRICS_OP_CALLS")
+        self.assertEqual(calls, ["calls", "efficiency"])
+        self.assertIn("'daily_hours.calls'", block)
+        chats, block = self._list_keys("_CALC_METRICS_OP_CHATS")
+        self.assertEqual(chats, ["chats"])
+        self.assertIn("'daily_hours.extra_metrics.chats'", block)
+        # Голова и хвост — общие: часы и перерыв, тренинги, тех. причины, офлайн, без телефона,
+        # бонусы и штрафы.
+        head = self.src[self.src.index("_CALC_METRICS_HEAD = ["):]
+        head = head[:head.index("]")]
+        self.assertEqual(re.findall(r"_calc_metric\('([^']+)'", head), ["work_time", "break_time"])
+        tail = self.src[self.src.index("_CALC_METRICS_TAIL = ["):]
+        tail = tail[:tail.index("\n]")]
+        self.assertEqual(re.findall(r"_calc_metric\('([^']+)'", tail),
+                         ["trainings", "technical_issues", "offline_activity", "no_phone", "bonuses", "fines"])
+        self.assertIn("CALCULATION_MODEL_OP_VERIFICATOR: list(_CALC_METRICS_OP_CHATS)", self.src)
         for const in (
-            "CALCULATION_MODEL_OP_VERIFICATOR",
             "CALCULATION_MODEL_OP_YANDEX_REG",
             "CALCULATION_MODEL_OP_OSNOVA",
             "CALCULATION_MODEL_OP_POTOK",
         ):
-            self.assertIn(f"{const}: list(_CALC_METRICS_OP_SALES)", self.src)
+            self.assertIn(f"{const}: list(_CALC_METRICS_OP_CALLS)", self.src)
+        self.assertNotIn("_CALC_METRICS_OP_SALES", self.src)
 
 
 class OpSalesHoursTabsTests(unittest.TestCase):
@@ -72,15 +86,24 @@ class OpSalesHoursTabsTests(unittest.TestCase):
             self.src,
         )
 
-    def test_view_tabs_filtered_by_registry(self):
+    def test_view_tabs_built_from_registry(self):
         start = self.src.index("const VIEW_TABS = useMemo(")
         block = self.src[start:start + 1500]
         self.assertIn("!LEGACY_TAB_MODEL_CODES.has(activeCalcModelCode)", block)
         self.assertIn("calcModelMetrics?.[activeCalcModelCode]", block)
-        self.assertIn("TABS.filter((t) => registryKeys.has(t.key))", block)
+        # Состав и порядок — реестра; подпись — общей вкладки, а чатам верификаторов — реестра
+        # (в TABS их нет, фильтр по TABS их терял).
+        self.assertIn("const tabByKey = new Map(TABS.map((t) => [t.key, t]));", block)
+        self.assertIn("tabByKey.get(m.key) || { key: m.key, label: m.label || m.key, unit: m.unit || '' }", block)
         # Зависимости мемо включают модель и реестр.
         deps = self.src[start:self.src.index("]);", start) + 3]
         self.assertIn("activeCalcModelCode, calcModelMetrics]", deps)
+
+    def test_op_groups_have_no_oktell_sync(self):
+        # Звонки ОП — из «Касаний», чаты верификаторов — из Syntony: синхронизация с Oktell у ОП
+        # ничего бы не подтянула.
+        self.assertIn("const isOpSalesScreen = OP_SALARY_CALCULATOR_MODELS.has(activeCalcModelCode);", self.src)
+        self.assertIn("{!isChatModel && !isTezOpContext && !isOpSalesScreen && groupHasCalls && (", self.src)
 
     def test_selected_tab_falls_back_to_work_time(self):
         # Пропавшая после смены модели вкладка откатывается на work_time.

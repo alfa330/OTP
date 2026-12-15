@@ -286,9 +286,10 @@ class CallsMixin:
         транзакцией: сбой пересчёта у одного оператора не откатывает звонки остальных, а
         строки дней не держатся под блокировкой, пока считаются месяцы.
 
-        rows — звонки Oktell. Звонки из iCORE Phone этого дня (upsert_daily_phone_calls) лежат в
-        том же числе, а сколько их — помнит extra_metrics.phone_calls: здесь к звонкам Oktell
-        прибавляется эта часть, так что синк Oktell звонки телефона не стирает.
+        rows — звонки Oktell. Звонки из iCORE Phone этого дня (upsert_daily_phone_calls) и с АТС
+        отдела продаж («Касания», upsert_daily_pbx_calls) лежат в том же числе, а сколько их —
+        помнят extra_metrics.phone_calls и extra_metrics.pbx_calls: здесь к звонкам Oktell
+        прибавляются эти части, так что синк Oktell их не стирает.
         """
         calls_by_key = {}
         for operator_id, day, calls in rows or []:
@@ -303,6 +304,7 @@ class CallsMixin:
             cursor.execute("""
                 SELECT dh.operator_id, dh.day, dh.calls, dh.group_id,
                        COALESCE((dh.extra_metrics->>'phone_calls')::int, 0)
+                       + COALESCE((dh.extra_metrics->>'pbx_calls')::int, 0)
                 FROM daily_hours dh
                 JOIN UNNEST(%s::int[], %s::date[]) AS k(operator_id, day)
                   ON k.operator_id = dh.operator_id AND k.day = dh.day
@@ -327,7 +329,8 @@ class CallsMixin:
                 ON CONFLICT (operator_id, day)
                 DO UPDATE SET
                     calls = EXCLUDED.calls
-                            + COALESCE((daily_hours.extra_metrics->>'phone_calls')::int, 0),
+                            + COALESCE((daily_hours.extra_metrics->>'phone_calls')::int, 0)
+                            + COALESCE((daily_hours.extra_metrics->>'pbx_calls')::int, 0),
                     group_id = COALESCE(daily_hours.group_id, EXCLUDED.group_id)
                 """,
                 values,
@@ -336,15 +339,15 @@ class CallsMixin:
 
         changed = []
         for key in keys:
-            previous_calls, _group_id, phone_calls = previous.get(key) or (0, None, 0)
-            if previous_calls != calls_by_key[key] + phone_calls:
+            previous_calls, _group_id, other_parts = previous.get(key) or (0, None, 0)
+            if previous_calls != calls_by_key[key] + other_parts:
                 changed.append(key)
         return self._recount_calls_months(len(values), changed, "upsert_daily_calls")
 
     def _recount_calls_months(self, saved_days, changed, source):
         """Пересчёт месячных итогов там, где число звонков дня изменилось (changed — ключи
-        (operator_id, day)), и сводка записи — общий хвост upsert_daily_calls и
-        upsert_daily_phone_calls. Зовётся после коммита звонков."""
+        (operator_id, day)), и сводка записи — общий хвост upsert_daily_calls и записи частей
+        (_upsert_daily_calls_part). Зовётся после коммита звонков."""
         changed_months = sorted({
             (operator_id, day.strftime("%Y-%m")) for operator_id, day in changed
         })
@@ -380,11 +383,28 @@ class CallsMixin:
         обнуляется — иначе число застряло бы навсегда. День, где часть не изменилась, не
         трогается вовсе. Месяцы — как у upsert_daily_calls.
         """
-        phone_by_key = {}
+        return self._upsert_daily_calls_part(
+            'phone_calls', rows, day_from, day_to, "upsert_daily_phone_calls")
+
+    def upsert_daily_pbx_calls(self, rows, day_from=None, day_to=None):
+        """Звонки отдела продаж с его АТС — из «Касаний» (cdr/hours_calls.py, 15.12.2026) — своей
+        частью daily_hours.calls: extra_metrics.pbx_calls. Приём тот же, что у звонков iCORE Phone
+        (upsert_daily_phone_calls): меняется только эта часть, звонки Oktell и телефона и ручная
+        правка дня остаются, день периода без звонков АТС обнуляет свою часть."""
+        return self._upsert_daily_calls_part(
+            'pbx_calls', rows, day_from, day_to, "upsert_daily_pbx_calls")
+
+    def _upsert_daily_calls_part(self, part, rows, day_from, day_to, source):
+        """Общая запись части daily_hours.calls сверх звонков Oktell (part — ключ extra_metrics:
+        'phone_calls' или 'pbx_calls'). rows — (operator_id, day, звонков части); правила —
+        у upsert_daily_phone_calls."""
+        if part not in ('phone_calls', 'pbx_calls'):
+            raise ValueError('Неизвестная часть звонков дня: %r' % (part,))
+        part_by_key = {}
         for operator_id, day, calls in rows or []:
             if isinstance(day, str):
                 day = datetime.strptime(day, "%Y-%m-%d").date()
-            phone_by_key[(int(operator_id), day)] = max(0, int(calls or 0))
+            part_by_key[(int(operator_id), day)] = max(0, int(calls or 0))
 
         values = []
         with self._get_cursor() as cursor:
@@ -393,17 +413,17 @@ class CallsMixin:
                     SELECT operator_id, day
                     FROM daily_hours
                     WHERE day >= %s AND day <= %s
-                      AND COALESCE((extra_metrics->>'phone_calls')::int, 0) > 0
+                      AND COALESCE((extra_metrics->>'""" + part + """')::int, 0) > 0
                 """, (day_from, day_to))
                 for operator_id, day in cursor.fetchall():
-                    phone_by_key.setdefault((int(operator_id), day), 0)
-            if not phone_by_key:
+                    part_by_key.setdefault((int(operator_id), day), 0)
+            if not part_by_key:
                 return {"saved_days": 0, "changed_days": 0, "aggregated_months": 0, "aggregate_errors": 0}
 
-            keys = sorted(phone_by_key)
+            keys = sorted(part_by_key)
             cursor.execute("""
                 SELECT dh.operator_id, dh.day, dh.group_id,
-                       COALESCE((dh.extra_metrics->>'phone_calls')::int, 0)
+                       COALESCE((dh.extra_metrics->>'""" + part + """')::int, 0)
                 FROM daily_hours dh
                 JOIN UNNEST(%s::int[], %s::date[]) AS k(operator_id, day)
                   ON k.operator_id = dh.operator_id AND k.day = dh.day
@@ -411,25 +431,25 @@ class CallsMixin:
             previous = {(int(row[0]), row[1]): (row[2], int(row[3] or 0)) for row in cursor.fetchall()}
 
             for operator_id, day in keys:
-                phone_calls = phone_by_key[(operator_id, day)]
-                group_id, previous_phone = previous.get((operator_id, day)) or (None, 0)
-                if phone_calls == previous_phone:
+                part_calls = part_by_key[(operator_id, day)]
+                group_id, previous_part = previous.get((operator_id, day)) or (None, 0)
+                if part_calls == previous_part:
                     continue
                 if group_id is None:
                     group_id = self._get_operator_group_id_tx(cursor, operator_id, day)
-                values.append((operator_id, day, phone_calls, group_id))
+                values.append((operator_id, day, part_calls, group_id))
             if values:
                 execute_values(
                     cursor,
                     """
                     INSERT INTO daily_hours (operator_id, day, calls, group_id, extra_metrics)
                     SELECT v.operator_id, v.day, v.calls, v.group_id,
-                           jsonb_build_object('phone_calls', v.calls)
+                           jsonb_build_object('""" + part + """', v.calls)
                     FROM (VALUES %s) AS v(operator_id, day, calls, group_id)
                     ON CONFLICT (operator_id, day)
                     DO UPDATE SET
                         calls = GREATEST(COALESCE(daily_hours.calls, 0)
-                                         - COALESCE((daily_hours.extra_metrics->>'phone_calls')::int, 0), 0)
+                                         - COALESCE((daily_hours.extra_metrics->>'""" + part + """')::int, 0), 0)
                                 + EXCLUDED.calls,
                         extra_metrics = COALESCE(daily_hours.extra_metrics, '{}'::jsonb)
                                         || EXCLUDED.extra_metrics,
@@ -441,7 +461,81 @@ class CallsMixin:
                 )
 
         changed = [(operator_id, day) for operator_id, day, _calls, _group_id in values]
-        return self._recount_calls_months(len(values), changed, "upsert_daily_phone_calls")
+        return self._recount_calls_months(len(values), changed, source)
+
+    def upsert_daily_syntony_chats(self, rows, scope):
+        """«Чаты» дня верификаторов ОП из Syntony (syntony_chats/verifier_chats.py, 15.12.2026) —
+        в daily_hours.extra_metrics.chats: тот же ключ, что у Тез ОП, экран «Учёта часов» читает его
+        как «Чаты». rows — (operator_id, day, чатов); scope — пары (operator_id, day), за которые
+        rows полны (верификатор × сутки периода). В паре из scope, где чаты записаны, а в rows их
+        нет, ключ снимается; пары вне scope не трогаются вовсе, как и пары с тем же числом.
+        Строка дня без часов заводится (чаты сегодняшнего дня видны до закрытия суток) с группой на
+        дату, как у звонков. Месячный итог чатов считается из дней при чтении — пересчёт месяца не
+        нужен. → {'written', 'removed'}."""
+        def _day(value):
+            return datetime.strptime(value, "%Y-%m-%d").date() if isinstance(value, str) else value
+
+        pairs = {(int(operator_id), _day(day)) for operator_id, day in scope or ()}
+        if not pairs:
+            return {'written': 0, 'removed': 0}
+        target = {}
+        for operator_id, day, chats in rows or []:
+            key = (int(operator_id), _day(day))
+            if key in pairs:
+                target[key] = max(0, int(chats or 0))
+        ids = sorted({operator_id for operator_id, _day_value in pairs})
+        first = min(day for _operator_id, day in pairs)
+        last = max(day for _operator_id, day in pairs)
+
+        with self._get_cursor() as cursor:
+            cursor.execute("""
+                SELECT operator_id, day, group_id,
+                       CASE WHEN jsonb_typeof(extra_metrics->'chats') = 'number'
+                            THEN (extra_metrics->>'chats')::int END
+                FROM daily_hours
+                WHERE operator_id = ANY(%s) AND day >= %s AND day <= %s
+            """, (ids, first, last))
+            previous = {(int(row[0]), row[1]): (row[2], row[3]) for row in cursor.fetchall()
+                        if (int(row[0]), row[1]) in pairs}
+
+            writes, removals = [], []
+            written_before = {key for key, (_group_id, chats) in previous.items() if chats is not None}
+            for key in sorted(set(target) | written_before):
+                chats = target.get(key, 0)
+                group_id, before = previous.get(key) or (None, None)
+                if chats > 0:
+                    if before == chats:
+                        continue
+                    if key not in previous:
+                        group_id = self._get_operator_group_id_tx(cursor, key[0], key[1])
+                    writes.append((key[0], key[1], chats, group_id))
+                elif before is not None:
+                    removals.append(key)
+            if writes:
+                execute_values(
+                    cursor,
+                    """
+                    INSERT INTO daily_hours (operator_id, day, group_id, extra_metrics)
+                    SELECT v.operator_id, v.day, v.group_id, jsonb_build_object('chats', v.chats)
+                    FROM (VALUES %s) AS v(operator_id, day, chats, group_id)
+                    ON CONFLICT (operator_id, day)
+                    DO UPDATE SET
+                        extra_metrics = COALESCE(daily_hours.extra_metrics, '{}'::jsonb)
+                                        || EXCLUDED.extra_metrics,
+                        group_id = COALESCE(daily_hours.group_id, EXCLUDED.group_id)
+                    """,
+                    writes,
+                    template="(%s::int, %s::date, %s::int, %s::int)",
+                    page_size=500,
+                )
+            if removals:
+                cursor.execute("""
+                    UPDATE daily_hours dh
+                       SET extra_metrics = dh.extra_metrics - 'chats'
+                      FROM UNNEST(%s::int[], %s::date[]) AS k(operator_id, day)
+                     WHERE dh.operator_id = k.operator_id AND dh.day = k.day
+                """, ([key[0] for key in removals], [key[1] for key in removals]))
+        return {'written': len(writes), 'removed': len(removals)}
 
     def record_oktell_calls_sync_run(self, started_at, finished_at, date_from, date_to,
                                      triggered_by, status, updated_days=0, error=None):

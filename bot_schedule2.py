@@ -36744,6 +36744,96 @@ async def run_syntony_verifier_hours_async():
         logging.exception("Часы верификаторов по Syntony: прогон упал")
 
 
+# ── «Показатели» «Учёта часов» групп ОП (15.12.2026) ──────────────────────────────────────────
+# Владелец 15.12.2026: «в учете часов ОП именно по их группам сделать такие же статы по типу на
+# скриншоте; так как у них этого нет». Вкладки — реестр моделей (db/core.py); данные «Показателей»:
+# звонки звонковых групп — из «Касаний» (cdr/hours_calls.py), чаты верификаторов — из Syntony
+# (syntony_chats/verifier_chats.py). Раз в 10 минут — последние сутки; весь период — первым
+# прогоном процесса: выкладка сама дописывает историю, повтор ничего не меняет.
+_OP_HOURS_INDICATORS_FULL_DONE = {'calls': False, 'chats': False}
+
+
+def op_hours_calls_job():
+    """Звонки звонковых групп ОП из «Касаний» → своя часть «Звонков» дня (extra_metrics.pbx_calls)."""
+    from cdr import hours_calls as op_hours_calls
+
+    full = not _OP_HOURS_INDICATORS_FULL_DONE['calls']
+    today = datetime.now(ZoneInfo('Asia/Almaty')).date()
+    span = op_hours_calls.window(today, first=op_hours_calls.first_day(), full=full)
+    if span is None:
+        return None
+    try:
+        with db._get_cursor() as cursor:
+            days, counts = op_hours_calls.collect(cursor, span[0], span[1])
+        changed = 0
+        for run_from, run_to in op_hours_calls.runs(days):
+            low, high = run_from.isoformat(), run_to.isoformat()
+            rows = [(operator_id, day_iso, count) for (operator_id, day_iso), count in counts.items()
+                    if low <= day_iso <= high]
+            result = db.upsert_daily_pbx_calls(rows, day_from=run_from, day_to=run_to)
+            changed += int((result or {}).get('changed_days') or 0)
+    except Exception:
+        logging.exception("Звонки ОП из «Касаний» в учёт часов: прогон упал")
+        return None
+    _OP_HOURS_INDICATORS_FULL_DONE['calls'] = True
+    if changed or full:
+        logging.info("Звонки ОП из «Касаний» в учёт часов %s..%s: суток с касаниями %d, "
+                     "оператор-дней со звонками %d, изменено %d", span[0], span[1], len(days),
+                     len(counts), changed)
+    return {'days': len(days), 'operator_days': len(counts), 'changed': changed}
+
+
+def op_verifier_chats_job():
+    """Чаты верификаторов ОП из Syntony → «Чаты» дня «Учёта часов» (extra_metrics.chats)."""
+    from op_wallboard.routes import load_chat_verifier_days
+    from syntony_chats import verifier_chats as syntony_verifier_chats
+    from syntony_chats import verifiers as syntony_verifiers
+
+    if not syntony_verifiers.source_enabled():
+        return None
+    full = not _OP_HOURS_INDICATORS_FULL_DONE['chats']
+    today = datetime.now(ZoneInfo('Asia/Almaty')).date()
+    try:
+        with db._get_cursor() as cursor:
+            cursor.execute('SELECT min(created_at) FROM syntony_chat_messages')
+            row = cursor.fetchone()
+            span = syntony_verifier_chats.window(
+                today, earliest=row[0] if row else None,
+                not_before=syntony_verifiers.first_day(), full=full)
+            if span is None:
+                return None
+            rows, scope = syntony_verifier_chats.collect(
+                cursor, day_from=span[0], day_to=span[1], channels=syntony_verifiers.channel_ids(),
+                department_id=AI_QA_OP_DEPARTMENT_ID, matcher=_op_chat_syntony_matcher,
+                roster_by_day=load_chat_verifier_days, is_test_sql=_op_chat_test_is_test_sql)
+        result = db.upsert_daily_syntony_chats(rows, scope)
+    except Exception:
+        logging.exception("Чаты верификаторов из Syntony в учёт часов: прогон упал")
+        return None
+    _OP_HOURS_INDICATORS_FULL_DONE['chats'] = True
+    if result.get('written') or result.get('removed') or full:
+        logging.info("Чаты верификаторов из Syntony в учёт часов %s..%s: дней с чатами %d, "
+                     "записано %d, снято %d", span[0], span[1], len(rows),
+                     result.get('written', 0), result.get('removed', 0))
+    return result
+
+
+async def run_op_hours_calls_async():
+    loop = asyncio.get_event_loop()
+    try:
+        return await loop.run_in_executor(executor_pool, op_hours_calls_job)
+    except Exception:
+        logging.exception("Звонки ОП из «Касаний» в учёт часов: прогон упал")
+
+
+async def run_op_verifier_chats_async():
+    loop = asyncio.get_event_loop()
+    try:
+        return await loop.run_in_executor(executor_pool, op_verifier_chats_job)
+    except Exception:
+        logging.exception("Чаты верификаторов из Syntony в учёт часов: прогон упал")
+
+
 def _op_syntony_qa_context():
     """Кто сотрудник ОП для снимков чатов ОП по Syntony (IC-362, 09.12.2026).
 
@@ -64134,6 +64224,28 @@ if __name__ == '__main__':
         max_instances=1,
         coalesce=True,
         next_run_time=datetime.now(ZoneInfo('Asia/Almaty')) + timedelta(minutes=5)
+    )
+
+    # «Показатели» «Учёта часов» групп ОП (15.12.2026): звонки из «Касаний» и чаты верификаторов
+    # из Syntony — раз в 10 минут, между прогонами биллинга чата и часов верификаторов. Первый
+    # прогон процесса проходит весь период (история), чаты — после первого забора сторожем.
+    scheduler.add_job(
+        run_op_hours_calls_async,
+        CronTrigger(minute='2-59/10', timezone=ZoneInfo('Asia/Almaty')),
+        id='op_hours_calls',
+        misfire_grace_time=600,
+        max_instances=1,
+        coalesce=True,
+        next_run_time=datetime.now(ZoneInfo('Asia/Almaty')) + timedelta(minutes=3)
+    )
+    scheduler.add_job(
+        run_op_verifier_chats_async,
+        CronTrigger(minute='7-59/10', timezone=ZoneInfo('Asia/Almaty')),
+        id='op_verifier_chats',
+        misfire_grace_time=600,
+        max_instances=1,
+        coalesce=True,
+        next_run_time=datetime.now(ZoneInfo('Asia/Almaty')) + timedelta(minutes=6)
     )
 
     # Проверка качества чатов СЗоВ (SZOV-9) и ОП (IC-362) по Syntony: закрытые эпизоды — в снимки

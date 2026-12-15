@@ -37,6 +37,7 @@ DATABASE_CLASS = next(n for n in MODULE.body if isinstance(n, ast.ClassDef) and 
 _LINES = SOURCE.splitlines(keepends=True)
 _MODULE_SQL = ('MEMBERSHIP_MONTH_OVERLAP_SQL', 'MEMBERSHIP_DAY_DISTANCE_SQL')
 _METHODS = ('upsert_daily_calls', '_recount_calls_months', 'upsert_daily_phone_calls',
+            'upsert_daily_pbx_calls', '_upsert_daily_calls_part', 'upsert_daily_syntony_chats',
             '_get_operator_group_id_tx',
             'record_oktell_calls_sync_run', 'get_oktell_calls_unfinished_days')
 
@@ -343,6 +344,127 @@ def test_zero_phone_calls_for_a_missing_row_create_nothing(cursor):
     assert _calls(cursor, 613, '2026-10-20') is None
     assert _calls(cursor, 77, '2026-10-18') == (88, {})
     assert aggregated == []
+
+
+# ── Звонки отдела продаж с его АТС — из «Касаний» (15.12.2026) ─────────────────────────────────
+# Третья часть того же числа: extra_metrics.pbx_calls. Каждая сторона меняет только свою часть,
+# синк Oktell прибавляет обе чужие.
+
+
+def test_pbx_calls_are_a_third_part_next_to_oktell_and_phone(cursor):
+    aggregated = []
+    db = _database_double(cursor, aggregated)
+    db.upsert_daily_phone_calls([(77, '2026-10-18', 12)])                         # 88 + 12
+
+    result = db.upsert_daily_pbx_calls([(77, '2026-10-18', 40), (518, '2026-10-18', 7)])
+    assert result == {'saved_days': 2, 'changed_days': 2, 'aggregated_months': 2, 'aggregate_errors': 0}
+    assert _calls(cursor, 77, '2026-10-18') == (140, {'phone_calls': 12, 'pbx_calls': 40})
+    # Новая строка — с группой на дату, как у телефона.
+    assert _row(cursor, 518, '2026-10-18') == (0.0, 0.0, 7, 0, 8, {'pbx_calls': 7}, False)
+
+    # Синк Oktell приносит свои числа и не стирает ни телефон, ни АТС: 90 + 12 + 40.
+    db.upsert_daily_calls([(77, '2026-10-18', 90)])
+    assert _calls(cursor, 77, '2026-10-18') == (142, {'phone_calls': 12, 'pbx_calls': 40})
+    # Повтор Oktell: сравнение с суммой всех частей — ничего не изменилось.
+    del aggregated[:]
+    assert db.upsert_daily_calls([(77, '2026-10-18', 90)])['changed_days'] == 0
+    assert aggregated == []
+    # Телефон меняет только свою часть, АТС — свою.
+    db.upsert_daily_phone_calls([(77, '2026-10-18', 20)])
+    assert _calls(cursor, 77, '2026-10-18') == (150, {'phone_calls': 20, 'pbx_calls': 40})
+    db.upsert_daily_pbx_calls([(77, '2026-10-18', 45)])
+    assert _calls(cursor, 77, '2026-10-18') == (155, {'phone_calls': 20, 'pbx_calls': 45})
+    # Тот же срез АТС — день не тронут, месяц не пересчитан.
+    del aggregated[:]
+    assert db.upsert_daily_pbx_calls([(77, '2026-10-18', 45)]) == _NOTHING
+    assert aggregated == []
+
+
+def test_pbx_period_zeroes_only_its_own_part(cursor):
+    db = _database_double(cursor, [])
+    db.upsert_daily_phone_calls([(77, '2026-10-18', 12)])
+    db.upsert_daily_pbx_calls([(77, '2026-10-18', 40), (613, '2026-10-17', 9), (47, '2026-09-30', 5)])
+
+    # Период 17–18.10: у 77 звонков АТС больше нет (номер стал чужим), у 613 — те же; 30.09 вне
+    # периода. Часть телефона у 77 остаётся.
+    db.upsert_daily_pbx_calls([(613, '2026-10-17', 9)], day_from=date(2026, 10, 17), day_to=date(2026, 10, 18))
+    assert _calls(cursor, 77, '2026-10-18') == (100, {'phone_calls': 12, 'pbx_calls': 0})
+    assert _calls(cursor, 613, '2026-10-17') == (129, {'pbx_calls': 9})
+    assert _calls(cursor, 47, '2026-09-30') == (15, {'pbx_calls': 5})
+    # И наоборот: период телефона не трогает часть АТС.
+    db.upsert_daily_phone_calls([], day_from=date(2026, 10, 17), day_to=date(2026, 10, 18))
+    assert _calls(cursor, 77, '2026-10-18') == (88, {'phone_calls': 0, 'pbx_calls': 0})
+    assert _calls(cursor, 613, '2026-10-17') == (129, {'pbx_calls': 9})
+
+
+def test_unknown_calls_part_is_refused(cursor):
+    db = _database_double(cursor, [])
+    with pytest.raises(ValueError):
+        db._upsert_daily_calls_part("phone_calls')::int; --", [(77, '2026-10-18', 1)], None, None, 'x')
+
+
+# ── Чаты верификаторов ОП из Syntony (15.12.2026) ─────────────────────────────────────────────
+# extra_metrics.chats дня; rows полны только для пар (сотрудник, сутки) из scope.
+
+
+def _chats(cur, operator_id, day):
+    cur.execute('SELECT calls, group_id, extra_metrics FROM daily_hours WHERE operator_id = %s AND day = %s',
+                (operator_id, day))
+    return cur.fetchone()
+
+
+def test_syntony_chats_are_written_and_repeat_changes_nothing(cursor):
+    db = _database_double(cursor, [])
+    scope = [(613, '2026-10-17'), (613, '2026-10-18'), (518, '2026-10-18')]
+
+    result = db.upsert_daily_syntony_chats(
+        [(613, '2026-10-17', 14), (613, date(2026, 10, 18), 9), (518, '2026-10-18', 3),
+         (77, '2026-10-18', 50)],                       # 77 не в scope — не пишется
+        scope)
+    assert result == {'written': 3, 'removed': 0}
+    # Звонки, группа и чужие ключи дня — как были.
+    assert _chats(cursor, 613, '2026-10-17') == (120, 8, {'chats': 14})
+    assert _chats(cursor, 613, '2026-10-18') == (0, 8, {'note': 1, 'chats': 9})
+    # Строки не было — заведена с группой на дату.
+    assert _chats(cursor, 518, '2026-10-18') == (0, 8, {'chats': 3})
+    assert _chats(cursor, 77, '2026-10-18') == (88, None, {})
+    assert type(db).group_lookups == 1
+
+    assert db.upsert_daily_syntony_chats(
+        [(613, '2026-10-17', 14), (613, '2026-10-18', 9), (518, '2026-10-18', 3)], scope) == {
+        'written': 0, 'removed': 0}
+
+
+def test_syntony_chats_vanish_only_inside_scope(cursor):
+    db = _database_double(cursor, [])
+    db.upsert_daily_syntony_chats(
+        [(613, '2026-10-17', 14), (613, '2026-10-18', 9), (47, '2026-09-30', 4)],
+        [(613, '2026-10-17'), (613, '2026-10-18'), (47, '2026-09-30')])
+
+    # Новый прогон за 18.10: у 613 чатов больше нет (ответы сопоставились другому человеку).
+    # 17.10 и 30.09 вне scope — записанное остаётся (сутки старше хранения Syntony).
+    result = db.upsert_daily_syntony_chats([], [(613, '2026-10-18')])
+    assert result == {'written': 0, 'removed': 1}
+    assert _chats(cursor, 613, '2026-10-18') == (0, 8, {'note': 1})
+    assert _chats(cursor, 613, '2026-10-17') == (120, 8, {'chats': 14})
+    assert _chats(cursor, 47, '2026-09-30') == (10, 5, {'chats': 4})
+    # Пустой scope ничего не трогает, ноль на сутки без строки строку не заводит.
+    assert db.upsert_daily_syntony_chats([(613, '2026-10-17', 1)], []) == {'written': 0, 'removed': 0}
+    assert db.upsert_daily_syntony_chats([(613, '2026-10-20', 0)], [(613, '2026-10-20')]) == {
+        'written': 0, 'removed': 0}
+    assert _chats(cursor, 613, '2026-10-20') is None
+
+
+def test_syntony_chats_inside_the_span_but_outside_scope_stay(cursor):
+    db = _database_double(cursor, [])
+    db.upsert_daily_syntony_chats([(613, '2026-10-18', 9)], [(613, '2026-10-18')])
+
+    # Тот же человек, сутки до и после: 18.10 в scope не входит (в тот день он не верификатор) —
+    # его чаты не снимаются, хотя сутки лежат между запрошенными.
+    result = db.upsert_daily_syntony_chats([(613, '2026-10-17', 2), (613, '2026-10-19', 3)],
+                                           [(613, '2026-10-17'), (613, '2026-10-19')])
+    assert result == {'written': 2, 'removed': 0}
+    assert _chats(cursor, 613, '2026-10-18') == (0, 8, {'note': 1, 'chats': 9})
 
 
 def _record(db, started_at, date_from, date_to, status, triggered_by='scheduler'):

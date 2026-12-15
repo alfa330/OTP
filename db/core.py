@@ -1066,17 +1066,22 @@ CALCULATION_MODEL_TEZ_LINE = 'tez_line'
 CALCULATION_MODEL_TEZ_OP = 'tez_op'
 CALCULATION_MODEL_TEZ_CODES = {CALCULATION_MODEL_TEZ_LINE, CALCULATION_MODEL_TEZ_OP}
 # Модели отдела продаж (ОП): по одной модели на направление отдела
-# («Верификатор», «Яндекс Регистрация», «Основа ОП», «Поток»). Пока в них
-# только ручной учёт отработанных часов и штрафы (опоздания фиксируются
-# штрафом); новые метрики добавляются в CALCULATION_MODEL_METRICS по мере
-# запуска. Часы считаются по операторскому статус-профилю (default-ветка
-# _status_profile_for_calculation_model).
+# («Верификатор», «Яндекс Регистрация», «Основа ОП», «Поток»). Показатели на
+# экране учёта часов — в CALCULATION_MODEL_METRICS. Часы считаются по
+# операторскому статус-профилю (default-ветка _status_profile_for_calculation_model).
 CALCULATION_MODEL_OP_VERIFICATOR = 'op_verificator'
 CALCULATION_MODEL_OP_YANDEX_REG = 'op_yandex_reg'
 CALCULATION_MODEL_OP_OSNOVA = 'op_osnova'
 CALCULATION_MODEL_OP_POTOK = 'op_potok'
 CALCULATION_MODEL_OP_SALES_CODES = {
     CALCULATION_MODEL_OP_VERIFICATOR,
+    CALCULATION_MODEL_OP_YANDEX_REG,
+    CALCULATION_MODEL_OP_OSNOVA,
+    CALCULATION_MODEL_OP_POTOK,
+}
+# Звонковые направления ОП: их звонки — в «Касаниях» (своя АТС отдела), оттуда же
+# «Звонки» учёта часов (cdr/hours_calls.py держит тот же набор). Верификатор — чаты Syntony.
+CALCULATION_MODEL_OP_CALL_CODES = {
     CALCULATION_MODEL_OP_YANDEX_REG,
     CALCULATION_MODEL_OP_OSNOVA,
     CALCULATION_MODEL_OP_POTOK,
@@ -1111,22 +1116,22 @@ CALCULATION_MODEL_DESCRIPTIONS = {
     CALCULATION_MODEL_OP_VERIFICATOR: {
         'code': CALCULATION_MODEL_OP_VERIFICATOR,
         'name': 'ОП — Верификатор',
-        'description': 'Модель направления «Верификатор» отдела продаж: ручной учёт отработанных часов и штрафы (опоздания).'
+        'description': 'Модель направления «Верификатор» отдела продаж: рабочие часы и перерывы по статусам, чаты Syntony, тренинги и активности, бонусы и штрафы (опоздания).'
     },
     CALCULATION_MODEL_OP_YANDEX_REG: {
         'code': CALCULATION_MODEL_OP_YANDEX_REG,
         'name': 'ОП — Яндекс Регистрация',
-        'description': 'Модель направления «Яндекс Регистрация» отдела продаж: ручной учёт отработанных часов и штрафы (опоздания).'
+        'description': 'Модель направления «Яндекс Регистрация» отдела продаж: рабочие часы и перерывы по статусам, звонки из «Касаний», эффективность, тренинги и активности, бонусы и штрафы (опоздания).'
     },
     CALCULATION_MODEL_OP_OSNOVA: {
         'code': CALCULATION_MODEL_OP_OSNOVA,
         'name': 'ОП — Основа',
-        'description': 'Модель направления «Основа ОП» отдела продаж: ручной учёт отработанных часов и штрафы (опоздания).'
+        'description': 'Модель направления «Основа ОП» отдела продаж: рабочие часы и перерывы по статусам, звонки из «Касаний», эффективность, тренинги и активности, бонусы и штрафы (опоздания).'
     },
     CALCULATION_MODEL_OP_POTOK: {
         'code': CALCULATION_MODEL_OP_POTOK,
         'name': 'ОП — Поток',
-        'description': 'Модель направления «Поток» отдела продаж: ручной учёт отработанных часов и штрафы (опоздания).'
+        'description': 'Модель направления «Поток» отдела продаж: рабочие часы и перерывы по статусам, звонки из «Касаний», эффективность, тренинги и активности, бонусы и штрафы (опоздания).'
     }
 }
 
@@ -1215,11 +1220,19 @@ _CALC_METRICS_TAIL = [
     _calc_metric('bonuses', 'Бонусы', '₸', 'manual', 'daily_bonuses'),
     _calc_metric('fines', 'Штрафы', '₸', 'manual', 'daily_fines'),
 ]
-# Минимальный набор моделей направлений ОП: часы работы + штрафы (опоздания).
-_CALC_METRICS_OP_SALES = [
-    _calc_metric('work_time', 'Отработанные часы', 'ч', 'manual', 'daily_hours.work_time'),
-    _calc_metric('fines', 'Штрафы', '₸', 'manual', 'daily_fines'),
-]
+# Модели направлений ОП. Владелец 15.12.2026 (до этого у ОП были только часы и штрафы):
+# «в учете часов ОП именно по их группам сделать такие же статы по типу на скриншоте» —
+# на скриншоте «Работа / Показатели / Активности / Деньги» операторской модели. Звонковым
+# направлениям — тот же набор, что у оператора: звонки — из «Касаний» (cdr/hours_calls.py),
+# эффективность — разговор по статусам телефона. Верификатору вместо звонков — чаты Syntony
+# (syntony_chats/verifier_chats.py): эффективность по разговору у чата пуста, как у чатника.
+_CALC_METRICS_OP_CALLS = _CALC_METRICS_HEAD + [
+    _calc_metric('calls', 'Звонки', '', 'import', 'daily_hours.calls'),
+    _calc_metric('efficiency', 'Эффективность', 'ч', 'computed', 'daily_hours.efficiency'),
+] + _CALC_METRICS_TAIL
+_CALC_METRICS_OP_CHATS = _CALC_METRICS_HEAD + [
+    _calc_metric('chats', 'Чаты', '', 'import', 'daily_hours.extra_metrics.chats'),
+] + _CALC_METRICS_TAIL
 
 CALCULATION_MODEL_METRICS = {
     CALCULATION_MODEL_OPERATOR: _CALC_METRICS_HEAD + [
@@ -1243,13 +1256,12 @@ CALCULATION_MODEL_METRICS = {
         _calc_metric('chats', 'Чаты', '', 'import', 'daily_hours.extra_metrics.chats'),
         _calc_metric('tez_successes', 'Успешки', 'шт', 'computed', 'tez_lead_successes'),
     ] + _CALC_METRICS_TAIL,
-    # Модели направлений ОП: пока только отработанные часы (ручной ввод) и
-    # штрафы (учёт опозданий). Состав вкладок учёта часов фронт берёт из этого
+    # Модели направлений ОП. Состав вкладок учёта часов фронт берёт из этого
     # реестра, поэтому новая метрика = новая строка здесь.
-    CALCULATION_MODEL_OP_VERIFICATOR: list(_CALC_METRICS_OP_SALES),
-    CALCULATION_MODEL_OP_YANDEX_REG: list(_CALC_METRICS_OP_SALES),
-    CALCULATION_MODEL_OP_OSNOVA: list(_CALC_METRICS_OP_SALES),
-    CALCULATION_MODEL_OP_POTOK: list(_CALC_METRICS_OP_SALES),
+    CALCULATION_MODEL_OP_VERIFICATOR: list(_CALC_METRICS_OP_CHATS),
+    CALCULATION_MODEL_OP_YANDEX_REG: list(_CALC_METRICS_OP_CALLS),
+    CALCULATION_MODEL_OP_OSNOVA: list(_CALC_METRICS_OP_CALLS),
+    CALCULATION_MODEL_OP_POTOK: list(_CALC_METRICS_OP_CALLS),
 }
 
 
