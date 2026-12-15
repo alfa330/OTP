@@ -15,6 +15,9 @@
 * **Голосовые не расшифровываются:** за месяц их тысячи, а просьба водителя почти всегда видна и
   из ответа ИИ.
 
+* **Отказы проверяет модель** (verify_next) — и прошлые, и те, на которых она вживую не ответила: по
+  одному, в своём потоке. Не подтвердила — случай уходит из таблицы.
+
 Правила отбора меняются — таблица идёт за ними: recheck перепроверяет случаи, заведённые прежними
 (поднять RULES), и лишние из таблицы уходят.
 """
@@ -27,7 +30,7 @@ from datetime import timedelta
 
 from syntony_chats import store as chat_store
 
-from . import rules, service, store
+from . import judge, rules, service, store
 
 logger = logging.getLogger(__name__)
 
@@ -36,12 +39,17 @@ MARK_LIVE = 'ai_alerts_live'
 # Номер правил отбора. 1 — 15.12.2026. 2 — по описанию «просит подключить тариф к аккаунту»
 # передача техподдержки считалась регистрацией. 3 — отказом считались вопрос ИИ о номере, который
 # назвал сам водитель, и «в Вольт не регистрируем, зарегистрирую вас в „Жана такси“». 4 — и «позвоните
-# в поддержку, там зафиксируют случай»: непрямой отказ теперь решает переписка.
-RULES = 4
+# в поддержку, там зафиксируют случай»: непрямой отказ теперь решает переписка. 5 — и «ВНЖ не
+# занимаемся, оформляем только регистрацию», чужие сервисы (Kaspi, Яндекс Посылка).
+RULES = 5
 MARK_RULES = 'ai_alerts_rules_%d' % RULES
 START_AFTER_SECONDS = 60        # приложение поднимается, бот и вебхуки — раньше истории
 BATCH = 100                     # диалогов за один запрос переписки
 PAUSE_SECONDS = 0.2             # между пачками: один поток не должен занимать базу сплошь
+# Проверка прошлых отказов моделью: по одному и с паузой — у Vertex один предел на весь портал.
+VERIFY_PAUSE_SECONDS = 5
+VERIFY_EVERY_SECONDS = 600
+VERIFY_DAYS = 30                # дольше переписки у нас нет
 
 
 # since — с какого момента таблица полная, None — прошлые дни ещё загружаются; live — с какого
@@ -217,6 +225,56 @@ def recheck(db, *, now=None, sleep=time.sleep):
     return sum(removed.values())
 
 
+def verify_next(db, *, now=None, check=None):
+    """Второе мнение об одном отказе из таблицы → judge.Verdict, None — модель не ответила, False —
+    проверять нечего."""
+    if check is None:
+        if not judge.is_enabled() or not judge.is_configured():
+            return False
+        check = judge.check
+    with db._get_cursor() as cursor:
+        item = store.next_unchecked(cursor, (now or service._utcnow()) - timedelta(days=VERIFY_DAYS))
+        if item is None:
+            return False
+        cid, at = item['conversation_id'], item['event_at']
+        conversation = store.get_conversation(cursor, cid)
+        messages = store.load_messages_of(cursor, [cid], at - rules.CONTEXT_WINDOW, at + rules.REPEAT_WINDOW)[cid]
+    before = [message for message in messages if message['created_at'] <= at][-store.CONTEXT_LIMIT:]
+    verdict = check(item['ai_text'], before, phone=item['phone'], client_text=item['client_text'] or '')
+    with db._get_cursor() as cursor:
+        store.save_check(cursor, item['id'], verdict)
+        if verdict is not None and not verdict.refused:
+            store.set_state(cursor, item['id'], 'skipped')
+            following = _next_case(item, conversation, messages)
+            if following is not None:
+                store.confirm(cursor, store.add_past(cursor, following, 'alert'), **following)
+    return verdict
+
+
+def _verify_forever(db):
+    seen = Counter()
+    while True:
+        try:
+            verdict = verify_next(db)
+        except Exception as exc:  # noqa: BLE001 — в следе SQL с параметрами, то есть переписка
+            logger.error('Отказы ИИ Syntony: проверка отказа упала (%s %s)', type(exc).__name__,
+                         getattr(exc, 'pgcode', ''))
+            verdict = False
+        if verdict is False:
+            if seen:
+                logger.info('Отказы ИИ Syntony: модель перепроверила отказы в таблице — подтвердила %s, сняла %s, '
+                            'не ответила %s', seen[True], seen[False], seen[None])
+                seen.clear()
+        else:
+            seen[verdict.refused if verdict is not None else None] += 1
+        time.sleep(VERIFY_EVERY_SECONDS if verdict is False else VERIFY_PAUSE_SECONDS)
+
+
+def _work(db):
+    _run(db)
+    _verify_forever(db)
+
+
 def _run(db):
     time.sleep(START_AFTER_SECONDS)
     for pause in (300, 1800, None):
@@ -236,6 +294,6 @@ def start(db):
     """Своим потоком: отбивка и бот истории не ждут. Запускать в одном процессе (там, где бот)."""
     if not service.is_enabled():
         return None
-    thread = threading.Thread(target=_run, args=(db,), name='syntony-ai-alerts-history', daemon=True)
+    thread = threading.Thread(target=_work, args=(db,), name='syntony-ai-alerts-history', daemon=True)
     thread.start()
     return thread

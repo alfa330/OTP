@@ -10,12 +10,14 @@ import { SCOPE_PHONE } from './syntonyRules';
  *
  * Показывает переписку с этим водителем, в каком бы парке сети она ни шла. Номеров
  * может быть несколько (номер чата и номер из CRM) — сервер сам выберет «phone» или
- * «phones». Закрыли — окна нет; открыли снова — новая ссылка. Поэтому своей кнопки
+ * «phones». Вместо номера — conversation: чат по ссылке из уведомления, номер найдёт сервер. Закрыли — окна нет; открыли снова — новая ссылка. Поэтому своей кнопки
  * «Открыть заново» в шапке нет: при ошибке её несёт само сообщение, а открытое окно
  * переоткрывают, закрыв и нажав кнопку карточки ещё раз.
  */
 
-const SyntonyDriverWindow = ({ open, onClose, phones, apiBaseUrl, withAccessTokenHeader }) => (
+const SyntonyDriverWindow = ({
+    open, onClose, phones = null, conversation = '', manager = false, apiBaseUrl, withAccessTokenHeader,
+}) => (
     <IosModal
         open={open}
         onClose={onClose}
@@ -33,6 +35,8 @@ const SyntonyDriverWindow = ({ open, onClose, phones, apiBaseUrl, withAccessToke
                 withAccessTokenHeader={withAccessTokenHeader}
                 scope={SCOPE_PHONE}
                 phones={phones}
+                conversation={conversation}
+                manager={manager}
                 title="Переписка водителя в Syntony"
             />
         )}

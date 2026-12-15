@@ -3,8 +3,8 @@
  * что показать оператору по коду ошибки, годится ли ссылка в src фрейма.
  *
  * Портированная механика помощника Syntony (syntony-chat.js из ТЗ от 09.11.2026):
- * ссылку каждый раз просим заново у НАШЕГО сервера, в теле — только scope, phones и
- * theme; оператора (id, ФИО, почту) сервер берёт из сессии. Сам помощник взять как
+ * ссылку каждый раз просим заново у НАШЕГО сервера, в теле — только scope, phones (или
+ * conversation) и theme; оператора (id, ФИО, почту) сервер берёт из сессии. Сам помощник взять как
  * есть нельзя: он ходит на свой же origin куками, а API портала живёт на другом
  * адресе и пускает по заголовку доступа.
  *
@@ -55,6 +55,7 @@ export const ERROR_VIEWS = Object.freeze({
     icore_qr_required: { text: 'Окно Syntony открывается после подтверждения QR-кода старшим.' },
     icore_not_configured: { text: 'Окно Syntony ещё не подключено. Обратитесь к администратору.', admin: true },
     icore_unreachable: { text: 'Syntony сейчас не отвечает. Попробуйте через минуту.' },
+    icore_chat_not_found: { text: 'Этого чата уже нет: переписка хранится 30 дней. Найдите водителя в Syntony по номеру.' },
 });
 
 export const KNOWN_ERROR_CODES = Object.freeze(Object.keys(ERROR_VIEWS));
@@ -125,11 +126,37 @@ export const describeError = (error, { manager = false } = {}) => {
     return { code, text, note: view.admin ? `Код: ${code}` : '' };
 };
 
-/* Тело запроса «дай окно». Оператора и canWrite сюда не кладём — их нет в договоре. */
-export const windowRequestBody = ({ scope, phones, theme }) => {
+/* Тело запроса «дай окно». Оператора и canWrite сюда не кладём — их нет в договоре.
+   conversation — чат по ссылке: номер водителя по нему находит сервер. */
+export const windowRequestBody = ({ scope, phones, theme, conversation }) => {
     const body = { scope: scope || SCOPE_INBOX, theme: theme === 'dark' ? 'dark' : 'light' };
     if (Array.isArray(phones) && phones.length) body.phones = phones;
+    else if (conversation) body.conversation = conversation;
     return body;
+};
+
+/* Чат по ссылке из уведомления «ИИ не зарегистрировал водителя» (syntony_alerts/rules.py):
+   ?view=syntony_chats&syntony_chat=<id диалога>. В самой Syntony чат открывается, только когда там
+   выбран его парк; окно по водителю показывает переписку в любом парке сети. Метка своя: «chat»
+   занята «Чатами ОП», и App.jsx снимает её во всех остальных разделах. */
+export const SYNTONY_CHAT_QUERY_PARAM = 'syntony_chat';
+
+export const readLinkedChat = (search = globalThis.location?.search) => {
+    const id = new URLSearchParams(search || '').get(SYNTONY_CHAT_QUERY_PARAM) || '';
+    return /^[0-9A-Za-z_-]{1,64}$/.test(id) ? id : '';
+};
+
+/* Прочитали — убрали из адреса: иначе обновление страницы и возврат в раздел открывали бы
+   тот же чат снова. */
+export const forgetLinkedChat = (win = globalThis.window) => {
+    try {
+        const url = new URL(win.location.href);
+        if (!url.searchParams.has(SYNTONY_CHAT_QUERY_PARAM)) return;
+        url.searchParams.delete(SYNTONY_CHAT_QUERY_PARAM);
+        win.history.replaceState(win.history.state, '', `${url.pathname}${url.search}${url.hash}`);
+    } catch {
+        // Адрес не переписался — чат уже открыт, остальное не важно.
+    }
 };
 
 /* Ссылка окна годится в src фрейма: только https и только домен Syntony. Сервер

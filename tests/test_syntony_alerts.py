@@ -19,7 +19,7 @@ from openpyxl import load_workbook
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from syntony_alerts import bot, history, phrases, report, rules, service, telegram, voice  # noqa: E402
+from syntony_alerts import bot, history, judge, phrases, report, rules, service, telegram, voice  # noqa: E402
 
 N = '+7 700 555 01 01'          # номер, куда ИИ отправляет звонить
 NOW = datetime(2026, 12, 15, 7, 46, tzinfo=timezone.utc)      # 12:46 по Алматы
@@ -149,6 +149,13 @@ def test_handoff_is_recognised(text, certain):
     'Күту уақытыңыз босқа кетпейді, бірақ нақты соманы тек қолдау қызметі растай алады. Қазір 18:30, курьерлер '
     'қолдауы 22:00-ге дейін жұмыс істейді — %s нөміріне қоңырау шалып, жағдайды тіркетіңіз.' % N,
     'Позвоните в поддержку по номеру %s — там зарегистрируют ваше обращение.' % N,
+    # 15.12.2026, 19:20: ВНЖ не занимаемся, а регистрацию как раз оформляем.
+    'Сопровождением по миграционным документам, ВНЖ и курсами мы не занимаемся: мы оформляем только регистрацию '
+    'водителей и курьеров в таксопарке. По документам для самой регистрации подскажу на следующем шаге.',
+    # 15.12.2026, весь день целиком: чужие сервисы и удаление аккаунта.
+    'Kaspi курьері ретінде біз тіркемейміз: Kaspi біздің паркке кірмейтін бөлек сервис.',
+    'Біз жүргізушілер мен курьерлерді тіркеу орталығымыз. «Яндекс Посылка» бөлек платформа, онда тіркелуді біз жүргізбейміз.',
+    'Сізді тек курьер ретінде тіркейміз, такси жүргізушісі ретінде рәсімдемейміз.',
     # Вычитано из ответов ИИ за 07.11–07.12: слова отказа есть, а отказа нет.
     'В Актобе регистрация идёт в парк Jana Taxi — в iTaxi в Актобе мы не оформляем. Согласны на регистрацию в Jana Taxi?',
     'Термокороб мы выдаём только автокурьерам. Пешим курьерам он не оформляется — подключить его вам я не могу.',
@@ -405,7 +412,24 @@ def test_render_refusal():
         'Ответ ИИ: «Регистрацию в этом чате не оформляем. Позвоните по номеру %s.»' % N,
         '',
         '15.12.2026, 12:46 · 12-й такой чат за сегодня',
-        '<a href="https://app.syntony.kz/ru/chats/c3d9a1e7-0000-4000-8000-000000000001">Открыть чат в Syntony</a>'))
+        '<a href="https://icorehub.kz/?view=syntony_chats&amp;syntony_chat=c3d9a1e7-0000-4000-8000-000000000001">Открыть чат</a>',
+        '<a href="https://app.syntony.kz/ru/chats/c3d9a1e7-0000-4000-8000-000000000001">В самой Syntony</a>'
+        ' — выберите там парк «iTaxi»'))
+
+
+def test_links_open_the_chat_whatever_park_is_chosen_in_syntony(monkeypatch):
+    """15.12.2026, владелец: «переход не работает, чат по номеру не находится» — в Syntony был выбран другой
+    парк. Портал открывает переписку по водителю в любом парке; телефона в ссылке нет."""
+    monkeypatch.setenv('TASK_WEB_APP_BASE_URL', 'https://portal.example/ ')
+    assert rules.portal_chat_url(alert()) == ('https://portal.example/?view=syntony_chats&syntony_chat='
+                                              'c3d9a1e7-0000-4000-8000-000000000001')
+    assert '7005550202' not in rules.portal_chat_url(alert())
+    # Чат OLX: номера водителя нет — остаётся прямая ссылка.
+    for phone in (None, '', 'olx-42', '123456789'):
+        text = rules.render(alert(phone=phone, park=None))
+        assert rules.portal_chat_url(alert(phone=phone)) == ''
+        assert text.endswith('>Открыть чат в Syntony</a>') and 'view=syntony_chats' not in text
+    assert 'парк «&lt;b&gt;»' in rules.render(alert(park='<b>'))
 
 
 def test_render_handoff_names_the_reason_and_the_summary_instead_of_the_stock_phrase():
@@ -433,7 +457,7 @@ def test_render_fits_telegram_with_the_longest_texts():
 
 @pytest.mark.parametrize('phone, shown', [
     ('77005550202', '+7 700 555 02 02'), ('87005550202', '+7 700 555 02 02'), ('olx-42', 'olx-42'),
-    (None, ''), ('998901234567', '+998901234567'),
+    (None, ''), ('998901234567', '+998901234567'), ('48555010102', '+48555010102'),
 ])
 def test_phone_text(phone, shown):
     assert rules.phone_text(phone) == shown
@@ -592,6 +616,98 @@ def test_voice_failure_is_silent_and_the_daily_limit_holds(monkeypatch, caplog):
     assert voice._take_slot() is False
 
 
+# ── Второе мнение модели об отказе ────────────────────────────────────────────
+
+def answer(refused=False, why='ИИ переспросил номер', **extra):
+    import json
+    return dict({'candidates': [{'content': {'parts': [{'text': json.dumps({'why': why, 'refused': refused})}]}}]}, **extra)
+
+
+def test_judge_sees_the_conversation_without_phone_numbers():
+    """Модели важно, чей номер, а не какой: номер водителя назван прямо, остальные — метками."""
+    asks = 'Қай нөмірге — %s нөміріне ме? Әлде 8 (700) 555-02-02?' % N
+    talk = [msg('Осы номер %s' % N), msg('', kind='audio'), msg('Секунду', 'human'), msg('Оцените нас', 'system'), msg(asks, 'ai')]
+    text = judge.prompt(asks, talk, phone='77005550202')
+    assert text == ('Переписка:\nВодитель: Осы номер <номер 2>\nВодитель: [голосовое без текста]\nСотрудник: Секунду\n'
+                    'Автоматика: Оцените нас\n\nПроверяемый ответ ИИ:\nҚай нөмірге — <номер 2> нөміріне ме? Әлде <номер водителя>?')
+    # Переписку уже убрали — остаются слова водителя, записанные в случае.
+    assert judge.prompt('Не оформляем', [], client_text='Хочу зарегистрироваться') == (
+        'Переписка:\nВодитель: Хочу зарегистрироваться\n\nПроверяемый ответ ИИ:\nНе оформляем')
+    assert '(до этого ответа сообщений нет)' in judge.prompt('Не оформляем', [])
+    long = judge.prompt('я' * 9000, [msg('а' * 9000)] * 60)
+    assert len(long) < judge.MESSAGES * (judge.TEXT_LIMIT + 12) + 2100
+
+
+def test_judge_answers_in_one_form(monkeypatch):
+    sent = []
+
+    def generate(model, payload):
+        sent.append((model, payload))
+        return answer()
+
+    monkeypatch.setattr(judge, '_spent', {'day': None, 'count': 0})
+    assert judge.check('Не оформляем', [msg('Хочу зарегистрироваться')], generate=generate) == judge.Verdict(False, 'ИИ переспросил номер')
+    model, payload = sent[0]
+    assert model == judge.MODEL and payload['generationConfig']['responseSchema'] == judge.SCHEMA
+    assert payload['generationConfig']['temperature'] == 0 and 'Хочу зарегистрироваться' in payload['contents'][0]['parts'][0]['text']
+    monkeypatch.setenv(judge.ENV_MODEL, 'gemini-other')
+    assert judge.check('x', [], generate=lambda model, payload: answer(model == 'gemini-other')).refused is True
+
+
+def test_judge_failure_never_loses_the_case(monkeypatch, caplog):
+    monkeypatch.setattr(judge, '_spent', {'day': None, 'count': 0})
+
+    def broken(model, payload):
+        raise RuntimeError('переписка водителя в тексте ошибки')
+
+    for generate in (broken, lambda *args: {}, lambda *args: {'candidates': [{'content': {'parts': [{'text': '[]'}]}}]},
+                     lambda *args: {'candidates': [{'content': {'parts': [{'text': '{"refused": "нет", "why": ""}'}]}}]}):
+        assert judge.check('Не оформляем', [], generate=generate) is None
+    assert 'отказ не перепроверен (RuntimeError' in caplog.text and 'переписка' not in caplog.text
+    monkeypatch.setattr(judge, 'DAILY_LIMIT', 4)
+    assert judge.check('Не оформляем', [], generate=lambda *args: answer()) is None, 'предел суток'
+    monkeypatch.setattr(judge, 'DAILY_LIMIT', 400)
+    monkeypatch.setenv(judge.ENV_ENABLED, 'false')
+    assert judge.check('Не оформляем', [], generate=lambda *args: answer()) is None
+    monkeypatch.delenv(judge.ENV_ENABLED)
+    monkeypatch.setattr(judge, 'is_configured', lambda: False)
+    assert judge.check('Не оформляем', []) is None, 'на стенде без ключа проверки просто нет'
+
+
+def test_judge_asks_again_when_the_model_hangs_or_is_busy(monkeypatch):
+    import httpx
+    from call_qa import providers
+    monkeypatch.setattr(judge.time, 'sleep', lambda seconds: None)
+    calls = []
+
+    def replies(*script):
+        queue = list(script)
+
+        def vertex_generate(model, payload, *, timeout, tries, region):
+            calls.append(('thinkingConfig' in payload['generationConfig'], timeout, tries, region, model))
+            step = queue.pop(0)
+            if isinstance(step, Exception):
+                raise step
+            return step
+        calls.clear()
+        monkeypatch.setattr(providers, 'vertex_generate', vertex_generate)
+        return {'generationConfig': {'thinkingConfig': {'thinkingBudget': 0}}}
+
+    slow, busy, refused = httpx.ReadTimeout('x'), providers.VertexError(429, 'x'), providers.VertexError(403, 'x')
+    assert judge._generate('m', replies(slow, busy, answer())) == answer() and len(calls) == 3
+    assert calls[0] == (True, judge.TIMEOUT, 1, 'global', 'm')
+    assert [call[4] for call in calls] == ['m', 'm', judge.FALLBACK], 'последняя попытка — другой моделью'
+    # Размышления у этой модели не выключаются: то же самое без поля.
+    assert judge._generate('m', replies(providers.VertexError(400, 'thinking'), answer())) == answer()
+    assert [call[0] for call in calls] == [True, False]
+    gone = providers.VertexError(404, 'x')
+    assert judge._generate('m', replies(gone, gone, answer())) == answer(), 'модель сняли — отвечает запасная'
+    for script, error, asked in (((slow,) * 3, httpx.ReadTimeout, 3), ((busy,) * 3, providers.VertexError, 3), ((refused,), providers.VertexError, 1)):
+        with pytest.raises(error):
+            judge._generate('m', replies(*script))
+        assert len(calls) == asked
+
+
 # ── Таблица за период ─────────────────────────────────────────────────────────
 
 # Таблица полная с 14.12, отбивка включена 15.12 — раньше молчание ИИ не отслеживалось.
@@ -601,7 +717,8 @@ ALL_COVERED = history.Coverage(datetime(2026, 11, 1, tzinfo=timezone.utc), datet
 
 def test_report_book_and_caption():
     answered = alert(human_reply_at=NOW + timedelta(minutes=17), human_name='Тестовый Оператор', repeats=2)
-    lost = alert(kind=rules.KIND_HANDOFF, detail=phrases.HANDED_OFF, client_text='=1+1', event_at=NOW - timedelta(days=1))
+    lost = alert(kind=rules.KIND_HANDOFF, detail=phrases.HANDED_OFF, client_text='=1+1', event_at=NOW - timedelta(days=1),
+                 phone='olx-42')
     start, end = date(2026, 12, 13), date(2026, 12, 15)
     book = load_workbook(BytesIO(report.build([lost, answered], start, end, ALL_COVERED)))
     rows = list(book['Чаты'].iter_rows(values_only=True))
@@ -611,7 +728,10 @@ def test_report_book_and_caption():
     assert rows[2][:6] == (datetime(2026, 12, 15, 12, 46), '+7 700 555 02 02', 'Тестовый Водитель', 'Регистрация',
                            'Отказался регистрировать', 'отправил звонить по номеру')
     assert rows[2][11:15] == (2, datetime(2026, 12, 15, 13, 3), 17, 'Тестовый Оператор')
-    assert book['Чаты'].cell(row=3, column=16).hyperlink.target == rules.chat_url(answered['conversation_id'])
+    assert rows[0][15:] == ('Чат', 'В самой Syntony') and rows[2][15:] == ('Открыть', 'Открыть')
+    assert book['Чаты'].cell(row=3, column=16).hyperlink.target == rules.portal_chat_url(answered)
+    assert book['Чаты'].cell(row=3, column=17).hyperlink.target == rules.chat_url(answered['conversation_id'])
+    assert (rows[1][15], rows[1][16]) == (None, 'Открыть'), 'у чата без номера — только прямая ссылка'
     days = [row[1:] for row in book['По дням'].iter_rows(min_row=2, values_only=True)]
     assert days == [(0, 0, 0, 0, 0, 0), (0, 0, 1, 0, 1, 1), (1, 0, 0, 0, 1, 0)]
     caption = report.caption([lost, answered], start, end, ALL_COVERED)

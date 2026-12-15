@@ -3,6 +3,7 @@
     вебхук / сторож API ──▶ syntony_chats/store ──▶ capture()   та же транзакция: строка-случай
                                                       │
     kick() после фиксации ──▶ фоновый поток: decide_next() ──▶ deliver() ──▶ Telegram
+                                             └ отказ — после второго мнения модели (judge.py)
 
 Почему так:
 * Случай заводится в транзакции самого сообщения — под упал сразу после, и его подберёт другой.
@@ -24,7 +25,7 @@ from datetime import datetime, timedelta, timezone
 
 from syntony_chats.rules import parse_time
 
-from . import phrases, rules, store, telegram, voice
+from . import judge, phrases, rules, store, telegram, voice
 
 logger = logging.getLogger(__name__)
 
@@ -135,7 +136,19 @@ def describe(item, conversation, messages):
     }
 
 
-def decide_next(db, *, now=None, recognize=voice.transcribe):
+def _second_opinion(db, item, case, messages, check):
+    """Отказ, пойманный правилами, — на проверку модели → judge.Verdict или None: проверять незачем
+    (другой вид, повтор уже известного) либо модель не ответила."""
+    if case is None or item['kind'] != rules.KIND_REFUSAL:
+        return None
+    with db._get_cursor() as cursor:
+        if store.recent_alert(cursor, conversation_id=item['conversation_id'], kind=item['kind'],
+                              event_at=item['event_at'], exclude_id=item['id']) is not None:
+            return None
+    return check(item['ai_text'], messages, phone=case['phone'], client_text=case['client_text'])
+
+
+def decide_next(db, *, now=None, recognize=voice.transcribe, check=judge.check):
     """Разобрать один случай из очереди. False — очередь пуста."""
     with db._get_cursor() as cursor:
         item = store.claim_candidate(cursor)
@@ -150,8 +163,11 @@ def decide_next(db, *, now=None, recognize=voice.transcribe):
     if fresh:
         messages = voice.fill(messages, recognize)          # сеть — при закрытой транзакции
     case = describe(item, conversation, messages)
+    verdict = _second_opinion(db, item, case, messages, check)      # сеть — тоже без транзакции
     with db._get_cursor() as cursor:
-        if case is None:
+        if verdict is not None:
+            store.save_check(cursor, item['id'], verdict)
+        if case is None or (verdict is not None and not verdict.refused):
             store.set_state(cursor, item['id'], 'skipped')
             return True
         store.lock_conversation(cursor, item['conversation_id'])
@@ -290,11 +306,11 @@ class _Chores:
         return True
 
 
-def run_once(db, *, chores=None, post=None, recognize=voice.transcribe):
+def run_once(db, *, chores=None, post=None, recognize=voice.transcribe, check=judge.check):
     """Один проход: молчание ИИ (worker), разбор очереди, отправка."""
     if chores is not None and chores.due('silent', SILENT_EVERY_SECONDS):
         scan_silent(db)
-    while decide_next(db, recognize=recognize):
+    while decide_next(db, recognize=recognize, check=check):
         pass
     deliver(db, post=post)
     if chores is not None and chores.due('replies', REPLIES_EVERY_SECONDS):

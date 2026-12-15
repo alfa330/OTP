@@ -48,6 +48,15 @@ def load_access_context(cursor, user_id):
     }
 
 
+def conversation_phones(cursor, conversation_id):
+    """Номера водителя этого диалога Syntony. Пусто — диалога нет или он без номера (OLX)."""
+    cursor.execute("""
+        SELECT contact_phone, CASE WHEN channel_type = 'whatsapp' THEN contact_external_id END
+          FROM syntony_chat_conversations WHERE id = %s
+    """, (conversation_id,))
+    return [phone for phone in cursor.fetchone() or () if phone]
+
+
 def _iso(value):
     return value.isoformat(timespec='seconds') if hasattr(value, 'isoformat') else None
 

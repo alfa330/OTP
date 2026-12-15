@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 
 import {
     ERROR_VIEWS, KNOWN_ERROR_CODES, LEADS_MIN_WIDTH, SECTIONS, accessRowState, describeError, driverPhones,
-    emailProblem, exportFileName, formatWhen, isWindowUrl, managerNote, peopleCount, portalTheme, readError,
+    emailProblem, exportFileName, forgetLinkedChat, formatWhen, isWindowUrl, managerNote, peopleCount, portalTheme,
+    readError, readLinkedChat,
     sameEmail, saveBlob, windowRequestBody,
 } from '../src/components/syntony/syntonyRules.js';
 
@@ -25,6 +26,31 @@ test('в запросе окна только scope, phones и theme — опе�
     assert.deepEqual(windowRequestBody({}), { scope: 'inbox', theme: 'light' });
     const body = windowRequestBody({ scope: 'inbox', partnerUserId: '1', partnerUserEmail: 'a@b.kz', canWrite: false });
     assert.deepEqual(Object.keys(body).sort(), ['scope', 'theme']);
+});
+
+test('чат по ссылке: в запросе номер чата, а не телефон; телефон, если он есть, важнее', () => {
+    assert.deepEqual(windowRequestBody({ scope: 'phone', conversation: 'c-1' }), { scope: 'phone', theme: 'light', conversation: 'c-1' });
+    assert.deepEqual(windowRequestBody({ scope: 'phone', phones: ['+77005550101'], conversation: 'c-1' }),
+        { scope: 'phone', theme: 'light', phones: ['+77005550101'] });
+    assert.deepEqual(windowRequestBody({ scope: 'inbox', conversation: '' }), { scope: 'inbox', theme: 'light' });
+});
+
+test('чат из ссылки уведомления читается из своей метки, мусор отбрасывается', () => {
+    const id = 'c3d9a1e7-0000-4000-8000-000000000001';
+    assert.equal(readLinkedChat(`?view=syntony_chats&syntony_chat=${id}`), id);
+    // «chat» — метка «Чатов ОП»: App.jsx снимает её во всех остальных разделах.
+    for (const search of ['', undefined, '?view=syntony_chats', `?chat=${id}`, '?syntony_chat=a%20b', '?syntony_chat=%3Cb%3E',
+        `?syntony_chat=${'x'.repeat(65)}`]) assert.equal(readLinkedChat(search), '', String(search));
+});
+
+test('прочитанный чат уходит из адреса, остальное на месте', () => {
+    const calls = [];
+    const win = (href) => ({ location: { href }, history: { state: { a: 1 }, replaceState: (...args) => calls.push(args) } });
+    forgetLinkedChat(win('https://icorehub.kz/?view=syntony_chats&syntony_chat=c-1#x'));
+    assert.deepEqual(calls, [[{ a: 1 }, '', '/?view=syntony_chats#x']]);
+    forgetLinkedChat(win('https://icorehub.kz/?view=syntony_chats'));
+    forgetLinkedChat(undefined);
+    assert.equal(calls.length, 1);
 });
 
 test('ошибка читается по error.code; общий отказ портала — без кода', () => {
@@ -99,7 +125,7 @@ test('тексты заведены на каждый код ТЗ и на каж
     const syntony = ['invalid_request', 'invalid_key', 'key_revoked', 'key_expired', 'insufficient_scope',
         'connection_inactive', 'operator_not_linked', 'transport_not_connected', 'rate_limited',
         'operator_lookup_unavailable', 'embed_disabled'];
-    const icore = ['icore_no_access', 'icore_qr_required', 'icore_not_configured', 'icore_unreachable'];
+    const icore = ['icore_no_access', 'icore_qr_required', 'icore_not_configured', 'icore_unreachable', 'icore_chat_not_found'];
     assert.deepEqual([...KNOWN_ERROR_CODES].sort(), [...syntony, ...icore].sort());
     for (const code of KNOWN_ERROR_CODES) assert.ok(ERROR_VIEWS[code].text.length > 10, code);
 });

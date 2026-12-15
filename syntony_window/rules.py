@@ -58,8 +58,9 @@ CODE_NO_ACCESS = 'icore_no_access'            # человека нет в сп�
 CODE_QR_REQUIRED = 'icore_qr_required'        # сессия оператора не подтверждена QR
 CODE_NOT_CONFIGURED = 'icore_not_configured'  # ключ Syntony не задан на сервере
 CODE_UNREACHABLE = 'icore_unreachable'        # Syntony не ответила или ответила не JSON
+CODE_CHAT_NOT_FOUND = 'icore_chat_not_found'  # чата по ссылке у нас нет: переписка хранится 30 дней
 ICORE_ERROR_CODES = frozenset({
-    CODE_NO_ACCESS, CODE_QR_REQUIRED, CODE_NOT_CONFIGURED, CODE_UNREACHABLE,
+    CODE_NO_ACCESS, CODE_QR_REQUIRED, CODE_NOT_CONFIGURED, CODE_UNREACHABLE, CODE_CHAT_NOT_FOUND,
 })
 
 # ── Связь оператора с сотрудником Syntony ─────────────────────────────────────
@@ -145,6 +146,20 @@ def clean_window_request(payload):
         scope = SCOPE_PHONE if len(phones) == 1 else SCOPE_PHONES
     theme = THEME_DARK if payload.get('theme') == THEME_DARK else THEME_LIGHT
     return {'scope': scope, 'phones': phones, 'theme': theme}, None
+
+
+_CONVERSATION_ID = re.compile(r'^[0-9A-Za-z_-]{1,64}$')
+
+
+def linked_conversation(payload):
+    """Диалог Syntony, который просят открыть вместо номера водителя, или ''.
+
+    Ссылка из уведомления (syntony_alerts) несёт номер чата, а не телефон: адрес страницы портала
+    попадает в чужие журналы. Телефон по нему берёт сервер (routes.py)."""
+    if not isinstance(payload, dict) or payload.get('scope') not in PHONE_SCOPES or payload.get('phones'):
+        return ''
+    value = payload.get('conversation')
+    return value if isinstance(value, str) and _CONVERSATION_ID.match(value) else ''
 
 
 def registration_window():

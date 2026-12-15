@@ -30,7 +30,7 @@ _COLUMNS = (
     ('Дата и время', 17), ('Телефон водителя', 19), ('Имя в чате', 22), ('Тип обращения', 17),
     ('Что произошло', 24), ('Подробнее', 34), ('Таксопарк', 20), ('Номер, куда писал', 19),
     ('Писал водитель', 46), ('Ответ ИИ', 52), ('Кратко от ИИ', 46), ('Повторов в чате', 11),
-    ('Оператор ответил', 17), ('Через, минут', 11), ('Кто ответил', 24), ('Чат в Syntony', 16),
+    ('Оператор ответил', 17), ('Через, минут', 11), ('Кто ответил', 24), ('Чат', 11), ('В самой Syntony', 12),
 )
 
 
@@ -62,7 +62,7 @@ def _case(item):
         _text(item.get('client_text')), _text(item.get('ai_text')), _text(item.get('summary')), item.get('repeats') or None,
         _stamp(replied) or NOT_ANSWERED,
         round((replied - item['event_at']).total_seconds() / 60) if replied is not None else None,
-        _text(item.get('human_name')), 'Открыть',
+        _text(item.get('human_name')), 'Открыть' if rules.portal_chat_url(item) else None, 'Открыть',
     ]
 
 
@@ -102,8 +102,11 @@ def build(items, start, end, covered):
             cell.alignment = _WRAP if cell.column in (6, 9, 10, 11) else _TOP_LEFT if cell.column == 13 else _TOP
         sheet.cell(row=index, column=1).number_format = _STAMP
         sheet.cell(row=index, column=13).number_format = _STAMP
-        link = sheet.cell(row=index, column=len(_COLUMNS))
-        link.hyperlink, link.font = rules.chat_url(item['conversation_id']), _LINK_FONT
+        # Через портал — переписка в любом парке; в самой Syntony — если там выбран парк из строки.
+        for column, url in ((len(_COLUMNS) - 1, rules.portal_chat_url(item)), (len(_COLUMNS), rules.chat_url(item['conversation_id']))):
+            if url:
+                link = sheet.cell(row=index, column=column)
+                link.hyperlink, link.font = url, _LINK_FONT
     sheet.auto_filter.ref = 'A1:%s%d' % (get_column_letter(len(_COLUMNS)), max(len(items) + 1, 1))
 
     days = book.create_sheet('По дням')

@@ -22,8 +22,8 @@ const frameClass = 'block h-full w-full border-0 bg-white';
 const FRAME_REVEAL_MS = 8000;
 
 const SyntonyWindow = forwardRef(({
-    apiBaseUrl, withAccessTokenHeader, scope, phones = null, manager = false, title = 'Syntony', onPhase = null,
-    guard = false,
+    apiBaseUrl, withAccessTokenHeader, scope, phones = null, conversation = '', manager = false, title = 'Syntony',
+    onPhase = null, guard = false,
 }, ref) => {
     const headersRef = useRef(withAccessTokenHeader);
     useEffect(() => { headersRef.current = withAccessTokenHeader; }, [withAccessTokenHeader]);
@@ -44,7 +44,7 @@ const SyntonyWindow = forwardRef(({
         try {
             const { data } = await axios.post(
                 `${apiBaseUrl}/api/syntony/window`,
-                windowRequestBody({ scope, phones: phonesKey ? phonesKey.split('|') : null, theme: portalTheme() }),
+                windowRequestBody({ scope, phones: phonesKey ? phonesKey.split('|') : null, conversation, theme: portalTheme() }),
                 { headers: headersRef.current ? headersRef.current() : {} },
             );
             if (current !== requestRef.current) return;
@@ -59,7 +59,7 @@ const SyntonyWindow = forwardRef(({
             }
             setState({ phase: 'error', url: '', error });
         }
-    }, [apiBaseUrl, scope, phonesKey]);
+    }, [apiBaseUrl, scope, phonesKey, conversation]);
 
     useEffect(() => {
         load();

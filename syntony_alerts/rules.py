@@ -6,6 +6,7 @@
 """
 
 import html
+import os
 import re
 from datetime import timedelta, timezone
 from urllib.parse import quote
@@ -18,9 +19,14 @@ from . import phrases
 
 LOCAL_TZ = ZoneInfo('Asia/Almaty')
 
-# Чат в самой Syntony: страница «/:locale/chats/:conversationId» её кабинета; id диалога — тот же,
-# что приходит в вебхуке. Откроется у того, кто вошёл в Syntony под своей учёткой.
+# Чат в самой Syntony: страница «/:locale/chats/:conversationId» её кабинета. Открывается, только
+# когда там выбран парк этого чата: выбор Syntony держит в браузере, в адресе его нет, и поиск по
+# номеру тоже идёт внутри парка (15.12.2026 владелец: «переход не работает, чат по номеру не находится»).
 CHAT_URL = 'https://app.syntony.kz/ru/chats/%s'
+# Поэтому главная ссылка — в портал: он открывает окно Syntony с перепиской этого водителя, в каком бы
+# парке сети она ни шла (syntony_window/, src/components/syntony/SyntonyView.jsx).
+PORTAL_CHAT_PATH = '/?view=syntony_chats&syntony_chat=%s'
+PORTAL_URL = 'https://icorehub.kz'
 
 # Случай старше — в таблицу попадёт, в группу не уйдёт: ночная перечитка и догоняющий после
 # простоя вебхук не должны заваливать чат вчерашним.
@@ -207,12 +213,20 @@ def chat_url(conversation_id):
     return CHAT_URL % quote(str(conversation_id or '').strip(), safe='')
 
 
+def portal_chat_url(alert):
+    """Переписка водителя окном Syntony в портале или '' — чат без номера (OLX) так не открыть."""
+    if not 10 <= len(re.sub(r'\D', '', str(alert.get('phone') or ''))) <= 15:
+        return ''
+    base = (os.getenv('TASK_WEB_APP_BASE_URL') or PORTAL_URL).strip().rstrip('/')
+    return base + PORTAL_CHAT_PATH % quote(str(alert['conversation_id'] or '').strip(), safe='')
+
+
 def phone_text(phone):
-    """Номер цифрами → «+7 701 123 45 67»; другой вид — как есть."""
+    """Номер цифрами → «+7 701 123 45 67», иностранный — с плюсом; другой вид — как есть."""
     digits = re.sub(r'\D', '', str(phone or ''))
     if len(digits) == 11 and digits[0] in '78':
         return '+7 %s %s %s %s' % (digits[1:4], digits[4:7], digits[7:9], digits[9:])
-    return ('+' + digits) if len(digits) > 11 else str(phone or '').strip()
+    return ('+' + digits) if len(digits) >= 11 else str(phone or '').strip()
 
 
 def local(moment):
@@ -254,6 +268,16 @@ def happened(alert):
     return DETAIL_LABELS.get(alert.get('detail'), '') or str(alert.get('reason') or '').strip()
 
 
+def _links(alert):
+    """Как открыть чат: через портал — всегда, в самой Syntony — при выбранном там парке."""
+    anchor, portal = '<a href="%s">%s</a>', portal_chat_url(alert)
+    park = html.escape(str(alert.get('park') or ''), quote=False)
+    direct = anchor % (html.escape(chat_url(alert['conversation_id'])), 'В самой Syntony' if portal else 'Открыть чат в Syntony')
+    if park:
+        direct += ' — выберите там парк «%s»' % park
+    return [anchor % (html.escape(portal), 'Открыть чат'), direct] if portal else [direct]
+
+
 def _line(label, value):
     return '%s: %s' % (label, html.escape(value, quote=False))
 
@@ -279,5 +303,4 @@ def render(alert, number_today=1):
     stamp = local(alert['event_at']).strftime('%d.%m.%Y, %H:%M')
     if number_today > 1:
         stamp += ' · %d-й такой чат за сегодня' % number_today
-    lines += ['', stamp, '<a href="%s">Открыть чат в Syntony</a>' % html.escape(chat_url(alert['conversation_id']))]
-    return '\n'.join(lines)
+    return '\n'.join(lines + ['', stamp] + _links(alert))
