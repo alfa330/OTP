@@ -142,6 +142,7 @@ from test_numbers import keys as test_keys
 
 from . import activation
 from . import batch_focus
+from . import driver_info
 from . import live_calls
 from . import month_base
 from . import pay
@@ -4731,6 +4732,14 @@ class DialListService:
                 counts["rows_new"] += new
                 counts["rows_duplicate"] += len(inserted) - new
                 in_file = [r[1] for r in inserted]
+                if require_iin:
+                    # Удалённый КЦ: у номера теперь другой водитель — таксопарк и ID прежнего не его (driver_info.py).
+                    base_iins = {r[0]: r[1] for r in base_rows}
+                    other = [(department_id, period, v[1], v[6]) for v in values
+                             if base_iins.get(v[1]) and base_iins[v[1]] != v[6]]
+                    if other:
+                        execute_values(cur, driver_info.RESET_SQL, other,
+                                       template="(%s::integer, %s::date, %s, %s)", page_size=1000)
             else:
                 in_file = []
             if attach:
@@ -4932,6 +4941,20 @@ class DialListService:
                  counts["added_report_only"], counts["not_in_report"], counts["bad_iin"], counts["no_city"],
                  counts["duplicates"])
         return counts
+
+    def save_driver_info(self, department_id, info, period=None):
+        """Таксопарк и ID водителя — водителям базы месяца по ИИН (driver_info.py; владелец, 15.12.2026). info — из
+        driver_info.parse; period — база какого месяца (date), пусто — обзваниваемый. Только удалённый КЦ: у Тез и
+        «Активации» ID водителя — свой, из TEZ APP и из файла базы, и ведёт их проверки."""
+        department_id = int(department_id)
+        settings = self.department_settings(department_id)
+        if is_autodial(settings):
+            raise DialListError("Таксопарк и ID по ИИН — только у удалённого КЦ: в базе автообзвона нет ИИН", 400)
+        period = period or settings["_period"]
+        counts = driver_info.save(self.db, department_id, period, info)
+        log.info("dial_list: таксопарк и ID водителя, отдел %s, база %s: в файле %d, в базе %d, записано %d",
+                 department_id, period, counts["drivers"], counts["matched"], counts["updated"])
+        return {**counts, "period": period.isoformat()}
 
     def leads_summary(self, department_id, period=None):
         """Сводка базы за месяц (period — date первого дня; пусто — обзваниваемый
@@ -7585,7 +7608,7 @@ class DialListService:
         return None if is_autodial(settings) else settings.get("_period")
 
     def _portion_items(self, cur, portion_id, today=None, tez=False, with_phone=False, period=None, goal=None,
-                       driver_id_in_label=True, check=None):
+                       driver_id_in_label=True, check=None, remote_driver=False):
         # Новые колонки — только в конец (строки читаются по номерам): r[18] — почему плечо
         # последней попытки положил сам телефон, r[19:22] — _LAST_COMMENT_COLUMNS, r[22] — текст
         # отказа АТС у последней попытки (наружу — только его вид, last_error_kind); у Тез —
@@ -7593,7 +7616,9 @@ class DialListService:
         # period — только строки водителей этой базы месяца (_dial_base): строки прежней базы
         # телефону не показываются (10.11.2026). goal — цель по поездкам «Активации водителей» (26.11.2026): тогда
         # строка водителя телефону — поездки и провайдер (_PORTION_ACTIVATION_COLUMNS, r[34:38]); номера там нет.
+        # remote_driver — удалённый КЦ: таксопарк и ID водителя (_PORTION_REMOTE_COLUMNS, r[23:27]; 15.12.2026).
         with_phone = bool(with_phone and tez and goal is None)
+        remote_driver = bool(remote_driver and not tez)
         cur.execute("""
             SELECT a.id, a.position, l.full_name, a.state, a.result, a.attempts, a.done_at,
                    t.id, t.state, t.disposition, t.requested_at, t.general_call_id,
@@ -7601,6 +7626,7 @@ class DialListService:
                    os.name, t.auto_hangup, """ + self._LAST_COMMENT_COLUMNS + """, t.api_error"""
                     + (self._PORTION_TEZ_COLUMNS if tez else "") + (self._PORTION_PHONE_COLUMN if with_phone else "")
                     + (self._PORTION_ACTIVATION_COLUMNS if tez and goal is not None else "")
+                    + (self._PORTION_REMOTE_COLUMNS if remote_driver else "")
                     + """
             FROM dial_list_assignments a
             JOIN dial_list_leads l ON l.id = a.lead_id
@@ -7661,6 +7687,8 @@ class DialListService:
                                                               park=(r[38] if len(r) > 38 else "") or "",
                                                               driver_id=r[30], id_in_label=driver_id_in_label,
                                                               check=check)
+            if remote_driver:
+                items[-1].update(self._remote_driver_fields(r[23:27]))
         # Дополнительные номера водителей (#469, п. 5) — туда же, где виден основной.
         if with_phone:
             self._attach_extra_phones(cur, items)
@@ -7668,6 +7696,17 @@ class DialListService:
 
     # «Активация водителей» (26.11.2026): поездки, добрал ли и провайдер ЭДО — для строки водителя телефону.
     _PORTION_ACTIVATION_COLUMNS = ", l.trips_total, l.signed_at, l.edm_provider, l.edm_source, l.park_name"
+
+    # Удалённый КЦ (владелец, 15.12.2026: «надо сделать отображение айди водителя и таксопарк»): driver_info.py.
+    _REMOTE_DRIVER_COLUMNS = "l.park_name, l.driver_id, l.yandex_driver_ids, l.city"
+    _PORTION_REMOTE_COLUMNS = ", " + _REMOTE_DRIVER_COLUMNS
+
+    @staticmethod
+    def _remote_driver_fields(row):
+        """Строка _REMOTE_DRIVER_COLUMNS → {"driver": блок} телефону; ни парка, ни ID нет — {}: строка водителя и
+        карточка звонка остаются как были."""
+        block = driver_info.driver_block(*row) if row and len(row) == 4 else None
+        return {"driver": block} if block else {}
 
     # Номер водителя в строке пачки — только автообзвону Тез с прямым звонком (with_phone). Отдельно от
     # _PORTION_TEZ_COLUMNS: старому телефону и удалённому КЦ номер не уходит.
@@ -7814,7 +7853,8 @@ class DialListService:
             portion = self._last_portion(cur, user_id, ctx["department_id"])
             base = self._dial_base(settings)
             items = (self._portion_items(cur, portion["id"], today, tez=tez, with_phone=own_number,
-                                         period=base, goal=goal, driver_id_in_label=id_in_label, check=check)
+                                         period=base, goal=goal, driver_id_in_label=id_in_label, check=check,
+                                         remote_driver=not tez)
                      if portion else [])
             if portion and base and not items:
                 # Пачка целиком из прошлой базы месяца (_dial_base) — на экране её нет: оператор
@@ -7839,6 +7879,11 @@ class DialListService:
                     if own_number:
                         active["phone"] = self._lead_phone_display(cur, active["lead_id"])
                         self._attach_extra_phones(cur, [active])
+                elif active.get("lead_id"):
+                    # Удалённый КЦ: таксопарк и ID водителя — и в карточку идущего звонка.
+                    cur.execute("SELECT " + self._REMOTE_DRIVER_COLUMNS + " FROM dial_list_leads l WHERE l.id = %s",
+                                (active["lead_id"],))
+                    active.update(self._remote_driver_fields(cur.fetchone()))
             offers = self._offer_rows(cur, ctx["department_id"], active_only=True) if tez else []
             # «В базе ещё» — пул ЭТОГО оператора: свои закреплённые и общие, без чужих закреплённых (pins.py).
             cur.execute(self._POOL_SQL.format(lock="").replace("LIMIT %s", ""), (

@@ -217,6 +217,11 @@ phone_event, outcome и mode — без замка: идущий разгово�
                                                              всего), period=YYYY-MM. Задаёт состав отчёта о
                                                              подписании, ставит города, водителей не из базы
                                                              добавляет без номера (только для отчёта); счёт строк
+    POST    /api/dial_list/departments/<id>/leads/parks      таксопарк и ID водителя по ИИН — в телефон оператора
+                                                             удалённого КЦ (driver_info.py): multipart file с
+                                                             колонками «ИИН» и «Таксопарк» («Название парка») и/или
+                                                             «ID водителя», period=YYYY-MM; меняет только эти два
+                                                             поля; те же колонки берёт и leads/upload
     GET/PUT /api/dial_list/departments/<id>/outcomes         справочник итогов звонка; у итога subtypes —
                                                              его типы (в PUT ключа нет — типы не трогаются)
     GET/PUT /api/dial_list/departments/<id>/script           скрипт разговора и быстрые вопросы
@@ -301,10 +306,11 @@ from fleet_edm.report import suppress_text_warning as stream_text_warning
 from . import activation_export as activation_export_report
 from . import call_journal
 from . import calls_export as calls_export_report
+from . import driver_info
 from . import sign_export as sign_export_report
 from .service import (AUTODIAL_PROFILES, PHONE_VERSION_HEADER, PROFILE_ACTIVATION, PROFILE_CHOICES_TEXT,
                       PROFILE_REMOTE_CC, PROFILE_TEZ, PROFILES, SUBTYPE_NOT_SENT,
-                      VIEW_ONLY_DENIED, WA_MEDIA, DialListError, DialListService, current_period, parse_period,
+                      VIEW_ONLY_DENIED, WA_MEDIA, DialListError, DialListService, clean_iin, current_period, parse_period,
                       phone_shows_qr_lock, pilot_allows, view_only_user, webhook_remote_addr)
 
 log = logging.getLogger(__name__)
@@ -1201,6 +1207,16 @@ def build_dial_list_blueprint(*, db, require_api_key, build_cors_preflight_respo
             check = "queued"
         return jsonify({"status": "success", **counts, "activation_check": check}), 200
 
+    def _upload_driver_info(department_id, raw_bytes, file_ext, period):
+        """Таксопарк и ID водителя из файла базы, если такие колонки в нём есть (driver_info.py); нет — None. Сбой
+        загрузку базы не отменяет: водители уже в базе, а эти два поля дошлёт повтор файла или leads/parks."""
+        try:
+            info = driver_info.parse(raw_bytes, file_ext, clean_iin, required=False)
+            return svc.save_driver_info(department_id, info, parse_period(str(period or "")[:7])) if info else None
+        except Exception:
+            log.exception("dial_list: таксопарк и ID водителя из файла базы не записаны (отдел %s)", department_id)
+            return {"error": "таксопарк и ID водителя не записаны — загрузите файл ещё раз"}
+
     @bp.route('/api/dial_list/departments/<int:department_id>/leads/upload', methods=['POST', 'OPTIONS'])
     @require_api_key
     @_guard
@@ -1241,6 +1257,10 @@ def build_dial_list_blueprint(*, db, require_api_key, build_cors_preflight_respo
             raise DialListError(str(exc))
         counts = svc.import_leads(department_id, requester_id, file_name, rows,
                                   period=period, require_iin=not tez)
+        # Таксопарк и ID водителя — если такие колонки в файле есть (driver_info.py): телефон удалённого КЦ.
+        saved = None if tez else _upload_driver_info(department_id, raw_bytes, file_ext, counts.get("period"))
+        if saved:
+            counts["driver_info"] = saved
         fresh = bool(counts.get("rows_new") or counts.get("rows_duplicate"))
         if not tez:
             # Свежую базу проверяем сразу, не дожидаясь планировщика: подписавшие ещё до
@@ -1297,6 +1317,30 @@ def build_dial_list_blueprint(*, db, require_api_key, build_cors_preflight_respo
         except ValueError as exc:
             raise DialListError(str(exc))
         return jsonify({"status": "success", **svc.import_cities(department_id, rows, period=period)}), 200
+
+    @bp.route('/api/dial_list/departments/<int:department_id>/leads/parks', methods=['POST', 'OPTIONS'])
+    @require_api_key
+    @_guard
+    def leads_parks(department_id):
+        """Таксопарк и ID водителя по ИИН (driver_info.py; владелец, 15.12.2026): file — .xlsx/.csv с колонками «ИИН» и
+        «Таксопарк» («Название парка») и/или «ID водителя»; period=YYYY-MM, пусто — обзваниваемый месяц. Имена, города,
+        состав отчёта и список файлов базы не меняет."""
+        _manager(department_id)
+        file_storage = request.files.get('file')
+        if not file_storage:
+            raise DialListError("file is required")
+        file_ext = os.path.splitext(os.path.basename(str(file_storage.filename or 'parks.xlsx')))[1].lower()
+        raw_bytes = file_storage.read(LEADS_MAX_FILE_SIZE_BYTES + 1)
+        if not raw_bytes:
+            raise DialListError("Файл пустой")
+        if len(raw_bytes) > LEADS_MAX_FILE_SIZE_BYTES:
+            raise DialListError(f"Файл слишком большой. Лимит: {LEADS_MAX_FILE_SIZE_MB} MB", 413)
+        period = parse_period(request.form.get('period'))
+        try:
+            info = driver_info.parse(raw_bytes, file_ext, clean_iin)
+        except ValueError as exc:
+            raise DialListError(str(exc))
+        return jsonify({"status": "success", **svc.save_driver_info(department_id, info, period)}), 200
 
     @bp.route('/api/dial_list/departments/<int:department_id>/leads/summary', methods=['GET', 'OPTIONS'])
     @require_api_key
