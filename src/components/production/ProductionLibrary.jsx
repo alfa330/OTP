@@ -1,12 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import axios from 'axios';
 import {
-    ArrowRight, ArrowRightLeft, Check, FileText, Film, FolderInput, Image as ImageIcon, Instagram, LayoutGrid, Loader2,
-    Megaphone, Pencil, Plus, Search, Smartphone, Sparkles, Trash2, Upload, UserRound, X,
+    ArrowRight, ArrowRightLeft, Check, FileText, Film, FolderInput, Image as ImageIcon, Instagram, LayoutGrid, Link2,
+    Loader2, Megaphone, Pencil, Plus, Search, Share, Smartphone, Sparkles, Trash2, Upload, UserRound, X,
 } from 'lucide-react';
 import { iosBtnGhost, iosBtnPrimary, iosBtnSecondary, iosGroupLabel, iosInput, IosHint, IosSegmented } from '../ui/ios';
 import { startFileDownload } from '../../utils/fileDownload';
+import useIsMobileShell from '../common/useIsMobileShell';
 import ProductionViewer from './ProductionViewer';
+import { productionLinkUrl, shareProductionLink, shareToast } from './productionLink';
 import { Avatar, MaterialTile, UploadRow } from './ProductionTaskSheet';
 import { uploadOwnerId, uploadStore } from './productionUpload';
 import {
@@ -222,8 +224,14 @@ const HistoryRow = ({ event, onOpen }) => {
     );
 };
 
-const ProductionLibrary = ({ apiBaseUrl, headers, showToast }) => {
-    const [category, setCategory] = useState('');
+const ProductionLibrary = ({ apiBaseUrl, headers, showToast, initialCategory = '', initialFile = '', onLinkChange = null }) => {
+    const isPhone = useIsMobileShell();
+    // Категория из ссылки (productionLink.js) — только своя: чужой код из адреса не открываем.
+    const [category, setCategory] = useState(() => (libraryCategory(initialCategory) ? initialCategory : ''));
+    // Файл из ссылки: его просим отдельно — со страницы списка он мог давно уйти.
+    const [linkFile, setLinkFile] = useState(initialFile || '');
+    const [linkedItem, setLinkedItem] = useState(null);
+    const stripRef = useRef(null);
     const [view, setView] = useState('files');
     const [query, setQuery] = useState('');
     const [counts, setCounts] = useState(null);
@@ -473,9 +481,61 @@ const ProductionLibrary = ({ apiBaseUrl, headers, showToast }) => {
         setViewer({ ids: list.map((row) => row.id), index: Math.max(0, list.findIndex((row) => row.id === material.id)), from });
     };
     const viewerItems = useMemo(() => {
-        const byId = new Map((viewer.from === 'history' ? historyFiles : items || []).map((row) => [row.id, row]));
+        const source = viewer.from === 'history' ? historyFiles : viewer.from === 'link' ? [linkedItem].filter(Boolean) : items || [];
+        const byId = new Map(source.map((row) => [row.id, row]));
         return viewer.ids.map((id) => byId.get(id)).filter(Boolean);
-    }, [viewer, historyFiles, items]);
+    }, [viewer, historyFiles, items, linkedItem]);
+    const viewedId = viewer.index >= 0 ? viewerItems[Math.min(viewer.index, viewerItems.length - 1)]?.id || '' : '';
+
+    /* Файл из ссылки: просим его у сервера и открываем просмотр. Нет его (удалили,
+       другая учётка без «Медиатеки») — честно говорим и снимаем метку. */
+    const loadLinked = useCallback(async (id, { open = true } = {}) => {
+        try {
+            const response = await axios.get(`${apiBaseUrl}/api/production/library/${id}`, { headers: headers() });
+            const item = response.data?.item;
+            if (!item) throw new Error('Файл не найден');
+            setLinkedItem(item);
+            if (open) setViewer({ ids: [item.id], index: 0, from: 'link' });
+        } catch (err) {
+            showToast?.(errorText(err, 'Не удалось открыть файл по ссылке'), 'error');
+        } finally {
+            setLinkFile('');
+        }
+    }, [apiBaseUrl, headers, showToast]);
+    useEffect(() => {
+        if (initialFile) loadLinked(initialFile);
+        // Только при входе: дальше файл в адресе — это открытый в просмотре.
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, []);
+
+    /* Выбранная категория на телефоне — целиком в видимой части строки (например, открыта
+       по ссылке). Ещё раз — когда пришли числа: с ними кнопки шире, и выбранная уезжает. */
+    useEffect(() => {
+        const strip = stripRef.current;
+        const chip = strip?.querySelector('[aria-selected="true"]');
+        if (!strip || !chip) return;
+        const fits = chip.offsetLeft - 12 >= strip.scrollLeft
+            && chip.offsetLeft + chip.offsetWidth + 12 <= strip.scrollLeft + strip.clientWidth;
+        if (!fits) strip.scrollLeft = Math.min(Math.max(0, chip.offsetLeft - 12), strip.scrollWidth - strip.clientWidth);
+    }, [category, isPhone, counts]);
+
+    // Что открыто — наверх, в адрес раздела (productionLink.js): категория и файл в просмотре.
+    useEffect(() => {
+        onLinkChange?.({ category, file: viewedId || linkFile });
+    }, [category, viewedId, linkFile, onLinkChange]);
+
+    /* Ссылка на файл: на телефоне — системное «Поделиться», на компьютере — в буфер. */
+    const shareFile = async (material) => {
+        const url = productionLinkUrl({ tab: 'media', category: material.category || '', file: material.id });
+        const toast = shareToast(await shareProductionLink({ url, title: material.name }));
+        if (toast) showToast?.(...toast);
+    };
+    const shareAction = (material) => ({
+        key: 'link',
+        label: isPhone ? 'Поделиться' : 'Скопировать ссылку',
+        icon: isPhone ? Share : Link2,
+        onSelect: () => shareFile(material),
+    });
 
     const tileCount = (value) => (counts ? Number(counts[value] || 0) : undefined);
     const current = libraryCategory(category);
@@ -506,6 +566,34 @@ const ProductionLibrary = ({ apiBaseUrl, headers, showToast }) => {
                 }}
             />
 
+            {isPhone ? (
+                /* Телефон: категории одной строкой с прокруткой вбок. Семь плиток в четыре
+                   ряда занимали пол-экрана, и файлов не было видно без прокрутки. */
+                <div ref={stripRef} role="tablist" aria-label="Категории" className="pl-strip">
+                    {TILES.map((tile) => {
+                        const active = category === tile.value;
+                        const count = tileCount(tile.value);
+                        return (
+                            <button
+                                key={tile.value || 'all'}
+                                type="button"
+                                role="tab"
+                                aria-selected={active}
+                                onClick={() => setCategory(tile.value)}
+                                className={`pl-chip ring-1 transition active:scale-[0.97] ${
+                                    active ? 'bg-blue-50 text-blue-700 ring-blue-200' : 'bg-white text-slate-700 ring-slate-200/70'
+                                }`}
+                            >
+                                <Dot value={tile.value} size="sm" />
+                                <span className="text-[14px] font-semibold">{tile.short}</span>
+                                {Number.isFinite(count) && (
+                                    <span className={`text-[13px] tabular-nums ${active ? 'text-blue-600' : 'text-slate-400'}`}>{count}</span>
+                                )}
+                            </button>
+                        );
+                    })}
+                </div>
+            ) : (
             <div className="pl-cats">
                 <div role="tablist" aria-label="Категории" className="pl-cats-grid gap-2 sm:gap-2.5 xl:gap-3">
                     {TILES.map((tile) => (
@@ -520,6 +608,7 @@ const ProductionLibrary = ({ apiBaseUrl, headers, showToast }) => {
                     ))}
                 </div>
             </div>
+            )}
 
             <div className="flex flex-col gap-2.5 md:flex-row md:items-center">
                 <label className="relative block md:w-80 xl:w-96">
@@ -653,7 +742,7 @@ const ProductionLibrary = ({ apiBaseUrl, headers, showToast }) => {
                                         material={item}
                                         meta={[shortName(item.uploaded_by_name), formatShortDate(item.ready_at || item.created_at)].filter(Boolean).join(' · ')}
                                         badge={category ? null : <CategoryBadge value={item.category} />}
-                                        actions={moveActions(item)}
+                                        actions={[shareAction(item), ...moveActions(item)]}
                                         onRename={rename}
                                         onOpen={(material) => openFile(items, material, 'files')}
                                         onDownload={download}
@@ -720,7 +809,9 @@ const ProductionLibrary = ({ apiBaseUrl, headers, showToast }) => {
                 onIndex={(index) => setViewer((prev) => ({ ...prev, index }))}
                 onClose={() => setViewer({ ids: [], index: -1, from: 'files' })}
                 onDownload={download}
-                onExpired={() => loadRef.current()}
+                onShare={shareFile}
+                shareLabel={isPhone ? 'Поделиться' : 'Ссылка'}
+                onExpired={() => (viewer.from === 'link' && linkedItem ? loadLinked(linkedItem.id, { open: false }) : loadRef.current())}
             />
         </div>
     );

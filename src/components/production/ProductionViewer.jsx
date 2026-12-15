@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Download, FileText, X } from 'lucide-react';
+import { Download, FileText, Link2, Share, X } from 'lucide-react';
 import { APPLE_FONT } from '../ui/ios';
 import useIsMobileShell from '../common/useIsMobileShell';
 import useScreenBackGesture from '../common/useScreenBackGesture';
@@ -27,7 +27,7 @@ const Glyph = ({ d }) => (
     </svg>
 );
 
-const ProductionViewer = ({ items = [], index = -1, onIndex, onClose, onDownload, onExpired }) => {
+const ProductionViewer = ({ items = [], index = -1, onIndex, onClose, onDownload, onExpired, onShare = null, shareLabel = 'Ссылка' }) => {
     const isNarrow = useIsMobileShell();
     const rootRef = useRef(null);
     const item = index >= 0 ? items[index] : null;
@@ -109,6 +109,18 @@ const ProductionViewer = ({ items = [], index = -1, onIndex, onClose, onDownload
                     <p className="truncate text-[14px] font-semibold text-white">{item.name}</p>
                     {meta && <p className="truncate text-[12px] tabular-nums text-white/60">{meta}</p>}
                 </div>
+                {/* Ссылка на файл (productionLink.js): на телефоне — «Поделиться». */}
+                {onShare && (
+                    <button
+                        type="button"
+                        onClick={() => onShare(item)}
+                        aria-label={shareLabel}
+                        className="inline-flex h-9 items-center gap-1.5 rounded-full bg-white/15 px-3 text-[13px] font-medium text-white backdrop-blur-md transition hover:bg-white/25 active:scale-[.97]"
+                    >
+                        {isNarrow ? <Share size={16} /> : <Link2 size={16} />}
+                        <span className={isNarrow ? 'sr-only' : ''}>{shareLabel}</span>
+                    </button>
+                )}
                 {onDownload && (
                     <button
                         type="button"

@@ -1,11 +1,12 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import axios from 'axios';
 import {
-    AlertCircle, Check, ChevronDown, Download, ExternalLink, FileText, Film, Image as ImageIcon,
+    AlertCircle, Check, ChevronDown, Download, ExternalLink, FileText, Film, Image as ImageIcon, Link2,
     Loader2, MoreHorizontal, Pencil, Play, RotateCcw, Trash2, Upload, X,
 } from 'lucide-react';
 import { iosBtnGhost, iosBtnPrimary, iosBtnSecondary, iosInput, IosHint, IosMenu, IosModal } from '../ui/ios';
 import { startFileDownload } from '../../utils/fileDownload';
+import useIsMobileShell from '../common/useIsMobileShell';
 import { frameSize, productionBriefRows, sizeDimensions } from '../tasks/productionBrief';
 import ProductionViewer from './ProductionViewer';
 import { uploadOwnerId, uploadStore } from './productionUpload';
@@ -328,8 +329,9 @@ const RoundNote = ({ version }) => {
 };
 
 const ProductionTaskSheet = ({
-    taskId, open, onClose, apiBaseUrl, headers, showToast, onChanged, onOpenInTasks,
+    taskId, open, onClose, apiBaseUrl, headers, showToast, onChanged, onOpenInTasks, onShareLink = null,
 }) => {
+    const isPhone = useIsMobileShell();
     const [data, setData] = useState(null);
     const [loading, setLoading] = useState(false);
     const [loadError, setLoadError] = useState('');
@@ -630,10 +632,21 @@ const ProductionTaskSheet = ({
                 subtitle={task ? STATUS_LABELS[task.status] || '' : ''}
                 maxWidth="max-w-3xl"
                 footer={footer}
-                headerActions={task && onOpenInTasks ? (
-                    <button type="button" className={`${iosBtnGhost} whitespace-nowrap`} onClick={() => onOpenInTasks(task.id)} title="Открыть задачу в «Задачах»">
-                        <ExternalLink size={15} /> <span className="hidden sm:inline">В «Задачах»</span>
-                    </button>
+                headerActions={task && (onOpenInTasks || onShareLink) ? (
+                    <span className="flex items-center">
+                        {/* Ссылка на эту карточку (productionLink.js): на телефоне — «Поделиться». */}
+                        {onShareLink && (
+                            <button type="button" className={`${iosBtnGhost} whitespace-nowrap`} onClick={() => onShareLink(task)}
+                                title="Ссылка на задачу" aria-label="Ссылка на задачу">
+                                <Link2 size={15} /> <span className="hidden sm:inline">Ссылка</span>
+                            </button>
+                        )}
+                        {onOpenInTasks && (
+                            <button type="button" className={`${iosBtnGhost} whitespace-nowrap`} onClick={() => onOpenInTasks(task.id)} title="Открыть задачу в «Задачах»">
+                                <ExternalLink size={15} /> <span className="hidden sm:inline">В «Задачах»</span>
+                            </button>
+                        )}
+                    </span>
                 ) : null}
             >
                 {loading && !data && (
@@ -729,7 +742,10 @@ const ProductionTaskSheet = ({
                                                 <span className="grid h-11 w-11 place-items-center rounded-full bg-white text-blue-600 shadow-sm ring-1 ring-slate-200/70">
                                                     <Upload size={19} />
                                                 </span>
-                                                <span className="text-[14px] font-semibold text-slate-800">Перетащите файлы сюда или выберите</span>
+                                                {/* На телефоне перетаскивать нечего — там выбор из галереи, камеры или файлов. */}
+                                                <span className="text-[14px] font-semibold text-slate-800">
+                                                    {isPhone ? 'Выбрать ролики, фото или файлы' : 'Перетащите файлы сюда или выберите'}
+                                                </span>
                                             </button>
                                             {/* Что можно загружать — под «i», а не строкой: нужно один раз. */}
                                             <span className="absolute right-3 top-3">

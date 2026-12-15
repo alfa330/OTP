@@ -213,6 +213,7 @@ import { isEmbedApiAllowed } from './components/wazzup/embedLaunch';
 import { stripBaigaParams } from './components/baiga/baigaMeta';
 // Метки адреса «Оплаты счетов» — из модуля адреса: сам раздел грузится lazy.
 import { stripPaymentsParams } from './components/payments/paymentsLink';
+import { readProductionLink, stripProductionParams } from './components/production/productionLink';
 // И метка открытой оценки «ИИ-оценки» — по той же причине.
 import { stripAiQaParams, writeEvalLink } from './components/call_qa/evalLink';
 import { OPEN_AI_QA_MESSAGE } from './call_evaluation/aiQaLink';
@@ -3722,6 +3723,8 @@ const buildAppViewUrl = (nextView) => {
         /* И метки «Оплаты счетов» (вкладка, справочник, имущество, заявка — paymentsLink.js):
            ссылка на другой раздел не должна нести номер открытой заявки. */
         if (nextView !== 'payments') stripPaymentsParams(url);
+        /* И метки «Продакшна» (вкладка, задача, категория и файл — productionLink.js). */
+        if (nextView !== 'production') stripProductionParams(url);
         /* То же с открытой оценкой «ИИ-оценки» (eval=…, evalLink.js). */
         if (nextView !== 'ai_qa') stripAiQaParams(url);
         /* И метки «Дисциплины» (record=… и вкладка disc_tab=… — ссылки из Telegram). */
@@ -3807,6 +3810,8 @@ const syncAppViewWithUrl = (nextView) => {
            снимает их здесь, иначе номер открытой заявки остался бы в адресе чужого
            раздела, а «назад» на телефоне вернул бы его в раздел и открыл ту заявку снова. */
         if (nextView !== 'payments') stripPaymentsParams(url);
+        /* И метки «Продакшна» (вкладка, задача, категория и файл — productionLink.js). */
+        if (nextView !== 'production') stripProductionParams(url);
         /* Метку открытой оценки ставит и снимает «ИИ-оценка» (evalLink.js); уход из
            раздела снимает её здесь, иначе «назад» на телефоне вернул бы в раздел уже
            закрытую карточку. Условие «не ai_qa»: иначе ссылка на оценку стиралась бы
@@ -46029,6 +46034,12 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 () => readComplaintIdFromUrl(location),
                 [location.search]
             );
+            /* Ссылка на задачу «Продакшна» (?view=production&prod_task=<id>): кому раздел
+               закрыт, откроет ту же задачу в «Задачах» (эффект ниже). */
+            const requestedProductionTaskFromLocation = useMemo(
+                () => readProductionLink(location.search).task,
+                [location.search]
+            );
             const requestedWikiSlugFromLocation = useMemo(
                 () => readWikiArticleSlugFromUrl(location),
                 [location.search]
@@ -50405,6 +50416,12 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                     redirectToView(requestedViewFromUrl);
                     return;
                 }
+                /* Ссылку на задачу «Продакшна» прислали тому, кому раздел закрыт (постановщику
+                   из другого отдела): та же задача открывается в «Задачах». */
+                if (requestedViewFromUrl === 'production' && requestedProductionTaskFromLocation) {
+                    redirectToView('tasks');
+                    return;
+                }
                 /* Автор жалобы в раздел «Жалобы» не ходит — свою жалобу он видит в
                    «Обращениях». Старая ссылка на неё ведёт туда же; саму жалобу
                    откроет эффект фокуса ниже. */
@@ -50417,7 +50434,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 else if (isDepartmentHead(user) && departmentRestrictsViews(user)) redirectToView(departmentAllowsView(user, 'manage_operators') ? 'manage_users' : firstAllowedView(user, []) || 'salary');
                 else if (isSupervisorRole(user?.role)) redirectToView('operators');
                 else redirectToView('hours');
-            }, [user, user?.id, user?.role, isAdminLikeRole, isPlainTrainer, canAccessLmsSection, canAccessResourceFteSection, canAccessOpResourceFteSection, canAccessAiQaSection, canAccessVerifierChatsSection, canAccessChatAppSection, canAccessGroupLateBotSection, canAccessSzovWallboardSection, canAccessTezWallboardSection, canAccessOpWallboardSection, canAccessFourYouSection, canAccessFleetEdm, canAccessOktellGuard, canAccessTezAutodialSection, canAccessDriverActivationSection, canAccessDriverMailings, canAccessTouchesSection, canAccessPaymentsSection, canAccessProductionSection, canAccessTwofaSection, canAccessSyntonySection, canAccessSyntonyLeads, canOpenSyntonyChats, canAccessRentalSection, canAccessHiringSection, canAccessClientCardsSection, canAccessDressCodeSection, canAccessSecretSantaSection, canAccessHrOfficeSection, canAccessMailSection, canAccessFixedAssetsSection, canAccessComplaintsSection, canAccessCrmSection, canAccessLibrarySection, canAccessDisciplineSection, requestedViewFromLocation]);
+            }, [user, user?.id, user?.role, isAdminLikeRole, isPlainTrainer, canAccessLmsSection, canAccessResourceFteSection, canAccessOpResourceFteSection, canAccessAiQaSection, canAccessVerifierChatsSection, canAccessChatAppSection, canAccessGroupLateBotSection, canAccessSzovWallboardSection, canAccessTezWallboardSection, canAccessOpWallboardSection, canAccessFourYouSection, canAccessFleetEdm, canAccessOktellGuard, canAccessTezAutodialSection, canAccessDriverActivationSection, canAccessDriverMailings, canAccessTouchesSection, canAccessPaymentsSection, canAccessProductionSection, requestedProductionTaskFromLocation, canAccessTwofaSection, canAccessSyntonySection, canAccessSyntonyLeads, canOpenSyntonyChats, canAccessRentalSection, canAccessHiringSection, canAccessClientCardsSection, canAccessDressCodeSection, canAccessSecretSantaSection, canAccessHrOfficeSection, canAccessMailSection, canAccessFixedAssetsSection, canAccessComplaintsSection, canAccessCrmSection, canAccessLibrarySection, canAccessDisciplineSection, requestedViewFromLocation]);
 
             useEffect(() => {
                 if (!user?.id || requestedViewFromLocation !== 'tasks') return;
@@ -50429,6 +50446,17 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                     requestId: Number(prev?.requestId || 0) + 1,
                 }));
             }, [user?.id, requestedViewFromLocation, requestedTaskIdFromLocation, requestedTaskKeyFromLocation]);
+
+            /* Ссылка на задачу «Продакшна» у того, кому раздел закрыт: эффект выше увёл его в
+               «Задачи», здесь — открыть там ту же задачу. Адрес к этому кадру ещё прежний. */
+            useEffect(() => {
+                if (!user?.id || requestedViewFromLocation !== 'production' || canAccessProductionSection) return;
+                if (!requestedProductionTaskFromLocation) return;
+                setTaskFocusRequest((prev) => ({
+                    taskId: requestedProductionTaskFromLocation,
+                    requestId: Number(prev?.requestId || 0) + 1,
+                }));
+            }, [user?.id, requestedViewFromLocation, requestedProductionTaskFromLocation, canAccessProductionSection]);
 
             /* Тем же механизмом, что у задач: ссылка из Telegram открывает не
                просто раздел, а конкретное обращение. */

@@ -1151,6 +1151,27 @@ class RouteTests(unittest.TestCase):
                 self.assertEqual((response.status_code, response.get_json()['code']), (400, code))
         self.assertEqual(self.store['materials'][post]['library_category'], 'instagram')
 
+    def test_library_item_for_a_link(self):
+        """Ссылка на файл «Медиатеки» (prod_file): раздел просит один файл по id."""
+        mid = self._library_ready('пост.png', 'instagram')
+        response = self.http.get('/api/production/library/%s' % mid)
+        self.assertEqual(response.status_code, 200, response.get_json())
+        item = response.get_json()['item']
+        self.assertEqual((item['id'], item['category'], item['name']), (mid, 'instagram', 'пост.png'))
+        self.assertTrue(item['can_delete'])
+        self.assertEqual(self.http.get('/api/production/library/%s' % mid.upper()).status_code, 200)
+        # Файл задачи, недогруженный, удалённый и мусор — «не найден».
+        task_mid = self._start().get_json()['material_id']
+        self.http.post('/api/production/uploads/%s/complete' % task_mid, json={})
+        pending = self._library_start(category='ad').get_json()['material_id']
+        for other in (task_mid, pending, str(uuid.uuid4()), 'not-a-uuid'):
+            with self.subTest(other=other):
+                missing = self.http.get('/api/production/library/%s' % other)
+                self.assertEqual((missing.status_code, missing.get_json()['code']), (404, 'PRODUCTION_MATERIAL_NOT_FOUND'))
+        # Кому «Медиатека» закрыта — закрыт и файл по ссылке.
+        self.user.update(id=50, role='admin', marketing=False)
+        self.assertEqual(self.http.get('/api/production/library/%s' % mid).status_code, 403)
+
     def test_library_move_rights(self):
         mid = self._library_ready(category='ad')
         self.user['id'] = 8  # другой сотрудник маркетинга

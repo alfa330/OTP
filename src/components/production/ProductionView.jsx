@@ -7,6 +7,9 @@ import ProductionLibrary from './ProductionLibrary';
 import ProductionTaskSheet from './ProductionTaskSheet';
 import { uploadStore } from './productionUpload';
 import {
+    PRODUCTION_DEFAULT_TAB, productionLinkUrl, readProductionLink, shareProductionLink, shareToast, syncProductionLink,
+} from './productionLink';
+import {
     BOARD_COLUMNS, DONE_GROUPS, dueInfo, filesLabel, formatDuration, formatShortDate, groupBoard, initialsOf,
     itemGroupOf,
 } from './productionMeta';
@@ -134,13 +137,20 @@ const BoardSkeleton = ({ narrow }) => (
 const ProductionView = ({ apiBaseUrl, withAccessTokenHeader, showToast, focusRequest = null, onOpenTasks }) => {
     const headers = useCallback(() => (withAccessTokenHeader ? withAccessTokenHeader() : {}), [withAccessTokenHeader]);
     const isNarrow = useIsMobileShell();
-    const [tab, setTab] = useState('board');
+    /* Ссылка на раздел (productionLink.js): вкладка, карточка задачи, категория и файл
+       «Медиатеки». Читается один раз при входе; дальше адрес повторяет открытое. */
+    const [entryLink] = useState(() => readProductionLink(typeof window === 'undefined' ? '' : window.location.search));
+    const [tab, setTab] = useState(entryLink.tab);
     // Есть ли у человека «Медиатека» — решает сервер (охват «всё»).
     const [libraryOpen, setLibraryOpen] = useState(false);
+    const [accessKnown, setAccessKnown] = useState(false);
+    const [libraryMarks, setLibraryMarks] = useState({ category: entryLink.category, file: entryLink.file });
+    // Файл из ссылки открывается один раз: вернулись на «Медиатеку» с другой вкладки — без него.
+    const [entryFile, setEntryFile] = useState(entryLink.tab === 'media' ? entryLink.file : '');
     const [board, setBoard] = useState(null);
     const [boardError, setBoardError] = useState('');
     const [mobileColumn, setMobileColumn] = useState('progress');
-    const [openTaskId, setOpenTaskId] = useState(null);
+    const [openTaskId, setOpenTaskId] = useState(entryLink.task);
 
     const [done, setDone] = useState(null);
     const [doneTotal, setDoneTotal] = useState(0);
@@ -202,7 +212,8 @@ const ProductionView = ({ apiBaseUrl, withAccessTokenHeader, showToast, focusReq
         let alive = true;
         axios.get(`${apiBaseUrl}/api/production/access`, { headers: headers() })
             .then((response) => { if (alive) setLibraryOpen(Boolean(response.data?.library)); })
-            .catch(() => {});
+            .catch(() => {})
+            .finally(() => { if (alive) setAccessKnown(true); });
         return () => { alive = false; };
     }, [apiBaseUrl, headers]);
 
@@ -222,6 +233,29 @@ const ProductionView = ({ apiBaseUrl, withAccessTokenHeader, showToast, focusReq
         document.addEventListener('visibilitychange', onVisible);
         return () => document.removeEventListener('visibilitychange', onVisible);
     }, [loadBoard]);
+
+    // Ссылка вела в «Медиатеку», а она человеку закрыта, — открываем доску.
+    useEffect(() => {
+        if (accessKnown && !libraryOpen && tab === 'media') setTab(PRODUCTION_DEFAULT_TAB);
+    }, [accessKnown, libraryOpen, tab]);
+
+    // Открытое — в адрес: обновили страницу или прислали ссылку — откроется то же.
+    useEffect(() => {
+        syncProductionLink({ tab, task: openTaskId, category: libraryMarks.category, file: libraryMarks.file });
+    }, [tab, openTaskId, libraryMarks]);
+    useEffect(() => {
+        if (tab === 'media' && libraryOpen && entryFile) setEntryFile('');
+    }, [tab, libraryOpen, entryFile]);
+    const onLibraryLink = useCallback((marks) => {
+        setLibraryMarks((prev) => (prev.category === marks.category && prev.file === marks.file ? prev : marks));
+    }, []);
+
+    // Ссылка на карточку задачи: на телефоне — «Поделиться», на компьютере — в буфер.
+    const shareTask = useCallback(async (task) => {
+        const url = productionLinkUrl({ tab: PRODUCTION_DEFAULT_TAB, task: task.id });
+        const toast = shareToast(await shareProductionLink({ url, title: task.subject }));
+        if (toast) showToast?.(...toast);
+    }, [showToast]);
 
     // Переход из «Задач» или из ссылки: открыть карточку нужной задачи.
     useEffect(() => {
@@ -406,7 +440,14 @@ const ProductionView = ({ apiBaseUrl, withAccessTokenHeader, showToast, focusReq
 
             {tab === 'media' && libraryOpen && (
                 <div className="mt-4">
-                    <ProductionLibrary apiBaseUrl={apiBaseUrl} headers={headers} showToast={showToast} />
+                    <ProductionLibrary
+                        apiBaseUrl={apiBaseUrl}
+                        headers={headers}
+                        showToast={showToast}
+                        initialCategory={libraryMarks.category}
+                        initialFile={entryFile}
+                        onLinkChange={onLibraryLink}
+                    />
                 </div>
             )}
 
@@ -419,6 +460,7 @@ const ProductionView = ({ apiBaseUrl, withAccessTokenHeader, showToast, focusReq
                 showToast={showToast}
                 onChanged={refresh}
                 onOpenInTasks={onOpenTasks ? (id) => { setOpenTaskId(null); onOpenTasks(id); } : null}
+                onShareLink={shareTask}
             />
         </div>
     );

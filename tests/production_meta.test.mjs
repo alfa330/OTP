@@ -168,7 +168,10 @@ test('«Медиатека»: категория принимает свой в�
   assert.match(classifyLibraryFile({ name: 'макет.pdf', size: 10 }, null).error, /не подходит/);
   assert.deepEqual([fileKindOf({ name: 'a.MP4' }), fileKindOf({ name: 'a.webp' }), fileKindOf({ name: 'a.pdf' }), fileKindOf({ name: 'a' })],
     ['video', 'image', 'file', null]);
-  assert.deepEqual(libraryAccept('reels').split(',').sort(), ['.avi', '.m4v', '.mkv', '.mov', '.mp4', '.webm']);
+  assert.deepEqual(libraryAccept('reels').split(',').sort(), ['.avi', '.m4v', '.mkv', '.mov', '.mp4', '.webm', 'video/*']);
+  // Телефон предлагает галерею и камеру только при image/* и video/* (15.12.2026).
+  assert.ok(libraryAccept('banner').split(',').includes('image/*') && !libraryAccept('banner').includes('video/*'));
+  assert.ok(ACCEPT_ATTRIBUTE.split(',').includes('image/*') && ACCEPT_ATTRIBUTE.split(',').includes('video/*'));
   assert.ok(libraryAccept('banner').split(',').includes('.png'));
   assert.ok(!libraryAccept('banner').split(',').includes('.mp4'));
   assert.ok(!libraryAccept('').split(',').includes('.pdf'));

@@ -62,7 +62,14 @@ export const fileExtension = (name) => {
     return dot > 0 ? base.slice(dot + 1).trim().toLowerCase() : '';
 };
 
-export const ACCEPT_ATTRIBUTE = Object.keys(PRODUCTION_FILE_TYPES).map((ext) => `.${ext}`).join(',');
+/* Атрибут accept: расширения, которые принимаем, и ещё image/* и video/*. Без этих двух
+   телефон открывает выбор как «файлы» — на Android сразу проводник, без галереи и камеры;
+   с ними предлагает и галерею, и съёмку. Неподходящий формат (3GP, BMP…) всё равно получит
+   понятный отказ до загрузки (classifyFile), как и раньше. */
+const MEDIA_WILDCARDS = { image: 'image/*', video: 'video/*' };
+export const ACCEPT_ATTRIBUTE = [
+    ...Object.keys(PRODUCTION_FILE_TYPES).map((ext) => `.${ext}`), MEDIA_WILDCARDS.image, MEDIA_WILDCARDS.video,
+].join(',');
 
 
 /** Годится ли файл, и если нет — почему (тем же текстом, что вернул бы сервер). */
@@ -123,10 +130,10 @@ export const fileBaseName = (name, extension) => {
 /** Вид файла по расширению: 'video', 'image', 'file' или null — такого не принимаем. */
 export const fileKindOf = (file) => PRODUCTION_FILE_TYPES[fileExtension(file?.name)]?.[0] || null;
 
-const acceptOfKinds = (kinds) => Object.entries(PRODUCTION_FILE_TYPES)
-    .filter(([, [kind]]) => kinds.includes(kind))
-    .map(([ext]) => `.${ext}`)
-    .join(',');
+const acceptOfKinds = (kinds) => [
+    ...Object.entries(PRODUCTION_FILE_TYPES).filter(([, [kind]]) => kinds.includes(kind)).map(([ext]) => `.${ext}`),
+    ...kinds.map((kind) => MEDIA_WILDCARDS[kind]).filter(Boolean),
+].join(',');
 
 /** Атрибут accept выбора файлов: картинки для баннеров, ролики для роликов, то и
     другое для «Блогеров», «Инстаграма» и «Все файлы». */

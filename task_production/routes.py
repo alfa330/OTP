@@ -742,6 +742,23 @@ def build_production_blueprint(*, db, require_api_key, build_cors_preflight_resp
                                           category=current, from_name=material['name'])
         return _json({'ok': True, 'category': current, 'name': name})
 
+    @route('/library/<material_id>')
+    def library_item(material_id, ctx):
+        """Один файл «Медиатеки» — для ссылки на него (productionLink.js: prod_file).
+
+        Файл из ссылки мог давно уйти со страницы списка, поэтому раздел просит его
+        отдельно. Видит тот же, кто видит «Медиатеку»; удалённый — 404.
+        """
+        _require_library(ctx)
+        _check_uuid(material_id)
+        key = str(uuid.UUID(str(material_id)))
+        with db._get_cursor() as cursor:
+            row = queries.library_materials(cursor, [key]).get(key)
+        if row is None:
+            raise ApiError('Файл не найден — его удалили или он ещё загружается', 404, 'PRODUCTION_MATERIAL_NOT_FOUND')
+        client, bucket = _client_or_none()
+        return _json({'item': _material_out(row, client, bucket, can_delete=_can_manage_library(row, ctx))})
+
     @route('/library/history')
     def library_history(ctx):
         """Кто и когда добавил, перенёс или удалил файл «Медиатеки»."""

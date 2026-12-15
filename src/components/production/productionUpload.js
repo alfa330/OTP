@@ -68,6 +68,7 @@ const emit = () => {
     listeners.forEach((listener) => {
         try { listener(); } catch { /* слушатель не должен ронять очередь */ }
     });
+    syncWakeLock();
 };
 
 const patch = (key, changes) => {
@@ -78,6 +79,40 @@ const patch = (key, changes) => {
 };
 
 const active = () => items.some((item) => ['queued', 'starting', 'uploading', 'verifying', 'waiting'].includes(item.state));
+
+/* Экран не гаснет, пока идёт загрузка (15.12.2026, «чтобы с телефона можно было
+   загружать ролики»). iPhone по умолчанию гасит экран через 30 секунд, и Safari
+   ставит страницу на паузу: ролик на сотни мегабайт с телефона замирал, пока человек
+   не разбудит экран. Screen Wake Lock есть в Safari 16.4+ и Chrome; где его нет —
+   всё как раньше (докачка с точки сервера после возврата). Система сама снимает
+   блокировку, когда вкладка уходит в фон, — вернулись, и загрузка ещё идёт: берём снова. */
+let wakeLock = null;
+let wakeLockPending = false;
+function syncWakeLock() {
+    const nav = typeof navigator !== 'undefined' ? navigator : null;
+    if (!nav?.wakeLock?.request) return;
+    const visible = typeof document === 'undefined' || document.visibilityState === 'visible';
+    if (active() && visible) {
+        if (wakeLock || wakeLockPending) return;
+        wakeLockPending = true;
+        nav.wakeLock.request('screen').then((lock) => {
+            wakeLockPending = false;
+            if (!active()) {
+                lock.release().catch(() => {});
+                return;
+            }
+            wakeLock = lock;
+            lock.addEventListener?.('release', () => { if (wakeLock === lock) wakeLock = null; });
+        }, () => { wakeLockPending = false; });
+        return;
+    }
+    if (wakeLock && !active()) {
+        const lock = wakeLock;
+        wakeLock = null;
+        lock.release().catch(() => {});
+    }
+}
+if (typeof document !== 'undefined') document.addEventListener('visibilitychange', syncWakeLock);
 
 const beforeUnload = (event) => {
     if (!active()) return undefined;

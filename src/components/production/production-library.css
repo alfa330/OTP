@@ -95,3 +95,35 @@
         max-width: none;
     }
 }
+
+/* ── Телефон: категории одной строкой ─────────────────────────────────────
+   Строка выходит к краям экрана (поля раздела 12 px) и листается вбок. Классы
+   свои: оболочка телефона переносит в столбик любой .flex с gap-* и режет
+   overflow у рядов с «-tabs» в имени. */
+.pl-strip {
+    position: relative;
+    display: flex;
+    flex-wrap: nowrap;
+    gap: 8px;
+    overflow-x: auto;
+    margin: 0 -12px;
+    padding: 2px 12px 4px;
+    scrollbar-width: none;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior-x: contain;
+}
+
+.pl-strip::-webkit-scrollbar {
+    display: none;
+}
+
+.pl-chip {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    height: 36px;
+    padding: 0 12px 0 8px;
+    border-radius: 999px;
+    white-space: nowrap;
+}
