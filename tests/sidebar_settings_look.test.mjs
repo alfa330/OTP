@@ -321,31 +321,45 @@ test('правила строк списка не достают до выпад
     );
 });
 
-test('в свёрнутом рельсе шапка — один колокол', () => {
-    /* Решение владельца 09.09.2026: «в завернутом режиме лучше оставить
-       колокол и сделать его в таком же размере как остальные блоки, а при
-       раскрытии уже отображать лого и поиск как есть». Поэтому в рельсе
-       логотип и кнопка поиска гаснут, а колокол становится карточкой ростом
-       со строку раздела. Прячем прозрачностью, а не display: display не
-       анимируется, и всё это должно проявляться плавно. */
+test('в свёрнутом рельсе шапка — лупа и колокол половинками одной карточки', () => {
+    /* Решение владельца 15.12.2026: «показывай лупу в любом виде». С 09.09 в
+       рельсе оставался один колокол, а лупа проявлялась только при наведении —
+       и её не находили. Теперь в рельсе лупа и колокол — две половинки одной
+       карточки ростом со строку раздела (так 09.09 просили колокол: «в таком
+       же размере как остальные блоки»). Логотип в рельсе по-прежнему гаснет —
+       прозрачностью, а не display: display не анимируется. */
     const RAIL = 'body:not(.mobile-shell) .sidebar.collapsed:not(:hover):not(:has(.sidebar-holds-open))';
     const railSearch = rules(styles).find((r) => r.selector === `${RAIL} .sidebar-search-btn`);
-    assert.ok(railSearch, 'кнопка поиска в рельсе не спрятана — там остаётся только колокол');
-    assert.match(railSearch.body, /opacity: 0;/);
-    assert.match(railSearch.body, /visibility: hidden;/);
+    assert.ok(railSearch, 'нет положения кнопки поиска в рельсе');
+    for (const hide of [/opacity: 0;/, /visibility: hidden;/, /display: none/]) {
+        assert.ok(!hide.test(railSearch.body), `кнопка поиска в рельсе снова спрятана (${hide})`);
+    }
+    const railBell = rules(styles).find((r) => r.selector === `${RAIL} .sidebar-bell-slot`);
+    assert.ok(railBell, 'нет положения колокола в рельсе');
+    const box = (rule) => Object.fromEntries(['left', 'top', 'width', 'height'].map((p) => [p, Number(new RegExp(`(?:^|[\\s;])${p}: (\\d+)px`).exec(rule.body)?.[1])]));
+    const search = box(railSearch);
+    const bell = box(railBell);
+    // Карточка раздела: полоса 80 минус поля по 10, рост строки 42.
+    assert.equal(search.left, 10, `лупа в рельсе на ${search.left}px — не по краю карточек`);
+    assert.equal(bell.left, search.left + search.width, 'колокол не примыкает к лупе — карточка разорвана');
+    assert.equal(search.width + bell.width, 60, `половинки вместе ${search.width + bell.width}px — карточка раздела 60`);
+    assert.equal(search.height, 42, `лупа в рельсе ростом ${search.height} — строка раздела 42`);
+    assert.equal(bell.height, 42, `колокол в рельсе ростом ${bell.height} — строка раздела 42`);
+    assert.equal(search.top, bell.top, 'половинки карточки стоят на разной высоте');
+    // Шов — одна линия: правая рамка лупы снята, левую рисует колокол.
+    assert.match(railSearch.body, /border-right-width: 0;/, 'шов между половинками двойной');
+    assert.match(railSearch.body, /border-radius: 11px 0 0 11px;/, 'у лупы скруглены не только внешние углы');
+    const railBellBtn = rules(styles).find((r) => r.selector === `${RAIL} .sidebar-bell-slot > div > button`);
+    assert.ok(railBellBtn && /border-radius: 0 11px 11px 0;/.test(railBellBtn.body), 'у колокола скруглены не только внешние углы');
+
     const railLogo = rules(styles).find((r) => r.selector === `${RAIL} .sidebar-logo-full`);
     assert.ok(railLogo, 'логотип в рельсе не спрятан');
     assert.match(railLogo.body, /opacity: 0;/);
-    for (const rule of [railSearch, railLogo]) {
-        assert.ok(
-            !/display: none/.test(rule.body),
-            `«${rule.selector}» прячет через display — проявиться плавно уже не сможет`,
-        );
-    }
-    // Поиск при этом никуда не делся: он разворачивает панель и закрывается сам.
+    assert.ok(!/display: none/.test(railLogo.body), 'логотип прячется через display — проявиться плавно уже не сможет');
+    // Кнопка в рельсе сама разворачивает панель, свернули — поиск закрылся.
     assert.ok(
         app.includes('if (!showSidebarSearch) setSidebarCollapsed(false);'),
-        'поиск обязан разворачивать сайдбар — в рельсе его кнопки не видно',
+        'поиск обязан разворачивать сайдбар — в рельсе поля нет',
     );
     assert.ok(
         app.includes('if ((sidebarCollapsed || isMobileShell) && showSidebarSearch) handleToggleSidebarSearch();'),
@@ -374,9 +388,9 @@ test('колокол переезжает и меняет размер, а на 
     const railW = Number(/width: (\d+)px/.exec(railSlot.body)[1]);
     const railH = Number(/height: (\d+)px/.exec(railSlot.body)[1]);
     const railLeft = Number(/left: (\d+)px/.exec(railSlot.body)[1]);
-    // Тот же размер, что у строки раздела: полоса 80 минус поля по 10.
-    assert.equal(railLeft, 10, `колокол в рельсе на ${railLeft}px — не по краю карточек`);
-    assert.equal(railW, 60, `колокол в рельсе шириной ${railW} — карточка раздела 60`);
+    /* Правая половинка карточки раздела (левая — лупа): кончается там же,
+       где карточки, — полоса 80 минус поле 10. */
+    assert.equal(railLeft + railW, 70, `колокол в рельсе кончается на ${railLeft + railW}px — карточки кончаются на 70`);
     /* Высота шапки ОДНА на оба состояния: место под логотип держится всегда.
        Иначе при наведении логотип раздвигал шапку и уводил весь список вниз. */
     assert.ok(
@@ -390,14 +404,15 @@ test('колокол переезжает и меняет размер, а на 
     const railTop = Number(/top: (\d+)px/.exec(railSlot.body)[1]);
     assert.equal(railTop * 2 + railH, rowH, `колокол в рельсе стоит не по центру шапки: ${railTop} + ${railH} + ${railTop} ≠ ${rowH}`);
 
-    // Плитка значка: 18 px у развёрнутой панели, 26 в рельсе — как у разделов.
+    /* Значок — 18 px в любом состоянии. Синей плитки в рельсе больше нет:
+       рядом лупа, и синяя половинка перевешивала бы карточку (15.12.2026). */
     const tile = rules(styles).find((r) => r.selector === 'body:not(.mobile-shell) .sidebar-bell-slot > div > button > svg:first-child');
     assert.ok(tile, 'нет правила значка колокола');
     assert.match(tile.body, /width: 18px !important;/);
-    assert.match(tile.body, /transition:[^;]*width 0\.3s/, 'значок меняет размер рывком');
-    const railTile = rules(styles).find((r) => r.selector === `${RAIL} .sidebar-bell-slot > div > button > svg:first-child`);
-    assert.ok(railTile, 'нет плитки колокола в рельсе');
-    assert.match(railTile.body, /width: 26px !important;/);
+    assert.ok(
+        !rules(styles).some((r) => r.selector === `${RAIL} .sidebar-bell-slot > div > button > svg:first-child`),
+        'в рельсе у колокола снова своя плитка — половинки карточки разойдутся видом',
+    );
 
     /* Пока колокол едет, он не принимает клик: курсор идёт к кнопке
        сворачивания у правой кромки, а колокол проезжает мимо этой точки — и
@@ -740,22 +755,78 @@ test('карточка футера не обрезает меню аккаун�
     assert.ok(last && /border-bottom-left-radius/.test(last.body), 'низ карточки футера перестал скругляться');
 });
 
-test('кнопка поиска проявляется мягко и на ходу', () => {
-    /* Раньше она проявлялась на месте, коротким фейдом и с задержкой — то
-       есть выскакивала на готовой панели. Теперь едет из-под колокола и
-       гаснет-проявляется втрое дольше; за кромку узкой панели при этом не
-       выглядывает, потому что стартует слева. */
-    const btn = rules(styles).find((r) => r.selector === 'body:not(.mobile-shell) .sidebar-search-btn');
-    assert.ok(btn, 'нет правила кнопки поиска');
-    const fade = /transition:[^;]*opacity (0\.\d+)s/.exec(btn.body);
-    assert.ok(fade, 'у кнопки поиска нет перехода прозрачности');
-    assert.ok(Number(fade[1]) >= 0.28, `поиск проявляется за ${fade[1]}с — слишком резко`);
-    assert.match(btn.body, /transition:[^;]*left 0\.3s/, 'поиск больше не едет, а появляется на месте');
-    const RAIL = 'body:not(.mobile-shell) .sidebar.collapsed:not(:hover):not(:has(.sidebar-holds-open))';
-    const rail = rules(styles).find((r) => r.selector === `${RAIL} .sidebar-search-btn`);
-    assert.ok(rail, 'нет положения кнопки поиска в рельсе');
-    const left = Number(/left: (\d+)px/.exec(rail.body)?.[1]);
-    assert.equal(left, 10, `поиск стартует с ${left}px — из-под колокола он должен выезжать с 10`);
+test('кнопка поиска едет вместе с колоколом и на ходу не принимает клик', () => {
+    /* Из левой половинки карточки рельса в квадрат слева от колокола — той
+       же парой «место + габариты» и за те же 0,3 с, что колокол и ширина
+       панели: иначе половинки разъезжались бы вразнобой. Высота шапки при
+       этом не меняется (её держит логотип), поэтому список не прыгает. */
+    const btn = rules(styles).find((r) => r.selector === 'body:not(.mobile-shell) .sidebar-search-btn' && /position: absolute;/.test(r.body));
+    assert.ok(btn, 'нет правила места кнопки поиска');
+    for (const prop of ['left 0.3s ease', 'top 0.3s ease', 'width 0.3s ease', 'height 0.3s ease', 'border-radius 0.3s ease']) {
+        assert.ok(btn.body.includes(prop), `в переезде лупы потерялось «${prop}»`);
+    }
+    assert.ok(!/right:/.test(btn.body), 'лупа задана и слева, и справа — анимация размера сорвётся');
+    const left = Number(/left: (\d+)px/.exec(btn.body)?.[1]);
+    const slot = rules(styles).find((r) => r.selector === 'body:not(.mobile-shell) .sidebar-bell-slot');
+    const bellLeft = Number(/left: (\d+)px/.exec(slot.body)?.[1]);
+    assert.ok(left + 30 < bellLeft, `у развёрнутой панели лупа (${left}) налезает на колокол (${bellLeft})`);
+    /* Лупа проезжает мимо кнопки сворачивания тем же путём, что колокол, —
+       и пауза на клик у неё та же. */
+    const arm = rules(styles).find((r) => /\.sidebar\.collapsed:hover \.sidebar-search-btn/.test(r.selector));
+    assert.ok(arm && /animation: otp-bell-arm 0\.35s step-end;/.test(arm.body), 'лупа принимает клик на ходу');
+    assert.ok(
+        /\.sidebar\.collapsed:has\(\.sidebar-holds-open\) \.sidebar-search-btn/.test(arm.selector),
+        'пауза лупы не срабатывает, когда панель держит открытой выпадашка',
+    );
+});
+
+test('на телефоне поиск — полем над разделами в шторке', () => {
+    /* Решение владельца 15.12.2026 «показывай лупу в любом виде»: в
+       телефонном виде поиска не было вовсе. Шапка шторки занята профилем,
+       поэтому поиск — полем над списком, как в настройках телефона. */
+    const at = app.indexOf('<label className="mobile-sheet-search">');
+    assert.ok(at > 0, 'в шторке нет поля поиска');
+    assert.ok(
+        app.slice(at - 120, at).includes('{isMobileShell && ('),
+        'поле поиска шторки не заперто в телефонную оболочку — оно встанет и в настольное меню',
+    );
+    const field = app.slice(at, app.indexOf('</label>', at));
+    assert.ok(field.includes('<FaIcon className="fas fa-search"></FaIcon>'), 'у поля шторки нет лупы');
+    // Неуправляемое, как настольное: запрос — в ref, иначе дерево меню
+    // пересобиралось бы на каждую букву.
+    assert.ok(field.includes('ref={sidebarSheetSearchInputRef}'), 'поле шторки без ссылки');
+    assert.ok(field.includes('defaultValue=""'), 'поле шторки стало управляемым');
+    assert.ok(field.includes('onInput={handleSidebarSearchInput}'), 'ввод в шторке не доходит до фильтра');
+    // Над разделами: до селектора отдела и до самого списка.
+    assert.ok(at < app.indexOf('className="sidebar-dept-filter mb-2 relative"'), 'поле шторки стоит ниже селектора отдела');
+    assert.ok(at < app.indexOf('<ul ref={sidebarMenuScrollRef}'), 'поле шторки стоит ниже списка разделов');
+    // Закрыли шторку или окно стало шире — запрос сброшен.
+    assert.ok(
+        app.includes('if (isMobileShell && mobileMenuOpen) return;'),
+        'запрос шторки не сбрасывается при её закрытии',
+    );
+    assert.ok(
+        app.includes('}, [isMobileShell, mobileMenuOpen, showSidebarSearch, paintSidebarMenu]);'),
+        'сброс запроса шторки не следит за её открытием и за сменой оболочки',
+    );
+
+    const rule = rules(shell).find((r) => r.selector === 'body.mobile-shell .mobile-sheet-search input');
+    assert.ok(rule, 'нет вида поля шторки');
+    const size = Number(/font-size: (\d+)px;/.exec(rule.body)?.[1]);
+    assert.ok(size >= 16, `шрифт поля ${size}px — Safari на iPhone приблизит страницу на фокусе`);
+    /* Поиск гасит строки, и скругления по строению списка врут — у телефона
+       они обязаны считаться и по видимым строкам (классы прохода). */
+    assert.ok(
+        rules(shell).some((r) => r.selector.includes('body.mobile-shell .sidebar-menu-scroll > li.sidebar-run-first > button') && /border-top-left-radius/.test(r.body)),
+        'на телефоне нет скругления первой видимой строки блока',
+    );
+    assert.ok(
+        rules(shell).some((r) => r.selector.includes('body.mobile-shell .sidebar-menu-scroll > li.sidebar-run-last > button') && /border-bottom-left-radius/.test(r.body)),
+        'на телефоне нет скругления последней видимой строки блока',
+    );
+    const empty = rules(shell).find((r) => r.selector === 'body.mobile-shell .sidebar-menu-empty');
+    assert.ok(empty, 'на телефоне «Ничего не нашлось» без вида');
+    assert.ok(!/display:/.test(empty.body), 'display у «Ничего не нашлось» перебьёт атрибут hidden — строка будет видна всегда');
 });
 
 test('счётчик уведомлений не уходит под кнопку сворачивания', () => {

@@ -39,6 +39,8 @@
     --sheet-bar: rgba(242, 242, 247, 0.72);
     --sheet-gutter: 14px;
     --sheet-radius: 16px;
+    /* Заливка поля поиска — системная серая плашка поверх полотна. */
+    --sheet-search-fill: rgba(118, 118, 128, 0.12);
 }
 
 /* ── Жесты страницы ────────────────────────────────────────────────────── */
@@ -616,6 +618,77 @@ body.mobile-shell .sidebar-menu-scroll > hr {
     height: 22px;
     margin: 0;
     opacity: 1;
+}
+
+/* ── Поиск по разделам ─────────────────────────────────────────────────────
+ *
+ * Поле над списком, как в настройках телефона: серая плашка во всю колонку,
+ * лупа слева (решение владельца 15.12.2026 — лупа видна в любом виде).
+ * Шрифт 17 px: мельче 16 Safari на iPhone приближает страницу на фокусе. */
+body.mobile-shell .mobile-sheet-search {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    height: 38px;
+    margin: 0 var(--sheet-gutter) 16px;
+    padding: 0 10px;
+    border-radius: 11px;
+    background: var(--sheet-search-fill);
+    color: var(--sheet-muted);
+    cursor: text;
+}
+
+body.mobile-shell .mobile-sheet-search > svg {
+    flex: none;
+    width: 17px !important;
+    height: 17px !important;
+}
+
+body.mobile-shell .mobile-sheet-search input {
+    flex: 1;
+    min-width: 0;
+    height: 100%;
+    padding: 0;
+    border: 0;
+    outline: none;
+    background: transparent;
+    color: var(--sheet-text);
+    font-size: 17px;
+}
+
+body.mobile-shell .mobile-sheet-search input::placeholder {
+    color: var(--sheet-muted);
+}
+
+/* Поиск гасит строки (display: none), и скругления по строению списка —
+   `hr + li`, `li:has(+ hr)` — начинают врать: угол достаётся спрятанной
+   строке, а видимая остаётся прямой, и у первой видимой строки блока сверху
+   висит волосяная линия. Классы run-first/last ставит проход paintSidebarMenu
+   по ВИДИМЫМ строкам; без запроса они совпадают со строением, так что вид
+   списка без поиска не меняется. */
+body.mobile-shell .sidebar-menu-scroll > li.sidebar-run-first > button,
+body.mobile-shell .sidebar-menu-scroll > li.sidebar-run-first > div > button {
+    border-top-left-radius: var(--sheet-radius);
+    border-top-right-radius: var(--sheet-radius);
+}
+
+body.mobile-shell .sidebar-menu-scroll > li.sidebar-run-last > button,
+body.mobile-shell .sidebar-menu-scroll > li.sidebar-run-last > div > button {
+    border-bottom-left-radius: var(--sheet-radius);
+    border-bottom-right-radius: var(--sheet-radius);
+}
+
+body.mobile-shell .sidebar-menu-scroll > li.sidebar-run-first::before {
+    display: none;
+}
+
+/* «Ничего не нашлось» — подписью под полем, а не карточкой. display не
+   задаём: строку прячет атрибут hidden, и любое display его бы перебило. */
+body.mobile-shell .sidebar-menu-empty {
+    margin: 4px var(--sheet-gutter) 0;
+    color: var(--sheet-muted);
+    font-size: 15px;
+    text-align: center;
 }
 
 /* Открытый раздел. Синей заливки на всю строку в списках настроек не бывает —
@@ -2865,6 +2938,7 @@ html[data-otp-theme="dark"] {
     --sheet-chevron: rgba(235, 235, 245, 0.35);
     --sheet-glass: rgba(28, 28, 30, 0.94);
     --sheet-bar: rgba(0, 0, 0, 0.7);
+    --sheet-search-fill: rgba(118, 118, 128, 0.24);
 }
 
 html[data-otp-theme="dark"] .mtb-item.is-active .mtb-item__icon {

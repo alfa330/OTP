@@ -47287,6 +47287,10 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                45 пунктов в четырёх ветвях, специально завёрнутые в useMemo. */
             const [showSidebarSearch, setShowSidebarSearch] = useState(false);
             const sidebarSearchInputRef = useRef(null);
+            /* Поле поиска в шторке телефона — своё: настольное живёт в шапке и
+               открывается кнопкой, телефонное стоит над разделами всегда. Запрос
+               у них общий (sidebarSearchQueryRef), фильтр — тот же проход. */
+            const sidebarSheetSearchInputRef = useRef(null);
             const sidebarSearchQueryRef = useRef('');
             const sidebarMenuEmptyRef = useRef(null);
             const [employeesDropdownPos, setEmployeesDropdownPos] = useState({ top: 0, left: 0 });
@@ -48734,6 +48738,21 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
             useEffect(() => {
                 if ((sidebarCollapsed || isMobileShell) && showSidebarSearch) handleToggleSidebarSearch();
             }, [sidebarCollapsed, isMobileShell, showSidebarSearch, handleToggleSidebarSearch]);
+
+            /* Поле в шторке телефона живёт, пока шторка открыта: закрыли её
+               (перешли в раздел, смахнули) или окно расширилось до компьютера —
+               запрос сбрасывается. Иначе следующая шторка открылась бы с
+               отфильтрованным списком, а на компьютере фильтр остался бы без
+               поля. Открытую настольную строку не трогаем: у неё свой сброс. */
+            useEffect(() => {
+                if (isMobileShell && mobileMenuOpen) return;
+                if (showSidebarSearch) return;
+                const sheetInput = sidebarSheetSearchInputRef.current;
+                if (sheetInput && sheetInput.value) sheetInput.value = '';
+                if (!sidebarSearchQueryRef.current) return;
+                sidebarSearchQueryRef.current = '';
+                paintSidebarMenu();
+            }, [isMobileShell, mobileMenuOpen, showSidebarSearch, paintSidebarMenu]);
 
             /* «Изменить меню» (личная раскладка, components/sidebar). Правят в
                развёрнутой панели: в рельсе подписей нет, и таскать пришлось бы
@@ -57882,9 +57901,13 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                     </button>
                                   </span>
                                 </h1>
-                                {/* Поиск по разделам. Только на компьютере: на
-                                    телефоне разделы открывает нижний бар, а список
-                                    в шторке и без поиска обозрим. */}
+                                {/* Поиск по разделам — лупа видна в любом виде
+                                    (решение владельца 15.12.2026: в свёрнутом меню
+                                    её не находили). На компьютере это кнопка шапки:
+                                    в рельсе — левая половинка карточки с колоколом,
+                                    у развёрнутой панели — квадрат слева от него.
+                                    На телефоне шапки нет — там поле над разделами
+                                    в шторке (ниже, у селектора отдела). */}
                                 {!isMobileShell && (
                                     <button
                                         type="button"
@@ -58084,6 +58107,29 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                             </div>
                                         )}
                                     </div>
+                                )}
+                                {/* Поиск по разделам на телефоне — полем над списком,
+                                    как в настройках телефона: шапка шторки занята
+                                    профилем, а лупа должна быть видна в любом виде.
+                                    Поле неуправляемое, как настольное: запрос — в
+                                    sidebarSearchQueryRef, фильтрует paintSidebarMenu,
+                                    сбрасывается вместе с закрытием шторки. «Найти» на
+                                    клавиатуре прячет её — список уже отфильтрован. */}
+                                {isMobileShell && (
+                                    <label className="mobile-sheet-search">
+                                        <FaIcon className="fas fa-search"></FaIcon>
+                                        <input
+                                            ref={sidebarSheetSearchInputRef}
+                                            type="text"
+                                            defaultValue=""
+                                            placeholder="Поиск по разделам"
+                                            aria-label="Поиск по разделам"
+                                            enterKeyHint="search"
+                                            autoComplete="off"
+                                            onInput={handleSidebarSearchInput}
+                                            onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur(); }}
+                                        />
+                                    </label>
                                 )}
                                 {/* Селектор отдела — только у админов и супер-админов:
                                     у них в меню разделы всех семи отделов сразу, и
