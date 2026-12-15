@@ -17,7 +17,8 @@ Blueprint собирается фабрикой и получает зависи
 и её ответом как есть, и нашими отказами (rules.ICORE_ERROR_CODES): экран окна разбирает
 всё одним кодом. Ручки списка доступа — обычным видом портала: {"error": "...", "code": "..."}.
 
-ОПЕРАТОР — ТОЛЬКО ИЗ СЕССИИ. /window читает из тела scope, phones и theme; id, ФИО и
+ОПЕРАТОР — ТОЛЬКО ИЗ СЕССИИ. /window читает из тела scope, phones (или conversation — чат по
+ссылке из уведомления, номер водителя сервер находит сам) и theme; id, ФИО и
 почту сервер берёт сам (rules.clean_window_request). За человека вне списка доступа
 запрос к Syntony не уходит: первый же запрос записал бы его у Syntony оператором.
 
@@ -182,7 +183,16 @@ def build_syntony_window_blueprint(*, db, require_api_key, build_cors_preflight_
         if access.requires_qr(ctx) and not sensitive_access_granted(user_id):
             return _window_error(rules.CODE_QR_REQUIRED,
                                  'Окно Syntony открывается после подтверждения QR-кода старшим.', 403)
-        window, error = rules.clean_window_request(request.get_json(silent=True))
+        payload = request.get_json(silent=True)
+        conversation = rules.linked_conversation(payload)
+        if conversation:
+            with db._get_cursor() as cursor:
+                phones = rules.clean_phones(store.conversation_phones(cursor, conversation))
+            if not phones:
+                return _window_error(rules.CODE_CHAT_NOT_FOUND,
+                                     'Этого чата у нас уже нет: переписка хранится 30 дней.', 404)
+            payload = dict(payload, phones=phones)
+        window, error = rules.clean_window_request(payload)
         if error:
             return jsonify(error), 400
         # Окна разделов — по правилу разделов (access.can_open_chats / can_open_leads, 08.12.2026):

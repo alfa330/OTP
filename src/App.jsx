@@ -3772,6 +3772,8 @@ const buildAppViewUrl = (nextView) => {
         if (nextView !== 'db_monitor') ['db_tab', 'db_period'].forEach((name) => url.searchParams.delete(name));
         /* И метка фото «Дресс-кода» (dc_check=… — ссылка из Telegram на вкладку в «Отметках»). */
         if (nextView !== 'group_late_bot') url.searchParams.delete('dc_check');
+        /* И чат Syntony по ссылке из уведомления (syntony_chat=…, components/syntony/syntonyRules.js). */
+        if (nextView !== 'syntony_chats') url.searchParams.delete('syntony_chat');
         /* И вкладка «Кадров» (hr_tab=…, HrOfficeView). Своя метка, а не «tab»: «tab» — вкладка вики,
            и её снятие выше стирало вкладку «Кадров» при каждой загрузке страницы. */
         if (nextView !== 'hr_office') url.searchParams.delete('hr_tab');
@@ -3869,6 +3871,8 @@ const syncAppViewWithUrl = (nextView) => {
         if (nextView !== 'db_monitor') ['db_tab', 'db_period'].forEach((name) => url.searchParams.delete(name));
         /* И метка фото «Дресс-кода» (dc_check=… — ссылка из Telegram на вкладку в «Отметках»). */
         if (nextView !== 'group_late_bot') url.searchParams.delete('dc_check');
+        /* И чат Syntony по ссылке из уведомления (syntony_chat=…, components/syntony/syntonyRules.js). */
+        if (nextView !== 'syntony_chats') url.searchParams.delete('syntony_chat');
         /* И вкладка «Кадров» (hr_tab=…, HrOfficeView). Своя метка, а не «tab»: «tab» — вкладка вики,
            и её снятие выше стирало вкладку «Кадров» при каждой загрузке страницы. */
         if (nextView !== 'hr_office') url.searchParams.delete('hr_tab');

@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from syntony_alerts import history, phrases, report, rules, schema, service, store  # noqa: E402
+from syntony_alerts import history, judge, phrases, report, rules, schema, service, store  # noqa: E402
 from syntony_chats import routes, rules as chat_rules, store as chat_store, sync  # noqa: E402
 from test_syntony_alerts import ASKS_TO_REGISTER, INDIRECT, N, Post, token  # noqa: E402,F401
 from test_syntony_chats import SECRET, body_of, signed  # noqa: E402
@@ -77,9 +77,9 @@ class Net:
             for kind in set(rules.KINDS) - set(kinds or rules.KINDS):
                 store.toggle_kind(cur, chat_id, kind)
 
-    def work(self, *answers, recognize=lambda message_id: None, chores=None):
+    def work(self, *answers, recognize=lambda message_id: None, chores=None, check=lambda *args, **kwargs: None):
         post = Post(*answers)
-        service.run_once(self.db, chores=chores, post=post, recognize=recognize)
+        service.run_once(self.db, chores=chores, post=post, recognize=recognize, check=check)
         return post.sent
 
     def rows(self, sql='SELECT kind, detail, topic, state FROM syntony_ai_alerts ORDER BY id', *params):
@@ -122,7 +122,8 @@ def test_refusal_goes_to_the_bound_group_at_once(net):
     assert text.startswith('<b>ИИ отказался регистрировать</b> — отправил звонить по номеру\nРегистрация · Ноль такси')
     assert 'Водитель: +7 700 555 02 02, Тестовый Водитель' in text
     assert 'Писал: «Хочу зарегистрировать»' in text and 'Ответ ИИ: «Регистрацию в этом чате' in text
-    assert '<a href="https://app.syntony.kz/ru/chats/c-1">Открыть чат в Syntony</a>' in text
+    assert '<a href="https://icorehub.kz/?view=syntony_chats&amp;syntony_chat=c-1">Открыть чат</a>' in text
+    assert '<a href="https://app.syntony.kz/ru/chats/c-1">В самой Syntony</a> — выберите там парк «Ноль такси»' in text
     assert net.work() == [], 'второй раз не шлём'
 
 
@@ -278,6 +279,70 @@ def test_api_sync_reports_the_same_way_as_the_webhook(net):
     sync.write_messages(net.db, [message], ago())
     sync.write_messages(net.db, [message], ago())
     assert len(net.work()) == 1
+
+
+# ── Второе мнение модели ──────────────────────────────────────────────────────
+
+class Judge:
+    """Модель: отвечает по словам ответа ИИ и помнит, о чём спрашивали."""
+
+    def __init__(self, **verdicts):
+        self.verdicts, self.asked = verdicts, []
+
+    def __call__(self, ai_text, messages, *, phone='', client_text=''):
+        self.asked.append((ai_text, [item['text'] for item in messages], phone, client_text))
+        return next((verdict for word, verdict in self.verdicts.items() if word in ai_text.lower()), None)
+
+
+def checks(net):
+    return net.rows("SELECT conversation_id, state, check_refused, check_why, checked_at IS NOT NULL FROM syntony_ai_alerts "
+                    "ORDER BY conversation_id")
+
+
+def test_refusal_goes_out_only_after_the_second_opinion(net):
+    """Владелец 15.12.2026: «именно моменты с отказами нужно перепроверять с помощью ИИ»."""
+    net.bind()
+    opinion = Judge(позвоните=judge.Verdict(True, 'отправил звонить'), жүргізілмейді=judge.Verdict(False, 'это о другом'))
+    net.hook('c-no', 'contact', 'Здравствуйте', ago(seconds=40))
+    net.hook('c-no', 'ai', 'Бұл чатта тіркеу жүргізілмейді.')
+    net.hook('c-yes', 'contact', 'Хочу зарегистрироваться', ago(seconds=40))
+    net.hook('c-yes', 'ai', REDIRECT)
+    net.hook('c-hand', 'contact', 'Хочу зарегистрироваться', ago(seconds=40))
+    net.hook('c-hand', 'ai', TO_MANAGER)
+    sent = net.work(check=opinion)
+    assert sorted(cid for cid in ('c-no', 'c-yes', 'c-hand') for item in sent if cid in item['text']) == ['c-hand', 'c-yes']
+    assert checks(net) == [('c-hand', 'alert', None, None, False), ('c-no', 'skipped', False, 'это о другом', True),
+                           ('c-yes', 'alert', True, 'отправил звонить', True)]
+    assert len(opinion.asked) == 2, 'передачу оператору модель не проверяет'
+    assert (REDIRECT, ['Хочу зарегистрироваться', REDIRECT], PHONE, 'Хочу зарегистрироваться') in opinion.asked
+
+
+def test_silent_judge_never_hides_a_refusal_and_a_repeat_is_not_paid_for(net):
+    net.bind()
+    opinion = Judge()
+    for _ in range(3):
+        net.hook('c-1', 'ai', REDIRECT)
+    assert len(net.work(check=opinion)) == 1 and len(opinion.asked) == 1
+    assert net.rows('SELECT state, check_refused FROM syntony_ai_alerts ORDER BY id') == [
+        ('alert', None), ('repeat', None), ('repeat', None)]
+
+
+def test_false_refusal_does_not_swallow_the_real_one_after_it(net):
+    net.bind()
+    opinion = Judge(позвоните=judge.Verdict(True, 'x'), жүргізілмейді=judge.Verdict(False, 'y'))
+    net.hook('c-1', 'ai', 'Бұл чатта тіркеу жүргізілмейді.', ago(seconds=30))
+    net.hook('c-1', 'ai', REDIRECT, ago(seconds=10))
+    assert len(net.work(check=opinion)) == 1
+    assert net.rows('SELECT state FROM syntony_ai_alerts ORDER BY id') == [('skipped',), ('alert',)]
+
+
+def test_table_made_before_the_second_opinion_gets_its_columns(net):
+    with net.db._get_cursor() as cur:
+        cur.execute('ALTER TABLE syntony_ai_alerts DROP COLUMN checked_at, DROP COLUMN check_refused, DROP COLUMN check_why')
+        schema.init_syntony_alerts_schema(cur)
+    net.hook('c-1', 'ai', REDIRECT)
+    net.work(check=Judge(позвоните=judge.Verdict(True, 'x')))
+    assert checks(net) == [('c-1', 'alert', True, 'x', True)]
 
 
 # ── Молчание ИИ ───────────────────────────────────────────────────────────────
@@ -681,6 +746,42 @@ def test_saved_refusal_that_was_only_a_question_leaves_the_table(past, monkeypat
         ('c-both', 'handoff', 'm-handoff'), ('c-both', 'refusal', 'm-refused')]
     assert 'c-indirect' in {row[0] for row in left} and 'c-wait' not in {row[0] for row in left}
     assert [row[1] for row in left if row[0] == 'c-moved'] == ['handoff']
+
+
+def test_saved_refusals_are_verified_one_by_one(past):
+    """Прошлые отказы и те, на которых модель промолчала: свежие первыми, снятый уступает место
+    настоящему, который числился его повтором."""
+    chat_store.set_listener(None)
+    past.hook('c-two', 'ai', 'Бұл чатта тіркеу жүргізілмейді.', ago(days=1, hours=3), mid='m-false')
+    past.hook('c-two', 'ai', REDIRECT, ago(days=1), mid='m-real')
+    past.hook('c-dumb', 'ai', 'Онлайн такую регистрацию не делают.', ago(hours=20))
+    chat_store.set_listener(service.capture)
+    _fill(past)
+    opinion = Judge(позвоните=judge.Verdict(True, 'да'), жүргізілмейді=judge.Verdict(False, 'нет'))
+    verify = lambda: history.verify_next(past.db, check=opinion)  # noqa: E731
+    assert verify() is None, 'модель не ответила — случай остаётся'
+    assert verify() == judge.Verdict(False, 'нет') and verify() == judge.Verdict(True, 'да')
+    while verify() is not False:
+        pass
+    table = [(item['conversation_id'], item['message_id']) for item in _table(past) if item['kind'] == 'refusal']
+    assert [row for row in table if row[0] == 'c-two'] == [('c-two', 'm-real')]
+    assert {'c-dumb', 'c-old', 'c-late'} <= {row[0] for row in table}
+    # Модель видит переписку до ответа: «Понял, позвоню» и ответ сотрудника были уже после отказа.
+    seen = next(texts for text, texts, _, _ in opinion.asked if text == REDIRECT and 'Хочу зарегистрироваться' in texts)
+    assert seen == ['Хочу зарегистрироваться', REDIRECT]
+    asked = len(opinion.asked)
+    assert verify() is False and len(opinion.asked) == asked, 'проверенное второй раз не оплачиваем'
+    with past.db._get_cursor() as cur:
+        cur.execute("UPDATE syntony_ai_alerts SET checked_at = now() - interval '2 hours'")
+    assert verify() is None and len(opinion.asked) == asked + 1, 'через час спросим ещё раз — но только молчавшую'
+    assert verify() is False
+
+
+def test_verification_is_off_without_a_key(past, monkeypatch):
+    _fill(past)
+    monkeypatch.setattr(judge, 'is_configured', lambda: False)
+    assert history.verify_next(past.db) is False
+    assert past.rows('SELECT count(*) FROM syntony_ai_alerts WHERE checked_at IS NOT NULL') == [(0,)]
 
 
 def test_recheck_trusts_the_saved_words_when_the_chat_is_already_trimmed(past, monkeypatch):

@@ -7,8 +7,9 @@ import { DEFAULT_CHAT_THEME, chatThemeStyle, useChatTheme, usePortalDark, useThe
 import { useChatWallpaper } from '../wazzup/chatWallpaper';
 import { ShiftStatusButton } from '../wazzup/ShiftStatusMenu';
 import SyntonyAccessSheet from './SyntonyAccessSheet';
+import SyntonyDriverWindow from './SyntonyDriverWindow';
 import SyntonyWindow from './SyntonyWindow';
-import { SCOPE_INBOX, SCOPE_PHONE, SECTIONS } from './syntonyRules';
+import { SCOPE_INBOX, SCOPE_PHONE, SECTIONS, forgetLinkedChat, readLinkedChat } from './syntonyRules';
 import { directionLabel, onShift, shiftView } from './inboxRules';
 import './syntony.css';
 
@@ -430,6 +431,11 @@ const SyntonyView = ({
     const openWindow = useCallback((sheet) => {
         setWindowSheet({ ...sheet, key: `${Date.now()}` });
     }, []);
+    /* Чат по ссылке из уведомления об отказе ИИ (?view=syntony_chats&syntony_chat=…): переписка водителя
+       листом поверх раздела, в каком бы парке сети она ни шла. Адрес чистим сразу — обновление
+       страницы не должно открывать её снова. */
+    const [linkedChat, setLinkedChat] = useState(() => readLinkedChat());
+    useEffect(() => { forgetLinkedChat(); }, []);
     const reloaders = useRef({});
     const registerReload = useCallback((key, reload) => {
         reloaders.current[key] = reload;
@@ -494,6 +500,16 @@ const SyntonyView = ({
                         />
                     )}
                 </IosModal>
+            )}
+            {canWindow && (
+                <SyntonyDriverWindow
+                    open={Boolean(linkedChat)}
+                    onClose={() => setLinkedChat('')}
+                    conversation={linkedChat}
+                    manager={canManage}
+                    apiBaseUrl={apiBaseUrl}
+                    withAccessTokenHeader={withAccessTokenHeader}
+                />
             )}
             {canManage && (
                 <SyntonyAccessSheet

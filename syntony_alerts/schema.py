@@ -9,6 +9,8 @@ SAVEPOINT'ом: не развернулась — вебхук чатов пиш
   «handoff:<диалог>:<когда передал>», «silent:<диалог>:<последнее сообщение водителя>»).
   state: new — ещё не разобран; alert — случай; repeat — тот же чат и вид раньше 12 часов;
   skipped — не про регистрацию; error — не разобрался за пять попыток.
+  checked_at, check_refused, check_why — второе мнение модели об отказе (judge.py): когда спросили,
+  подтвердила ли и почему; check_refused пусто — не проверен или модель не ответила.
 * **syntony_ai_alert_chats** — группы Telegram, которые привязал супер-админ командой бота, и
   какие виды случаев им слать.
 * **syntony_ai_alert_deliveries** — отправка случая в группу: повторяется, пока Telegram не
@@ -44,7 +46,10 @@ _STATEMENTS = [
         repeats          INTEGER NOT NULL DEFAULT 0,
         human_reply_at   TIMESTAMPTZ,
         human_name       TEXT,
-        created_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+        created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+        checked_at       TIMESTAMPTZ,
+        check_refused    BOOLEAN,
+        check_why        TEXT
     )
     """,
     # Очередь — единицы строк, поэтому индекс только по ней.
@@ -82,7 +87,17 @@ _STATEMENTS = [
 ]
 
 
+# Колонки, которых в первой версии таблицы (15.12.2026, днём) не было.
+_ADDED = (('checked_at', 'TIMESTAMPTZ'), ('check_refused', 'BOOLEAN'), ('check_why', 'TEXT'))
+
+
 def init_syntony_alerts_schema(cursor):
     """Разворачивает схему. Курсор из _init_db, транзакцией правит вызывающий."""
     for statement in _STATEMENTS:
         cursor.execute(statement)
+    # ALTER берёт замок таблицы, даже когда добавлять нечего, поэтому сначала смотрим.
+    cursor.execute("SELECT attname FROM pg_attribute WHERE attrelid = 'syntony_ai_alerts'::regclass AND attnum > 0")
+    present = {row[0] for row in cursor.fetchall()}
+    for name, kind in _ADDED:
+        if name not in present:
+            cursor.execute('ALTER TABLE syntony_ai_alerts ADD COLUMN IF NOT EXISTS %s %s' % (name, kind))

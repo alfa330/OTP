@@ -472,3 +472,15 @@ def test_context_knows_department_and_chat_manager_direction(db):
     assert (anna['department_code'], anna['direction_model']) == ('szov', 'operator')
     assert access.can_open_chats(anna) and not access.can_open_leads(anna)
     assert sv['direction_model'] == '' and sv['department_code'] == 'op'
+
+
+def test_driver_numbers_of_a_chat_from_a_notification(db):
+    """Номер чата → номера водителя: у OLX внешний id — не телефон, чужого чата нет."""
+    with db._get_cursor() as cur:
+        cur.execute('CREATE TABLE syntony_chat_conversations (id text PRIMARY KEY, channel_type text, contact_phone text, '
+                    'contact_external_id text)')
+        cur.execute("INSERT INTO syntony_chat_conversations VALUES ('c-wa', 'whatsapp', NULL, '77005550202'), "
+                    "('c-both', 'whatsapp', '77005550202', '77005550202'), ('c-olx', 'olx', NULL, '1234567890')")
+        assert queries.conversation_phones(cur, 'c-wa') == ['77005550202']
+        assert rules.clean_phones(queries.conversation_phones(cur, 'c-both')) == ['77005550202']
+        assert queries.conversation_phones(cur, 'c-olx') == [] == queries.conversation_phones(cur, 'c-none')

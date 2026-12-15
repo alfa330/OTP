@@ -62,6 +62,15 @@ class WindowRequestRulesTests(unittest.TestCase):
             self.assertIsNone(window)
             self.assertEqual(rules.error_code(error), 'invalid_request')
 
+    def test_chat_from_a_link_is_named_by_its_id(self):
+        chat = 'c3d9a1e7-0000-4000-8000-000000000001'
+        self.assertEqual(rules.linked_conversation({'scope': 'phone', 'conversation': chat}), chat)
+        for payload in (None, [], {'scope': 'inbox', 'conversation': chat}, {'conversation': chat},
+                        {'scope': 'phone', 'phones': ['+77010190219'], 'conversation': chat},
+                        {'scope': 'phone', 'conversation': 'a b'}, {'scope': 'phone', 'conversation': 'x' * 65},
+                        {'scope': 'phone', 'conversation': ['c']}, {'scope': 'phone', 'conversation': None}):
+            self.assertEqual(rules.linked_conversation(payload), '', payload)
+
     def test_numbers_are_not_sent_with_chats_and_leads(self):
         window, _ = rules.clean_window_request({'scope': 'inbox', 'phones': ['+77010190219']})
         self.assertEqual(window['phones'], [])
@@ -306,6 +315,10 @@ class FakeStore:
         }
         self.access = {}
         self.journal = []
+        self.chats = {'c-driver': ['77010190219', '77010190219'], 'c-olx': []}
+
+    def conversation_phones(self, cursor, conversation_id):
+        return self.chats.get(conversation_id, [])
 
     def add(self, user_id, email='', link_state='unknown'):
         self.access[user_id] = {'email': email, 'link_state': link_state, 'granted_by': SUPER}
@@ -458,6 +471,21 @@ class WindowRouteTests(unittest.TestCase):
         self.assertEqual((sent['partnerUserId'], sent['partnerUserEmail']), (str(SV), 'sv@icore.kz'))
         self.assertNotIn('canWrite', sent)
         self.assertNotIn('user_id', sent)
+
+    def test_chat_from_a_notification_opens_by_the_number_the_server_finds(self):
+        """В ссылке уведомления — номер чата; телефон водителя страница не знает и не шлёт."""
+        portal = Portal()
+        portal.store.add(SV, 'sv@icore.kz')
+        response = portal.as_user(SV).window({'scope': 'phone', 'conversation': 'c-driver'})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual((portal.asked[0]['scope'], portal.asked[0]['phones']), ('phone', ['77010190219']))
+        self.assertNotIn('conversation', portal.asked[0])
+        for gone in ('c-olx', 'c-unknown'):
+            response = portal.window({'scope': 'phone', 'conversation': gone})
+            self.assertEqual(response.status_code, 404)
+            self.assertEqual(rules.error_code(response.get_json()), rules.CODE_CHAT_NOT_FOUND)
+        self.assertEqual(len(portal.asked), 1)
+        self.assertEqual(portal.as_user(ADMIN).window({'scope': 'phone', 'conversation': 'c-driver'}).status_code, 403)
 
     def test_nobody_outside_the_list_reaches_syntony_super_admin_included(self):
         portal = Portal()

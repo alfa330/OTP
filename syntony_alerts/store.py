@@ -12,7 +12,7 @@ from syntony_chats.sync import MARK_CONVERSATIONS
 
 from . import rules
 
-ALERT_LEASE = '90 seconds'       # расшифровка голосового — до минуты
+ALERT_LEASE = '3 minutes'        # расшифровка голосового — до минуты, проверка отказа — ещё до минуты
 DELIVERY_LEASE = '2 minutes'
 MAX_DECIDE_ATTEMPTS = 5
 CONTEXT_LIMIT = 80               # сообщений переписки до случая
@@ -68,6 +68,23 @@ def get_alert(cursor, alert_id):
 
 def set_state(cursor, alert_id, state):
     cursor.execute('UPDATE syntony_ai_alerts SET state = %s, lease_until = NULL WHERE id = %s', (state, alert_id))
+
+
+def save_check(cursor, alert_id, verdict):
+    """Что сказала модель об отказе (judge.Verdict); None — не ответила: спросим ещё раз позже."""
+    cursor.execute('UPDATE syntony_ai_alerts SET checked_at = now(), check_refused = %s, check_why = %s WHERE id = %s',
+                   (verdict.refused, verdict.why or None, alert_id) if verdict is not None else (None, None, alert_id))
+
+
+def next_unchecked(cursor, since):
+    """Отказ из таблицы, которого модель ещё не видела, — свежие первыми. Не ответила — через час снова."""
+    cursor.execute("""
+        SELECT {columns} FROM syntony_ai_alerts
+         WHERE state = 'alert' AND kind = %s AND check_refused IS NULL AND event_at >= %s
+           AND (checked_at IS NULL OR checked_at < now() - interval '1 hour')
+         ORDER BY event_at DESC LIMIT 1
+    """.format(columns=', '.join(_ALERT_COLUMNS)), (rules.KIND_REFUSAL, since))
+    return _row(_ALERT_COLUMNS, cursor.fetchone())
 
 
 def lock_conversation(cursor, conversation_id):
