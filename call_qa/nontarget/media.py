@@ -21,13 +21,11 @@ qa_nt_calls.audio_job_id.
 
 from __future__ import annotations
 
-import logging
 import os
 import tempfile
 
 from call_qa import speaker_roles
-
-logger = logging.getLogger(__name__)
+from common import call_records
 
 MAX_AUDIO_BYTES = 60 * 1024 * 1024
 ROLE_MANAGER = 'manager'
@@ -87,31 +85,9 @@ def download(audio_path):
     return data
 
 
-def _response_type(blob):
-    lowered = str(blob or '').lower()
-    if lowered.endswith('.wav'):
-        return 'audio/wav'
-    if lowered.endswith(('.ogg', '.oga')):
-        return 'audio/ogg'
-    if lowered.endswith('.gsm'):
-        return 'audio/gsm'
-    return 'audio/mpeg'
-
-
-def signed_url(audio_path, minutes=60):
-    """Подписанная ссылка для плеера карточки; None — не вышло (карточка покажет без плеера)."""
-    if not audio_path:
-        return None
-    try:
-        from datetime import timedelta
-        from common.gcs_client import thread_client
-        bucket, blob = _bucket_blob(audio_path)
-        return thread_client().bucket(bucket).blob(blob).generate_signed_url(
-            version='v4', expiration=timedelta(minutes=minutes), method='GET',
-            response_type=_response_type(blob))
-    except Exception:  # noqa: BLE001 — без плеера карточка всё равно открывается
-        logger.warning('nontarget: подписанная ссылка на запись не получена', exc_info=True)
-        return None
+def signed_url(audio_path):
+    """Запись звонка для плеера карточки — с адреса портала (common/call_records.py)."""
+    return call_records.link(audio_path, call_records.PAGE_LINK_SECONDS)
 
 
 # ── Расшифровка ──────────────────────────────────────────────────────────────

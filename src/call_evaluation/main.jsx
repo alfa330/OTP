@@ -696,10 +696,6 @@ const getAudioUrl = async (evalId, userId, { fresh = false } = {}) => {
     } catch { return null; }
 };
 
-// Тип дорожки для <source>: записи отдела продаж приезжают WAV (мост FreePBX), остальные —
-// mp3. Подписанная ссылка облака несёт расширение до знака вопроса.
-const audioMimeFor = (url) => (/\.wav(\?|#|$)/i.test(String(url || '')) ? 'audio/wav' : 'audio/mpeg');
-
 // Аудио неоценённого (импортированного) звонка из Binotel или Oktell.
 // Не кэшируем по общему audioUrlCache: id импортированного звонка живёт в своей
 // таблице и может пересекаться с id обычной оценки.
@@ -4595,7 +4591,7 @@ const CalibrationReviewModal = ({ isOpen, onClose, callEntry, userId, onSubmitte
                     {callEntry?.audio_url && (
                         <div className="audio-wrap" style={{ maxWidth: 520 }}>
                             <div className="audio-label">Аудиозапись</div>
-                            <audio controls><source src={callEntry.audio_url} type={audioMimeFor(callEntry.audio_url)} /></audio>
+                            <EvaluationAudio src={callEntry.audio_url} refresh={() => callEntry.audio_url} />
                         </div>
                     )}
 
@@ -8180,7 +8176,7 @@ const App = ({ user, initialSelection }) => {
                                                 {calibrationCall.audio_url && (
                                                     <div className="audio-wrap" style={{maxWidth:520}}>
                                                         <div className="audio-label">Аудиозапись</div>
-                                                        <audio key={calibrationCall.id} controls><source src={calibrationCall.audio_url} type={audioMimeFor(calibrationCall.audio_url)} /></audio>
+                                                        <EvaluationAudio key={calibrationCall.id} src={calibrationCall.audio_url} refresh={() => calibrationCall.audio_url} />
                                                     </div>
                                                 )}
                                             </>
@@ -8872,7 +8868,7 @@ const App = ({ user, initialSelection }) => {
                                         <div><strong>{v.appeal_date||'—'}</strong>Дата обращения</div>
                                     </div>
                                     {v.comment && <div style={{marginTop:10,fontSize:12,color:'var(--text-2)',padding:'8px',background:'var(--surface-2)',borderRadius:'var(--radius)'}}>{v.comment}</div>}
-                                    {v.audio_path && <audio controls style={{width:'100%',marginTop:10}}><source src={v.audio_url||''} type={audioMimeFor(v.audio_url||'')} /></audio>}
+                                    {v.audio_path && <EvaluationAudio src={v.audio_url} style={{width:'100%',marginTop:10}} refresh={() => v.audio_url} />}
                                 </div>
                             ))}
                         </div>
