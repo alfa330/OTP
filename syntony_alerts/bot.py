@@ -20,7 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from io import BytesIO
 
-from . import report, rules, store
+from . import history, report, rules, store
 
 logger = logging.getLogger(__name__)
 
@@ -167,8 +167,9 @@ def register(dp, db, types_module, is_super_admin):
         def _build():
             since = datetime(start.year, start.month, start.day, tzinfo=rules.LOCAL_TZ)
             until = datetime(end.year, end.month, end.day, tzinfo=rules.LOCAL_TZ) + timedelta(days=1)
-            items = _with_cursor(store.load_report, since, until)
-            return report.caption(items, start, end), report.build(items, start, end) if items else None
+            items, covered = _with_cursor(store.load_report, since, until), _with_cursor(history.coverage)
+            return (report.caption(items, start, end, covered),
+                    report.build(items, start, end, covered) if items else None)
 
         try:
             caption, content = await _run(_build)
