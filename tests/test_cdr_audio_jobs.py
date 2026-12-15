@@ -219,13 +219,13 @@ class AudioRouteTests(unittest.TestCase):
         self.store_audio = store_audio
         self.client = self._client(store_audio)
 
-    def _client(self, store_audio, archived_audio=None):
+    def _client(self, store_audio, archived_audio=None, copy_archived_audio=None):
         app = Flask(__name__)
         app.register_blueprint(cdr_routes.build_cdr_blueprint(
             db=_FakeDb(), require_api_key=lambda fn: fn,
             build_cors_preflight_response=lambda: ('', 204),
             resolve_requester=lambda: (1, None, None), store_audio=store_audio,
-            archived_audio=archived_audio))
+            archived_audio=archived_audio, copy_archived_audio=copy_archived_audio))
         app.config['TESTING'] = True
         return app.test_client()
 
@@ -279,71 +279,82 @@ class AudioRouteTests(unittest.TestCase):
         self.assertEqual(self.recorder.done, [])
 
     # ── станции файла нет — архив в облаке (переезд АТС 11.12.2026) ─────────────
+    #
+    # 15.12.2026: через портал архивный файл больше не идёт. На проде скачивание из облака в трети
+    # случаев висело 55–208 секунд, и звонки за 1–10 декабря журнал ждал минутами.
 
-    def _archive(self, found=None, error=None):
+    ARCHIVED = ('otp-archive/2026/12/05/x.wav', 1540524)
+
+    def _archive(self, found=None, error=None, copy_error=None):
         asked = []
+        self.copied = []
 
         def archived_audio(recording_url):
             asked.append(recording_url)
             if error:
                 raise error
             return found
-        return archived_audio, asked
 
-    def test_missing_on_the_station_is_taken_from_the_archive(self):
-        archived_audio, asked = self._archive(found=(b'RIFF-archive', 'audio/wav'))
-        client = self._client(self.store_audio, archived_audio)
-        response = self.post('audio', {'job_id': 7, 'status': 'missing', 'error': 'файла нет на сервере записей'},
-                             client=client)
+        def copy_archived_audio(archive_path, linkedid, imported_call_id):
+            self.copied.append((archive_path, linkedid, imported_call_id))
+            if copy_error:
+                raise copy_error
+            return 'bucket/Uploads/freepbx-%s.wav' % linkedid
+        return self._client(self.store_audio, archived_audio, copy_archived_audio), asked
+
+    def missing(self, client):
+        return self.post('audio', {'job_id': 7, 'status': 'missing', 'error': 'нет файла'}, client=client)
+
+    def test_journal_gets_a_copy_made_by_the_cloud_itself(self):
+        client, asked = self._archive(found=self.ARCHIVED)
+        response = self.missing(client)
         self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
         self.assertEqual(response.get_json()['source'], 'archive')
         self.assertEqual(asked, [REC + 'x.wav'], 'в архив — по ссылке заказа')
-        self.assertEqual(self.stored, [(LINKEDID, b'RIFF-archive', 'audio/wav', 555)],
-                         'тот же store_audio и та же строка пула, что у записи от моста')
-        self.assertEqual(self.recorder.done, [(7, 'bucket/Uploads/freepbx-%s.wav' % LINKEDID, 12)])
+        self.assertEqual(self.copied, [(self.ARCHIVED[0], LINKEDID, 555)], 'копия — той же строке пула')
+        self.assertEqual(self.recorder.done, [(7, 'bucket/Uploads/freepbx-%s.wav' % LINKEDID, 1540524)])
+        self.assertEqual(self.stored, [], 'файл через портал не идёт')
         self.assertEqual(self.recorder.failed, [], 'заказ не закрыт «нет файла»')
 
+    def test_section_plays_the_archive_object_itself(self):
+        self.recorder.jobs[7].update(imported_call_id=None, requested_by=3)
+        client, _asked = self._archive(found=self.ARCHIVED)
+        self.assertEqual(self.missing(client).get_json()['audio_path'], self.ARCHIVED[0])
+        self.assertEqual(self.recorder.done, [(7, self.ARCHIVED[0], 1540524)])
+        self.assertEqual((self.copied, self.stored), ([], []), 'слушать можно без копии — и без ожидания')
+
     def test_missing_everywhere_stays_missing(self):
-        archived_audio, asked = self._archive(found=None)
-        client = self._client(self.store_audio, archived_audio)
-        response = self.post('audio', {'job_id': 7, 'status': 'missing', 'error': 'нет файла'}, client=client)
-        self.assertEqual(response.status_code, 200)
+        client, asked = self._archive(found=None)
+        self.assertEqual(self.missing(client).status_code, 200)
         self.assertEqual(len(asked), 1)
         self.assertEqual(self.recorder.failed, [(7, 'нет файла', True)])
-        self.assertEqual(self.stored, [])
+        self.assertEqual((self.copied, self.stored), ([], []))
 
     def test_archive_outage_keeps_the_old_answer(self):
-        archived_audio, _asked = self._archive(error=RuntimeError('403 Forbidden'))
-        client = self._client(self.store_audio, archived_audio)
-        response = self.post('audio', {'job_id': 7, 'status': 'missing', 'error': 'нет файла'}, client=client)
-        self.assertEqual(response.status_code, 200, 'отказ архива не роняет приём отказа моста')
+        client, _asked = self._archive(error=RuntimeError('403 Forbidden'))
+        self.assertEqual(self.missing(client).status_code, 200, 'отказ архива не роняет приём отказа моста')
         self.assertEqual(self.recorder.failed, [(7, 'нет файла', True)])
         self.assertEqual(self.recorder.done, [])
 
-    def test_archive_copy_that_did_not_reach_the_cloud_is_retried(self):
-        archived_audio, _asked = self._archive(found=(b'RIFF-archive', 'audio/wav'))
-
-        def broken(*args):
-            raise RuntimeError('облако недоступно')
-        client = self._client(broken, archived_audio)
-        response = self.post('audio', {'job_id': 7, 'status': 'missing', 'error': 'нет файла'}, client=client)
-        self.assertEqual(response.status_code, 200)
+    def test_copy_that_failed_is_retried(self):
+        client, _asked = self._archive(found=self.ARCHIVED, copy_error=RuntimeError('облако недоступно'))
+        self.assertEqual(self.missing(client).status_code, 200)
         job_id, error, missing = self.recorder.failed[-1]
         self.assertEqual(job_id, 7)
         self.assertFalse(missing, 'запись есть — заказ вернётся мосту, а не закроется «нет файла»')
         self.assertIn('из архива', error)
+        self.assertEqual(self.recorder.done, [])
 
-    def test_oversized_archive_copy_is_refused(self):
-        big = b'R' * (cdr_routes.MAX_AUDIO_BYTES + 1)
-        archived_audio, _asked = self._archive(found=(big, 'audio/wav'))
-        client = self._client(self.store_audio, archived_audio)
-        self.post('audio', {'job_id': 7, 'status': 'missing', 'error': 'нет файла'}, client=client)
-        self.assertEqual(self.stored, [])
+    def test_journal_is_never_given_the_archive_object(self):
+        """Строку журнала удаляют вместе с файлом (_delete_call_record_blob): путь в архив у неё
+        стёр бы саму архивную запись. Копировать нечем — лучше «нет файла», как раньше."""
+        client = self._client(self.store_audio, lambda url: self.ARCHIVED, None)
+        self.missing(client)
+        self.assertEqual(self.recorder.done, [])
         self.assertEqual(self.recorder.failed, [(7, 'нет файла', True)])
 
     def test_other_failures_never_go_to_the_archive(self):
-        archived_audio, asked = self._archive(found=(b'RIFF-archive', 'audio/wav'))
-        client = self._client(self.store_audio, archived_audio)
+        client, asked = self._archive(found=self.ARCHIVED)
         self.post('audio', {'job_id': 7, 'status': 'error', 'error': 'сервер записей ответил 502'}, client=client)
         self.assertEqual(asked, [], 'станция не ответила — это не «файла нет», повторит мост')
         self.assertEqual(self.recorder.failed, [(7, 'сервер записей ответил 502', False)])
@@ -435,17 +446,63 @@ class WiringTests(unittest.TestCase):
 
     def test_storage_is_handed_to_the_cdr_section(self):
         self.assertIn('store_audio=_cdr_store_audio,', self.source)
-        self.assertIn("'freepbx-%s.%s' % (safe_id, extension)", self.source)
+        self.assertIn("return 'freepbx-%s.%s' % (re.sub(r'[^0-9A-Za-z.]', '_', str(linkedid)), extension)", self.source)
         self.assertIn('CREATE TABLE IF NOT EXISTS cdr_audio_jobs', self.schema)
 
     def test_archive_of_the_old_station_is_handed_to_the_cdr_section(self):
-        """Записи до переезда АТС 11.12.2026 — из бакета архива по имени `ГГГГ/ММ/ДД/<файл>`."""
         self.assertIn('archived_audio=_cdr_archived_audio,', self.source)
-        body = self.source[self.source.index('def _cdr_archived_audio'):]
-        body = body[:body.index('\n\n')]
-        self.assertIn('cdr_archive.object_name(recording_url)', body)
-        self.assertIn('.get_blob(name', body)
+        self.assertIn('copy_archived_audio=_cdr_copy_archived_audio,', self.source)
         self.assertIn("or 'otp-freepbx-archive'", self.source)
+
+    def _archive_functions(self, cloud):
+        """Настоящие функции архива из монолита на подставном облаке."""
+        import re as re_module
+        import textwrap
+        space = {'get_gcs_client': lambda: cloud, 'FREEPBX_RECORDINGS_ARCHIVE_BUCKET': 'otp-archive', 're': re_module,
+                 'secure_filename': lambda name: name, 'db': mock.Mock(),
+                 'os': mock.Mock(getenv=lambda name, default=None: {'GOOGLE_CLOUD_STORAGE_BUCKET': 'records',
+                                                                    'UPLOAD_FOLDER': 'uploads/'}.get(name, default))}
+        for name in ('_signed_audio_response_type', '_external_record_blob_path', '_cdr_record_filename',
+                     '_cdr_archived_audio', '_cdr_copy_archived_audio'):
+            start = self.source.index('def %s(' % name)
+            start = self.source.rindex('\n', 0, start) + 1
+            lines = self.source[start:].split('\n')
+            indent = len(lines[0]) - len(lines[0].lstrip())
+            size = next((n for n, line in enumerate(lines[1:], 1)
+                         if line.strip() and len(line) - len(line.lstrip()) <= indent), len(lines))
+            exec(textwrap.dedent('\n'.join(lines[:size])), space)  # noqa: S102 — свой исходник
+        return space
+
+    def test_archive_lookup_names_the_object_and_never_downloads_it(self):
+        """Записи до переезда АТС 11.12.2026 — в бакете архива по имени `ГГГГ/ММ/ДД/<файл>`."""
+        blob = mock.Mock(size=1540524, spec=['size'])     # download_* у двойника нет — вызов упал бы
+        bucket = mock.Mock(get_blob=mock.Mock(return_value=blob))
+        cloud = mock.Mock(bucket=mock.Mock(return_value=bucket))
+        space = self._archive_functions(cloud)
+        name = 'out-4242*+77015550001-6740-20261205-141100-1796400000.1.wav'
+        self.assertEqual(space['_cdr_archived_audio']('http://192.168.88.251/recordings/2026/12/05/' + name),
+                         ('otp-archive/2026/12/05/' + name, 1540524))
+        cloud.bucket.assert_called_once_with('otp-archive')
+        self.assertEqual(bucket.get_blob.call_args.args, ('2026/12/05/' + name,))
+        bucket.get_blob.return_value = None
+        self.assertIsNone(space['_cdr_archived_audio']('http://x/recordings/2026/12/05/' + name))
+        cloud.bucket.reset_mock()
+        self.assertIsNone(space['_cdr_archived_audio']('http://x/чужое.wav'))
+        cloud.bucket.assert_not_called()
+
+    def test_journal_copy_is_made_inside_the_cloud_until_it_is_complete(self):
+        target = mock.Mock(spec=['content_type', 'rewrite'])
+        target.rewrite.side_effect = [('дальше', 1, 2), (None, 2, 2)]
+        source = object()
+        blobs = {('otp-archive', '2026/12/05/x.wav'): source, ('records', 'uploads/freepbx-1.1.wav'): target}
+        cloud = mock.Mock(bucket=lambda bucket: mock.Mock(blob=lambda name: blobs[(bucket, name)]))
+        space = self._archive_functions(cloud)
+        path = space['_cdr_copy_archived_audio']('otp-archive/2026/12/05/x.wav', '1.1', 555)
+        self.assertEqual(path, 'records/uploads/freepbx-1.1.wav', 'имя и место — как у записи от моста')
+        self.assertEqual([call.args[0] is source for call in target.rewrite.call_args_list], [True, True])
+        self.assertEqual(target.rewrite.call_args_list[1].kwargs['token'], 'дальше')
+        self.assertEqual(target.content_type, 'audio/wav')
+        space['db'].set_imported_call_audio_path.assert_called_once_with(555, path)
 
     def test_nightly_distribution_for_sales_exists_and_skips_verifiers(self):
         """Третье зеркало норма-добора: источник 'cdr' у отдела продаж, прогон после ночного
