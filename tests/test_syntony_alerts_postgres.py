@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from syntony_alerts import history, phrases, report, rules, schema, service, store  # noqa: E402
 from syntony_chats import routes, rules as chat_rules, store as chat_store, sync  # noqa: E402
-from test_syntony_alerts import ASKS_TO_REGISTER, N, Post, token  # noqa: E402,F401
+from test_syntony_alerts import ASKS_TO_REGISTER, INDIRECT, N, Post, token  # noqa: E402,F401
 from test_syntony_chats import SECRET, body_of, signed  # noqa: E402
 from test_szov_chat_syntony_postgres import (  # noqa: E402,F401
     OP_CHANNEL, PORT, SZOV_CHANNEL, api_conversation, api_message, db)
@@ -124,6 +124,14 @@ def test_refusal_goes_to_the_bound_group_at_once(net):
     assert 'Писал: «Хочу зарегистрировать»' in text and 'Ответ ИИ: «Регистрацию в этом чате' in text
     assert '<a href="https://app.syntony.kz/ru/chats/c-1">Открыть чат в Syntony</a>' in text
     assert net.work() == [], 'второй раз не шлём'
+
+
+def test_indirect_refusal_goes_out_only_when_the_driver_asked_to_register(net):
+    net.bind()
+    for cid, words in (('c-wait', 'Күткен уақытым зая кетеді ме'), ('c-join', 'Мені тіркеп беріңізші')):
+        net.hook(cid, 'contact', words, ago(seconds=40))
+        net.hook(cid, 'ai', INDIRECT, ago(seconds=20))
+    assert ['c-join' in item['text'] for item in net.work()] == [True]
 
 
 def test_the_same_event_twice_is_one_case(net):
@@ -581,14 +589,20 @@ def test_past_days_are_filled_once_and_a_restart_changes_nothing(past):
 
 
 def _fill_by_old_rules(past, monkeypatch):
-    """Таблица, какой её оставил прежний отбор: за регистрацию сошла каждая передача, а за отказ —
-    вопрос о номере."""
+    """Таблица, какой её оставил прежний отбор: за регистрацию сошла каждая передача, за отказ —
+    вопрос о номере, а любой отказ считался прямым."""
     chat_store.set_listener(service.capture)
     now_means = rules.classify
+
+    def meant(text):
+        if text.startswith(ASKS_WHICH_NUMBER):
+            return rules.KIND_REFUSAL, phrases.REDIRECTED, True
+        found = now_means(text)
+        return found and found[:2] + (True,)
+
     with monkeypatch.context() as old:
         old.setattr(service.rules, 'topic', lambda *args, **kwargs: rules.TOPIC_REGISTRATION)
-        old.setattr(service.rules, 'classify', lambda text: (rules.KIND_REFUSAL, phrases.REDIRECTED, True)
-                    if text == ASKS_WHICH_NUMBER else now_means(text))
+        old.setattr(service.rules, 'classify', meant)
         _fill(past)
     with past.db._get_cursor() as cur:
         cur.execute('DELETE FROM syntony_chat_sync_marks WHERE name = %s', (history.MARK_RULES,))
@@ -644,20 +658,29 @@ def test_saved_refusal_that_was_only_a_question_leaves_the_table(past, monkeypat
     он и остаётся; переписка старше 30 дней для этого не нужна: ответ ИИ лежит в самом случае."""
     chat_store.set_listener(None)
     past.hook('c-asked', 'ai', ASKS_WHICH_NUMBER, ago(days=20))
+    for cid, words in (('c-wait', 'Күткен уақытым зая кетеді ме'), ('c-indirect', 'Мені тіркеп беріңізші')):
+        past.hook(cid, 'contact', words, ago(days=3, minutes=1), channel=SZOV_CHANNEL)
+        past.hook(cid, 'ai', INDIRECT, ago(days=3), channel=SZOV_CHANNEL)
+    # Переспросил номер и передал чат: отказа нет, а передача остаётся — она есть и в снимке диалога.
+    at = ago(days=3)
+    past.hook('c-moved', 'contact', 'Мені тіркеп беріңізші', ago(days=3, minutes=1))
+    past.hook('c-moved', 'ai', ASKS_WHICH_NUMBER + ' ' + TO_SPECIALIST, at, handoff={'requestedAt': iso(at)})
     past.hook('c-both', 'ai', ASKS_WHICH_NUMBER, ago(days=3, hours=2))
     past.hook('c-both', 'ai', TO_MANAGER, ago(days=3, hours=1), mid='m-handoff')
     past.hook('c-both', 'ai', REDIRECT, ago(days=3), mid='m-refused')
     _fill_by_old_rules(past, monkeypatch)
-    assert {'c-asked', 'c-both'} <= {item['conversation_id'] for item in _table(past)}
+    assert {'c-asked', 'c-both', 'c-wait', 'c-indirect'} <= {item['conversation_id'] for item in _table(past)}
     with past.db._get_cursor() as cur:
         cur.execute('DELETE FROM syntony_chat_messages WHERE created_at < %s', (ago(days=19),))
         cur.execute("DELETE FROM syntony_chat_conversations WHERE id = 'c-asked'")
     with caplog.at_level('INFO'):
         _recheck(past)
-    assert 'отказался регистрировать 2 из 4' in caplog.text and 'взято следующих в чате 1' in caplog.text
+    assert 'отказался регистрировать 3 из 7' in caplog.text and 'взято следующих в чате 1' in caplog.text
     left = [(item['conversation_id'], item['kind'], item['message_id']) for item in _table(past)]
     assert [row for row in left if row[0] in ('c-asked', 'c-both')] == [
         ('c-both', 'handoff', 'm-handoff'), ('c-both', 'refusal', 'm-refused')]
+    assert 'c-indirect' in {row[0] for row in left} and 'c-wait' not in {row[0] for row in left}
+    assert [row[1] for row in left if row[0] == 'c-moved'] == ['handoff']
 
 
 def test_recheck_trusts_the_saved_words_when_the_chat_is_already_trimmed(past, monkeypatch):

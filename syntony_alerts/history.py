@@ -35,8 +35,9 @@ MARK_SINCE = 'ai_alerts_since'
 MARK_LIVE = 'ai_alerts_live'
 # Номер правил отбора. 1 — 15.12.2026. 2 — по описанию «просит подключить тариф к аккаунту»
 # передача техподдержки считалась регистрацией. 3 — отказом считались вопрос ИИ о номере, который
-# назвал сам водитель, и «в Вольт не регистрируем, зарегистрирую вас в „Жана такси“».
-RULES = 3
+# назвал сам водитель, и «в Вольт не регистрируем, зарегистрирую вас в „Жана такси“». 4 — и «позвоните
+# в поддержку, там зафиксируют случай»: непрямой отказ теперь решает переписка.
+RULES = 4
 MARK_RULES = 'ai_alerts_rules_%d' % RULES
 START_AFTER_SECONDS = 60        # приложение поднимается, бот и вебхуки — раньше истории
 BATCH = 100                     # диалогов за один запрос переписки
@@ -182,8 +183,9 @@ def recheck(db, *, now=None, sleep=time.sleep):
             support = rules.is_support((conversation or {}).get('channel_id'))
             seen[item['kind']] += 1
             # Ответ ИИ записан в самом случае; у передачи из снимка диалога его нет.
-            same = not item['ai_text'] or (rules.classify(item['ai_text']) or (None,))[0] == item['kind']
-            found = _described(item, conversation, messages[cid]) if same else None
+            answer = rules.classify(item['ai_text']) if item['ai_text'] else (item['kind'], item['detail'], False)
+            same = answer is not None and answer[0] == item['kind']
+            found = _described(dict(item, certain=answer[2]), conversation, messages[cid]) if same else None
             # Начало разговора убрали вместе со старой перепиской, или просьба была голосом: того,
             # что решило дело, в переписке нет — остаются слова, записанные в самом случае.
             partial = (conversation is None or item['event_at'] - rules.CONTEXT_WINDOW < since
