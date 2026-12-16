@@ -26,6 +26,7 @@ MAX_PER_CASE = 2
 DAILY_LIMIT = 200
 MAX_BYTES = 5 * 1024 * 1024
 TIMEOUT = (5, 20)
+ATTEMPTS = 2
 
 _spent = {'day': None, 'count': 0}
 _spent_lock = threading.Lock()
@@ -67,15 +68,20 @@ def transcribe(message_id):
     """Текст голосового или None: записи нет, слов не слышно, распознавание не ответило."""
     if not is_enabled() or not _take_slot():
         return None
-    try:
-        from wazzup import voice_asr
+    for attempt in range(1, ATTEMPTS + 1):
+        try:
+            from wazzup import voice_asr
 
-        raw, mime = _download(message_id)
-        return (voice_asr.transcribe(raw, mime) or {}).get('text') or None
-    except Exception as exc:  # noqa: BLE001 — без расшифровки случай всё равно уйдёт
-        # Текст ошибки может нести ссылку на файл: в журнал — только класс.
-        logger.warning('Отказы ИИ Syntony: голосовое не расшифровано (%s)', type(exc).__name__)
-        return None
+            raw, mime = _download(message_id)
+            return (voice_asr.transcribe(raw, mime) or {}).get('text') or None
+        except Exception as exc:  # noqa: BLE001 — без расшифровки случай всё равно уйдёт
+            # Обрыв связи повторяем: просьба голосом часто единственная. Файла нет или он слишком
+            # длинный (VoiceError.kind) — повтор не поможет.
+            if attempt < ATTEMPTS and getattr(exc, 'kind', 'retry') == 'retry':
+                continue
+            # Текст ошибки может нести ссылку на файл: в журнал — только класс.
+            logger.warning('Отказы ИИ Syntony: голосовое не расшифровано (%s)', type(exc).__name__)
+            return None
 
 
 def fill(messages, recognize=transcribe):

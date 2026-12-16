@@ -611,9 +611,39 @@ def test_voice_failure_is_silent_and_the_daily_limit_holds(monkeypatch, caplog):
     monkeypatch.setattr(voice, '_download', broken)
     monkeypatch.setattr(voice, '_spent', {'day': None, 'count': 0})
     assert voice.transcribe('v1') is None
-    assert 'RuntimeError' in caplog.text and 'secret-link' not in caplog.text
+    assert caplog.text.count('голосовое не расшифровано (RuntimeError)') == 1 and 'secret-link' not in caplog.text
     monkeypatch.setattr(voice, 'DAILY_LIMIT', 1)
     assert voice._take_slot() is False
+
+
+def test_voice_is_asked_again_after_a_broken_connection(monkeypatch, caplog):
+    """16.12.2026: раз в час голосовое терялось — токен Google просили по уснувшему соединению."""
+    from wazzup import voice_asr
+    monkeypatch.setattr(voice, '_spent', {'day': None, 'count': 0})
+    monkeypatch.setattr(voice, '_download', lambda message_id: (b'x', 'audio/mpeg'))
+    script = [ConnectionError(), {'text': 'Мені тіркеп беріңізші'}]
+
+    def transcribe(raw, mime):
+        step = script.pop(0)
+        if isinstance(step, Exception):
+            raise step
+        return step
+
+    monkeypatch.setattr(voice_asr, 'transcribe', transcribe)
+    assert voice.transcribe('v1') == 'Мені тіркеп беріңізші' and caplog.text == ''
+    script[:] = [voice_asr.VoiceError('слишком длинное', 'skipped'), {'text': 'x'}]
+    assert voice.transcribe('v1') is None and len(script) == 1, 'такое повтор не исправит'
+
+
+def test_google_token_is_asked_over_a_new_connection(monkeypatch):
+    from google.oauth2 import service_account
+    from call_qa import config, providers
+    from common.gcs_client import FreshTokenRequest
+    monkeypatch.setattr(config, 'google_sa_info', lambda: {'project_id': 'p'})
+    monkeypatch.setattr(service_account.Credentials, 'from_service_account_info', lambda *args, **kwargs: SimpleNamespace())
+    vertex = providers._Vertex()
+    vertex._ensure_creds()
+    assert isinstance(vertex._authreq, FreshTokenRequest) and vertex._project == 'p'
 
 
 # ── Второе мнение модели об отказе ────────────────────────────────────────────
@@ -693,6 +723,9 @@ def test_judge_asks_again_when_the_model_hangs_or_is_busy(monkeypatch):
         monkeypatch.setattr(providers, 'vertex_generate', vertex_generate)
         return {'generationConfig': {'thinkingConfig': {'thinkingBudget': 0}}}
 
+    from google.auth.exceptions import TransportError
+    for broken in (TransportError('токен'), httpx.RemoteProtocolError('обрыв'), httpx.ConnectError('сеть')):
+        assert judge._generate('m', replies(broken, answer())) == answer() and len(calls) == 2
     slow, busy, refused = httpx.ReadTimeout('x'), providers.VertexError(429, 'x'), providers.VertexError(403, 'x')
     assert judge._generate('m', replies(slow, busy, answer())) == answer() and len(calls) == 3
     assert calls[0] == (True, judge.TIMEOUT, 1, 'global', 'm')

@@ -98,14 +98,17 @@ class _Vertex:
         if self._creds is not None:
             return
         from google.oauth2 import service_account
-        import google.auth.transport.requests as gtr
+
+        from common.gcs_client import FreshTokenRequest
 
         sa = config.google_sa_info()
         if not sa:
             raise RuntimeError("нет GOOGLE_APPLICATION_CREDENTIALS_CONTENT для Vertex")
         self._creds = service_account.Credentials.from_service_account_info(
             sa, scopes=["https://www.googleapis.com/auth/cloud-platform"])
-        self._authreq = gtr.Request()
+        # Токен просится раз в час, и соединение от прошлого раза на проде к этому времени мертво:
+        # одна сессия на процесс раз в час роняла первый запрос TransportError (common/gcs_client.py).
+        self._authreq = FreshTokenRequest()
         self._project = sa["project_id"]
 
     def token(self) -> tuple[str, str]:

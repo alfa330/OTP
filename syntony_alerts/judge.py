@@ -137,13 +137,14 @@ def prompt(ai_text, messages, *, phone='', client_text=''):
 
 def _generate(model, payload):
     import httpx
+    from google.auth.exceptions import TransportError
 
     from call_qa import providers
     for attempt in range(1, ATTEMPTS + 1):
         try:
             return providers.vertex_generate(model if attempt < ATTEMPTS else FALLBACK, payload,
                                              timeout=TIMEOUT, tries=1, region=REGION)
-        except httpx.TimeoutException:
+        except (httpx.TransportError, TransportError):      # долго молчит, обрыв, токен не получен
             if attempt == ATTEMPTS:
                 raise
         except providers.VertexError as error:
