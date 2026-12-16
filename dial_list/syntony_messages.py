@@ -18,6 +18,10 @@ service.DialListService (send_whatsapp, _claim_sign_message). У автообз�
 свободен. Обрыв, таймаут, 5xx без кода — «неизвестно»: повторяем ТЕМ ЖЕ ключом, второго сообщения водитель не
 получит (Syntony вернёт isDuplicate: true). Поэтому «неизвестно» — отдельный признак ошибки (SyntonyError.unknown).
 
+ДРУГОЙ НОМЕР. У водителя открыт чат на другом нашем номере — Syntony шлёт туда, а не с выбранного (документ, «Возможное
+расхождение»). Есть там этот шаблон — сообщение уходит, номер — в ответе. Нет — отказ по шаблону, хотя с выбранного
+номера он уходит: это про одного водителя, а не про настройки, и оператору так и говорим (OTHER_NUMBER).
+
 В журнал сервера не пишутся ни ключ, ни тело, ни номер — только коды.
 """
 import logging
@@ -40,6 +44,9 @@ SCOPE_TEMPLATES = "templates:read"
 KEY_PREFIX = "icore-sign-"
 # Номера WhatsApp по QR шаблонов не умеют (template_provider_unsupported) — в выборе номера их нет.
 TEMPLATELESS_TRANSPORTS = frozenset({"whatsmeow"})
+# Отказ по шаблону; OTHER_NUMBER — наш код: с выбранного номера шаблон уходит, отказал чужой (см. «Другой номер»).
+TEMPLATE_REFUSALS = frozenset({"template_not_found", "template_not_approved", "template_provider_unsupported"})
+OTHER_NUMBER = "other_number"
 
 CONNECT_TIMEOUT_SECONDS = 3
 READ_TIMEOUT_SECONDS = 15
@@ -53,6 +60,8 @@ LOCAL_TZ = ZoneInfo("Asia/Almaty")
 NAMELESS = "водитель"
 
 NOT_CONFIGURED = "Syntony не подключена: на сервере нет ключа"
+# Имя шаблона для оператора, когда он один: в Syntony имена технические («smz_avr_taxipro_v2»).
+MESSAGE_TITLE = "Сообщение о подписании"
 # Тексты оператору — в одну строку: строка статуса телефона — около 60 символов, дальше многоточие.
 NOT_SET_UP = "Сообщения не настроены — скажите руководителю"
 ALREADY_SIGNED = "Водитель уже подписал — сообщение не нужно"
@@ -66,8 +75,10 @@ _OPERATOR_TEXT = {
     "invalid_number": "У этого номера нет WhatsApp",
     "quiet_hours": "Сейчас тихие часы — сообщения не уходят",
     "rate_limited": "Много сообщений сразу — попробуйте через минуту",
-    "provider_unavailable": "WhatsApp не отвечает — попробуйте через пару минут",
+    # Не только «временно недоступен»: так Syntony отвечает и на номер, которого WhatsApp не знает (проба 16.12.2026).
+    "provider_unavailable": "WhatsApp не принял сообщение — попробуйте позже",
     "unreachable": "Syntony не отвечает — попробуйте через пару минут",
+    OTHER_NUMBER: "Не ушло: у водителя открыт чат на другом нашем номере",
 }
 # Отказ, который чинит руководитель или Syntony: что случилось — словами.
 _MANAGER_TEXT = {
@@ -83,6 +94,7 @@ _MANAGER_TEXT = {
     "key_expired": "срок ключа Syntony вышел",
     "connection_inactive": "Syntony отключила iCORE",
     "delivery_failed": "WhatsApp не доставил",
+    OTHER_NUMBER: "у водителя открыт чат на другом номере, этого шаблона там нет",
 }
 _VARIABLE_RE = re.compile(r"\{\{\s*(\d{1,2})\s*\}\}")
 _LANGUAGES = {"ru": "рус.", "kk": "каз.", "kz": "каз.", "en": "англ."}
@@ -182,6 +194,14 @@ class SyntonyMessages:
         rows = [template_row(raw) for raw in reply.get("templates") or [] if isinstance(raw, dict) and raw.get("name")]
         return sorted(rows, key=lambda row: (not row["supported"], row["title"].lower(), row["language"]))
 
+    def _leaves_from(self, phone, name, language):
+        """Уходит ли шаблон с этого номера. Syntony не ответила — не знаем, остаётся её отказ как есть."""
+        try:
+            return any(row["supported"] and (row["name"], row["language"]) == (name, language)
+                       for row in self.templates(phone))
+        except SyntonyError:
+            return False
+
     def send_template(self, to, sender, name, language, parameters, key):
         """Отправить шаблон. → {message_id, phone, duplicate, failed}; phone — номер, с которого ушло на деле (живой
         диалог на другом номере Syntony не разрывает). «Неизвестно» — ещё одна попытка тем же ключом."""
@@ -197,6 +217,8 @@ class SyntonyMessages:
                 return {"message_id": message_id, "phone": digits(reply.get("phoneNumber")) or sender,
                         "duplicate": bool(reply.get("isDuplicate")), "failed": reply.get("status") == "failed"}
             except SyntonyError as exc:
+                if exc.code in TEMPLATE_REFUSALS and self._leaves_from(sender, name, language):
+                    raise SyntonyError(OTHER_NUMBER) from None
                 if last or not exc.unknown:
                     raise
                 self._sleep(RETRY_PAUSE_SECONDS)
@@ -239,13 +261,13 @@ def variables_count(text):
 
 
 def phone_title(template, several):
-    """Имя шаблона для оператора: «podpisanie_dokumentov» → «podpisanie dokumentov»; когда шаблонов несколько — ещё и
-    язык: один и тот же текст бывает по-русски и по-казахски."""
+    """Имя шаблона для оператора: один — MESSAGE_TITLE; несколько — выбор по имени и языку («podpisanie dokumentov ·
+    каз.»): один и тот же текст бывает по-русски и по-казахски."""
+    if not several:
+        return MESSAGE_TITLE
     title = " ".join(str(template.get("title") or template.get("id") or "").replace("_", " ").split())
     language = str(template.get("language") or "").lower()
-    if not several or not language:
-        return title
-    return f"{title} · {_LANGUAGES.get(language.split('_')[0], language)}"
+    return f"{title} · {_LANGUAGES.get(language.split('_')[0], language)}" if language else title
 
 
 def parameters(values, full_name, first_name, operator):

@@ -101,6 +101,26 @@ class SendTests(unittest.TestCase):
                 send(made)
             self.assertEqual((caught.exception.code, caught.exception.unknown, len(web.calls)), (code, False, 1))
 
+    def test_template_refused_for_one_driver_is_not_a_settings_fault(self):
+        """Открытый чат на другом номере: Syntony шлёт туда, шаблона там нет — а с нашего он уходит."""
+        ours = {"name": 'podpisanie', "language": 'ru', "sendable": True}
+        for code in ('template_not_found', 'template_not_approved', 'template_provider_unsupported'):
+            made, web, _ = client(refused(422, code), reply(200, {"templates": [ours]}))
+            with self.assertRaises(sm.SyntonyError) as caught:
+                send(made)
+            self.assertEqual((caught.exception.code, caught.exception.unknown), (sm.OTHER_NUMBER, False))
+            self.assertEqual([(c["method"], c["params"]) for c in web.calls],
+                             [('POST', None), ('GET', {"phoneNumber": SENDER})])
+        self.assertNotIn('руководителю', sm.error_text(caught.exception))
+        # Шаблона и правда нет (или не тот язык, или он не уходит), или Syntony не сказала — её отказ как есть.
+        for answer in (reply(200, {"templates": []}), reply(200, {"templates": [dict(ours, language='kk')]}),
+                       reply(200, {"templates": [dict(ours, sendable=False)]}), reply(502), requests.ReadTimeout()):
+            made, _, _ = client(refused(422, 'template_not_found'), answer)
+            with self.assertRaises(sm.SyntonyError) as caught:
+                send(made)
+            self.assertEqual((caught.exception.code, caught.exception.unknown), ('template_not_found', False))
+        self.assertIn('Скажите руководителю', sm.error_text(caught.exception))
+
     def test_message_may_leave_from_another_number_or_fail_already(self):
         made, _, _ = client(reply(200, dict(OK, phoneNumber='77005550200', channelOverridden=True)))
         self.assertEqual(send(made)["phone"], '77005550200')
@@ -182,9 +202,9 @@ class TextTests(unittest.TestCase):
         self.assertEqual(sm.sent_label(NOW - day * 0.75, 24, NOW), 'Отправлено вчера в 20:05, снова можно сегодня в 20:05')
         self.assertEqual(sm.day_label(NOW + 5 * day, NOW), '20.12 в 14:05')
 
-    def test_title_shows_the_language_only_when_there_is_a_choice(self):
+    def test_the_only_template_goes_without_its_technical_name(self):
         ru = {"id": 'podpisanie_dokumentov/ru', "title": 'podpisanie_dokumentov', "language": 'ru'}
-        self.assertEqual(sm.phone_title(ru, False), 'podpisanie dokumentov')
+        self.assertEqual(sm.phone_title(ru, False), 'Сообщение о подписании')
         self.assertEqual([sm.phone_title(dict(ru, language=lang), True) for lang in ('ru', 'kk', 'en_US', 'uz')],
                          ['podpisanie dokumentov · рус.', 'podpisanie dokumentov · каз.',
                           'podpisanie dokumentov · англ.', 'podpisanie dokumentov · uz'])
@@ -194,7 +214,8 @@ class TextTests(unittest.TestCase):
         for code in ('contact_blocked', 'template_not_found', 'template_not_approved', 'template_provider_unsupported',
                      'marketing_not_allowed', 'invalid_number', 'no_whatsapp_channel', 'channel_not_found',
                      'quiet_hours', 'rate_limited', 'provider_unavailable', 'invalid_key', 'key_revoked',
-                     'key_expired', 'connection_inactive', 'insufficient_scope', 'unreachable', 'delivery_failed'):
+                     'key_expired', 'connection_inactive', 'insufficient_scope', 'unreachable', 'delivery_failed',
+                     sm.OTHER_NUMBER):
             text = sm.error_text(sm.SyntonyError(code), NOW)
             self.assertNotIn(code, text)
             self.assertNotIn('Syntony отказала', text)

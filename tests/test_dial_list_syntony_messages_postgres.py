@@ -33,6 +33,8 @@ OTHER = 777                         # второй оператор удалён
 PHONE = '3.22.81'
 SENDER = 77005550100
 RU, KK = 'podpisanie/ru', 'podpisanie/kk'
+# Как настоящий «smz_avr_taxipro_v2/ru» (Syntony, 16.12.2026): параметров нет, текст — в несколько строк.
+AVR, AVR_TEXT = 'smz_avr/ru', 'АВР готов к подписанию.\n1. «Через ЭЦП».\n2. «Через eGov».'
 
 
 class Syntony:
@@ -61,6 +63,8 @@ class Syntony:
                  "bodyText": '{{1}}, подпишите документы в Sapar'} for lang in ('ru', 'kk')]
         rows.append({"name": 'akciya', "language": 'ru', "status": 'APPROVED', "parameterCount": 0, "sendable": False,
                      "unsendableReason": 'marketing_not_allowed', "bodyText": 'Скидка'})
+        rows.append({"name": 'smz_avr', "language": 'ru', "status": 'APPROVED', "parameterCount": 0, "sendable": True,
+                     "bodyText": AVR_TEXT})
         return [sm.template_row(r) for r in rows] if phone == str(SENDER) else []
 
     def send_template(self, to, sender, name, language, parameters, key):
@@ -119,12 +123,12 @@ def test_button_appears_only_after_the_manager_chose_the_number_and_the_template
         'syntony', None, [{"id": SENDER, "name": '+7 700 555 01 00', "type": 'waba_direct'}], [], '')
     # Сначала номер — тогда видны его шаблоны; без шаблона кнопки ещё нет.
     page = svc.save_whatsapp(RCC, {"license_id": SENDER, "allowed": []}, changed_by=1)
-    assert {t["id"]: t["supported"] for t in page["templates"]} == {RU: True, KK: True, 'akciya/ru': False}
+    assert {t["id"]: t["supported"] for t in page["templates"]} == {RU: True, KK: True, AVR: True, 'akciya/ru': False}
     assert "whatsapp" not in svc.get_state(RCC_OWN, phone_version=PHONE)
     page = _setup(env)
     assert [(t["id"], t["params"]) for t in page["allowed"]] == [(RU, ['{first_name}'])]
     assert svc.get_state(RCC_OWN, phone_version=PHONE)["whatsapp"] == {"enabled": True, "templates": [
-        {"id": RU, "title": 'podpisanie', "text": '[имя водителя], подпишите документы в Sapar'}]}
+        {"id": RU, "title": sm.MESSAGE_TITLE, "text": '[имя водителя], подпишите документы в Sapar'}]}
     # Два языка — оператор выбирает, какой.
     _setup(env, RU, KK)
     assert [t["title"] for t in svc.get_state(RCC_OWN, phone_version=PHONE)["whatsapp"]["templates"]] == [
@@ -176,7 +180,7 @@ def test_one_message_a_day_whoever_presses(wa):
     assert env.syntony.sent == []
 
     result = svc.send_whatsapp(RCC_OWN, lead, RU)
-    assert (result["sent"], result["lead_id"], result["template_title"]) == (True, lead, 'podpisanie')
+    assert (result["sent"], result["lead_id"], result["template_title"]) == (True, lead, sm.MESSAGE_TITLE)
     assert result["message_sent"]["label"].startswith('Отправлено сегодня в ')
     assert '7700555' not in json.dumps(result, ensure_ascii=False)
     sent = env.syntony.sent[0]
@@ -224,6 +228,19 @@ def test_the_same_driver_in_the_next_month_base_is_the_same_driver(wa):
     assert len(env.syntony.sent) == 1
 
 
+def test_template_without_parameters(wa):
+    """Шаблон об АВР: заполнять в настройках нечего, оператор видит ровно тот текст, что получит водитель."""
+    env, svc = wa, wa.svc
+    _drivers(env)
+    page = svc.save_whatsapp(RCC, {"license_id": SENDER, "allowed": [{"id": AVR, "params": []}]}, changed_by=1)
+    assert [(t["id"], t["params"]) for t in page["allowed"]] == [(AVR, [])]
+    lead = _queue(env)['0']["lead_id"]
+    assert svc.get_state(RCC_OWN, phone_version=PHONE)["whatsapp"]["templates"] == [
+        {"id": AVR, "title": sm.MESSAGE_TITLE, "text": AVR_TEXT}]
+    assert svc.send_whatsapp(RCC_OWN, lead, AVR)["sent"] is True
+    assert [(s["template"], s["params"]) for s in env.syntony.sent] == [(AVR, [])]
+
+
 def test_signed_driver_gets_no_reminder(wa):
     env, svc = wa, wa.svc
     _drivers(env)
@@ -243,13 +260,17 @@ def test_refusal_does_not_spend_the_day(wa):
     _drivers(env)
     _setup(env)
     lead = _queue(env)['0']["lead_id"]
-    env.syntony.answers = [sm.SyntonyError('invalid_number'), {"failed": True}]
+    env.syntony.answers = [sm.SyntonyError('invalid_number'), sm.SyntonyError(sm.OTHER_NUMBER), {"failed": True}]
     assert env.refused(svc.send_whatsapp, RCC_OWN, lead, RU)[:2] == ('У этого номера нет WhatsApp', 502)
+    assert env.refused(svc.send_whatsapp, RCC_OWN, lead, RU)[:2] == (
+        'Не ушло: у водителя открыт чат на другом нашем номере', 502)
     assert env.refused(svc.send_whatsapp, RCC_OWN, lead, RU)[1] == 502
     assert svc.send_whatsapp(RCC_OWN, lead, RU)["sent"] is True
     assert [(r[0], r[5]) for r in _rows(env)] == [
-        ('failed', 'У этого номера нет WhatsApp'), ('failed', 'WhatsApp не доставил'), ('sent', '')]
-    assert len({s["key"] for s in env.syntony.sent}) == 3
+        ('failed', 'У этого номера нет WhatsApp'),
+        ('failed', 'у водителя открыт чат на другом номере, этого шаблона там нет'),
+        ('failed', 'WhatsApp не доставил'), ('sent', '')]
+    assert len({s["key"] for s in env.syntony.sent}) == 4
 
 
 def test_no_answer_is_repeated_with_the_same_key(wa):
