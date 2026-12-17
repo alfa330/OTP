@@ -258,6 +258,15 @@ phone_event, outcome и mode — без замка: идущий разгово�
                                                              звонки тех, кто в день звонка был в её группах;
                                                              у «Активации водителей» книга своя (итоги трёх
                                                              вкладок, две успешки — activation_export.py)
+    GET     /api/dial_list/departments/<id>/work_time/options  «Время работы» (17.12.2026): отделы и сотрудники, кто
+                                                             звонил за ?date_from=&date_to= → {departments: [{id,
+                                                             name, operators: [{id, name}]}], first_day}
+    GET     /api/dial_list/departments/<id>/work_time/export  сколько часов отработали на обзвоне — xlsx: итоги,
+                                                             операторы, по дням, детализация; ?date_from=&date_to=
+                                                             (не больше 92 дней), home_department_id — отдел
+                                                             сотрудника (пусто — все), operator_ids=1,2 (пусто — все);
+                                                             никто не звонил — 404 DIAL_LIST_WORK_TIME_EMPTY; не
+                                                             удалённый КЦ — 409; главе «Регионов» — её группы
     GET     /api/dial_list/departments/<id>/leads/export     водители базы «Активации» за ?period=YYYY-MM
                                                              (пусто — обзваниваемый месяц) — xlsx; другой
                                                              профиль — 409; базы нет — 404 с кодом
@@ -311,6 +320,7 @@ from . import call_journal
 from . import calls_export as calls_export_report
 from . import driver_info
 from . import sign_export as sign_export_report
+from . import work_time, work_time_export
 from .service import (AUTODIAL_PROFILES, PHONE_VERSION_HEADER, PROFILE_ACTIVATION, PROFILE_CHOICES_TEXT,
                       PROFILE_REMOTE_CC, PROFILE_TEZ, PROFILES, SUBTYPE_NOT_SENT,
                       VIEW_ONLY_DENIED, WA_MEDIA, DialListError, DialListService, clean_iin, current_period, parse_period,
@@ -501,6 +511,20 @@ def build_dial_list_blueprint(*, db, require_api_key, build_cors_preflight_respo
         groups = svc.report_groups(headed_department_ids(requester_id))
         if not groups:
             raise refusal
+        return groups
+
+    def _export_groups(department_id):
+        """Чьи звонки запросивший выгружает из отдела раздела («Детализация», «Время работы»): None — весь отдел
+        (руководитель раздела), [{id, name, active}] — только люди своих групп (глава «Регионов»), и только в отделах
+        «Удаленного КЦ». Нет ни того, ни другого права — отказ."""
+        try:
+            _manager(department_id)
+            return None
+        except DialListError as refusal:
+            groups = _report_groups_or_raise(refusal)
+        remote_cc = svc.list_departments(None, profile=PROFILE_REMOTE_CC)
+        if int(department_id) not in {d["department_id"] for d in remote_cc}:
+            raise DialListError("Это не отдел раздела «Удаленный КЦ»", 403)
         return groups
 
     def _seats_anyone():
@@ -1736,14 +1760,7 @@ def build_dial_list_blueprint(*, db, require_api_key, build_cors_preflight_respo
 
         Глава «Регионов» (DIAL_LIST_GROUP_REPORT_HEAD_CODES) — только звонки людей своих групп, и
         только в отделах раздела."""
-        groups = None
-        try:
-            _manager(department_id)
-        except DialListError as refusal:
-            groups = _report_groups_or_raise(refusal)
-            remote_cc = svc.list_departments(None, profile=PROFILE_REMOTE_CC)
-            if int(department_id) not in {d["department_id"] for d in remote_cc}:
-                raise DialListError("Это не отдел раздела «Удаленный КЦ»", 403)
+        groups = _export_groups(department_id)
         _requester_id, requester = _operator()
         try:
             day_from, day_to = calls_export_report.parse_days(request.args.get('date_from'),
@@ -1760,6 +1777,61 @@ def build_dial_list_blueprint(*, db, require_api_key, build_cors_preflight_respo
                  day_from, day_to, '' if groups is None else f" (группы {[g['id'] for g in groups]})", written)
         return send_file(stream, mimetype=XLSX_MIME, as_attachment=True,
                          download_name=calls_export_report.report_filename(day_from, day_to))
+
+    # ── время работы на обзвоне ─────────────────────────────────────────────
+    # Владелец, 17.12.2026: «такой же отчет можно было выгрузить на сайте с возможностью выбора отдела и т.д в удаленном
+    # кц». Права — как у «Детализации»: руководитель раздела — всех, глава «Регионов» — людей своих групп.
+    def _work_time_days():
+        try:
+            return work_time.parse_days(request.args.get('date_from'), request.args.get('date_to'))
+        except ValueError as exc:
+            raise DialListError(str(exc))
+
+    def _work_time_ids(name):
+        """Числа из ?name=1,2 (пусто — []); не числа — отказ словами, а не молчаливый отчёт по всем."""
+        text = (request.args.get(name) or '').strip()
+        if not text:
+            return []
+        parts = [part.strip() for part in text.split(',')]
+        if not all(part.isascii() and part.isdigit() and len(part) < 10 for part in parts):
+            raise DialListError(f"{name}: ожидаются номера через запятую")
+        return [int(part) for part in parts]
+
+    @bp.route('/api/dial_list/departments/<int:department_id>/work_time/options', methods=['GET', 'OPTIONS'])
+    @require_api_key
+    @_guard
+    def work_time_options(department_id):
+        """Отделы и сотрудники, звонившие в выбранные дни, — для списков панели «Время работы»."""
+        groups = _export_groups(department_id)
+        day_from, day_to = _work_time_days()
+        return jsonify({"status": "success", "first_day": work_time.first_day().isoformat(),
+                        "departments": svc.work_time_options(department_id, day_from, day_to, groups=groups)}), 200
+
+    @bp.route('/api/dial_list/departments/<int:department_id>/work_time/export', methods=['GET', 'OPTIONS'])
+    @require_api_key
+    @_guard
+    def work_time_export_file(department_id):
+        """Сколько часов отработали на обзвоне за дни ?date_from=&date_to= — xlsx (dial_list/work_time_export.py).
+        home_department_id — отдел сотрудника в день звонка, operator_ids — поимённо; пусто — все. Никто из выбранных не
+        звонил — 404 с кодом: сайт скажет словами."""
+        groups = _export_groups(department_id)
+        _requester_id, requester = _operator()
+        day_from, day_to = _work_time_days()
+        home = _work_time_ids('home_department_id')
+        if len(home) > 1:
+            raise DialListError("home_department_id: один отдел")
+        operator_ids = _work_time_ids('operator_ids')
+        stream, written, home_name = svc.work_time_export(
+            department_id, day_from, day_to, home_department_id=home[0] if home else None, operator_ids=operator_ids,
+            generated_by=(requester[2] if len(requester) > 2 else '') or '', groups=groups)
+        if not written:
+            return jsonify({"error": "За выбранные дни по обзвону никто не звонил",
+                            "code": "DIAL_LIST_WORK_TIME_EMPTY"}), 404
+        log.info("dial_list: время работы отдела %s за %s..%s (отдел сотрудников %s, поимённо %d%s) — %d дней",
+                 department_id, day_from, day_to, home[0] if home else 'все', len(operator_ids),
+                 '' if groups is None else f", группы {[g['id'] for g in groups]}", written)
+        return send_file(stream, mimetype=XLSX_MIME, as_attachment=True,
+                         download_name=work_time_export.report_filename(day_from, day_to, home_name))
 
     # Водители базы месяца «Активации водителей» в Excel (владелец, 30.11.2026: «нету выгрузки в excel» — «обе»).
     @bp.route('/api/dial_list/departments/<int:department_id>/leads/export', methods=['GET', 'OPTIONS'])

@@ -794,11 +794,15 @@ class LeadsJournalTests(unittest.TestCase):
         # Карточка, «вернуть», «исключить», «проверить подписание», заметка, запись, список,
         # починка автосброса (13.10.2026), детализация звонков (15.10.2026), дополнительные номера
         # водителя — список с добавлением и удаление (#469, п. 5), водители базы «Активации» в Excel (30.11.2026) — и
-        # детальный отчёт по подписанию (11.12.2026).
-        self.assertEqual(len(routes), 13)
+        # детальный отчёт по подписанию (11.12.2026), «Время работы» — списки для выбора и сам отчёт (17.12.2026).
+        self.assertEqual(len(routes), 15)
         for chunk in routes:
-            self.assertIn('_manager(', chunk, 'ручка журнала без проверки зоны руководителя')
+            # _export_groups — то же _manager, а отказавшему ещё и «глава „Регионов“ — только свои группы».
+            self.assertTrue('_manager(' in chunk or '_export_groups(department_id)' in chunk,
+                            'ручка журнала без проверки зоны руководителя: ' + chunk[:120])
             self.assertIn('@require_api_key', chunk)
+        export_groups = src.split('def _export_groups(department_id):')[1].split('def _seats_anyone')[0]
+        self.assertIn('_manager(department_id)', export_groups)
         self.assertNotIn('/api/operator/', journal_part)
 
 

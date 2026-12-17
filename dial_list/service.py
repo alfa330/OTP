@@ -11660,6 +11660,53 @@ class DialListService:
                 generated_by=generated_by, text_warning_patch=text_warning_patch)
         return (stream, written, period) if written else (None, 0, period)
 
+    def _work_time_people(self, department_id, day_from, day_to, groups=None):
+        """Кто обзванивал базу удалённого КЦ за период (work_time.Person). У Тез и обзвонов СЗоК отчёта нет — 409."""
+        from . import work_time
+        department_id = int(department_id)
+        if is_autodial(self.department_settings(department_id)):
+            raise DialListError(work_time.NOT_REMOTE_CC, 409)
+        group_ids = None if groups is None else [int(g["id"]) for g in groups]
+        with self.db._get_cursor() as cur:
+            return work_time.fetch_people(cur, department_id, day_from, day_to, group_ids=group_ids)
+
+    def work_time_options(self, department_id, day_from, day_to, groups=None):
+        """Отделы и сотрудники для выбора в панели «Время работы» — только те, кто звонил в эти дни."""
+        from . import work_time
+        return work_time.options(self._work_time_people(department_id, day_from, day_to, groups=groups))
+
+    def work_time_export(self, department_id, day_from, day_to, home_department_id=None, operator_ids=None,
+                         generated_by="", groups=None):
+        """«Время работы» раздела «Удаленный КЦ» (work_time.py, work_time_export.py; владелец, 17.12.2026) → (поток xlsx,
+        дней, название выбранного отдела); никто из выбранных не звонил — (None, 0, '').
+
+        home_department_id — отдел СОТРУДНИКА в день звонка (None — все), operator_ids — поимённый отбор, groups — только
+        люди этих групп (отчёт главы по своей группе). Операторы читаются пачками, каждая — своей короткой транзакцией:
+        за два месяца у них сотни тысяч событий статусов, держать их в памяти разом и одно соединение на весь расчёт
+        незачем."""
+        from . import work_time, work_time_export
+        people = work_time.chosen(self._work_time_people(department_id, day_from, day_to, groups=groups),
+                                  home_department_id, operator_ids)
+        if not people:
+            return None, 0, ""
+        home = people[0].department if home_department_id is not None else ""
+        operators = sorted({p.operator_id for p in people})
+        now, days = work_time.local_now(), []
+        for start in range(0, len(operators), work_time.OPERATORS_CHUNK):
+            chunk = set(operators[start:start + work_time.OPERATORS_CHUNK])
+            with self.db._get_cursor() as cur:
+                raw = work_time.fetch_operators(cur, department_id, chunk, day_from, day_to, now=now)
+            for person in people:
+                if person.operator_id in chunk:
+                    days.extend(work_time.person_days(person, raw[person.operator_id]))
+        stream, written = work_time_export.build_workbook(
+            days, day_from=day_from, day_to=day_to, home=home, generated_by=generated_by,
+            selected_operators=len({int(x) for x in operator_ids}) if operator_ids else 0,
+            # В подписи — действующие группы, как у «Детализации».
+            groups=None if groups is None else ([g["name"] for g in groups if g.get("active", True)]
+                                                or [g["name"] for g in groups]))
+        return (stream, written, home) if written else (None, 0, "")
+
     # Звонки из телефона по людям и дням — для «Звонков» «Учёта часов» (HOURS_CALLS_DEPARTMENT_CODES).
     # День — по Алматы, звонок — по началу попытки; границы периода — моменты, как у
     # _DAY_RESULTS_SQL (индекс по requested_at работает). Базы — любые: человек считается по своим
