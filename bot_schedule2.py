@@ -469,6 +469,9 @@ TEZ_BINOTEL_SAMPLE_CAP = _env_int('TEZ_BINOTEL_SAMPLE_CAP', 500, minimum=1, maxi
 # из корпоративной сети.
 CDR_CALL_DISTRIBUTION_DEPARTMENT_CODE = (os.getenv('CDR_CALL_DISTRIBUTION_DEPARTMENT_CODE') or 'op').strip().lower() or 'op'
 CDR_RANDOM_CALL_MODELS = {'op_osnova', 'op_potok', 'op_yandex_reg'}
+# СЗоВ на той же станции с 18.12.2026 (szov_station/merge.py): его звонки на оценку берутся теми же
+# функциями из своей таблицы касаний. Чат-менеджеры в деление не входят, как и при Oktell.
+SZOV_STATION_CALL_MODELS = {'operator'}
 # Период выборки: касания лежат у нас все, ограничение — только чтобы модалка не
 # предлагала полугодовой диапазон; месяц с запасом на выбор «весь месяц».
 CDR_RANDOM_CALL_MAX_DAYS = _env_int('CDR_RANDOM_CALL_MAX_DAYS', 31, minimum=1, maximum=366)
@@ -6840,7 +6843,7 @@ def api_ai_qa_pull_call():
                                               settings.get('max_duration_sec')),
                     **kwargs)
             else:
-                response = _oktell_random_call(**kwargs)
+                response = _szov_random_call(**kwargs)
 
             status = response[1] if isinstance(response, tuple) else 200
             # Следующего оператора пробуем на 404 «у этого пусто» и на явно
@@ -7091,14 +7094,16 @@ def _ai_qa_sample_department_members(code):
     return db.get_department_member_ids(department_id) if department_id else set()
 
 
-def _ai_qa_sample_cdr_candidates(day):
+def _ai_qa_sample_cdr_candidates(day, szov=False):
     """Отдел продаж: звонки дня из своих касаний CDR — к станции ни одного запроса.
     Круг операторов тот же, что у ночного «Деления звонков» (звонковые модели,
-    внутренний номер), без уволенных: их номер мог перейти к новичку."""
+    внутренний номер), без уволенных: их номер мог перейти к новичку.
+    szov — то же для СЗоВ: станция одна, касания и модель направления свои."""
     from cdr import queries as cdr_queries, touches as cdr_touches
     from call_qa import daily_sample as qa_sample
     min_d, max_d = _ai_qa_sample_durations()
-    department_id = _call_distribution_department_id_by_code(CDR_CALL_DISTRIBUTION_DEPARTMENT_CODE)
+    department_id = _call_distribution_department_id_by_code(
+        OKTELL_CALL_DISTRIBUTION_DEPARTMENT_CODE if szov else CDR_CALL_DISTRIBUTION_DEPARTMENT_CODE)
     # Номер ведёт к тому, за кем он закреплён СЕЙЧАС. Уволенного из круга убираем
     # (его номер мог перейти к новичку), а новичка, принятого ПОСЛЕ дня выборки,
     # тоже: звонки того дня он сделать не мог — на его номере работал предшественник.
@@ -7116,7 +7121,8 @@ def _ai_qa_sample_cdr_candidates(day):
                 or (hired is not None and hired > day)):
             excluded.add(int(row[0]))
     by_sip = {}
-    for op_id, name, sip in _cdr_distribution_operators(department_id):
+    for op_id, name, sip in _cdr_distribution_operators(
+            department_id, *((SZOV_STATION_CALL_MODELS,) if szov else ())):
         if op_id not in excluded:
             by_sip.setdefault(str(sip).strip(), []).append((op_id, name))
     # Номер, закреплённый сразу за двумя действующими, не говорит, чей это звонок.
@@ -7126,7 +7132,8 @@ def _ai_qa_sample_cdr_candidates(day):
     directions = qa_sample.operator_directions([op_id for op_id, _ in owner.values()])
     with db._get_cursor() as cursor:
         rows = cdr_queries.sample_day_calls(
-            cursor, list(owner), day, [cdr_touches.TYPE_IN, cdr_touches.TYPE_OUT], min_d, max_d)
+            cursor, list(owner), day, [cdr_touches.TYPE_IN, cdr_touches.TYPE_OUT], min_d, max_d,
+            zone='szov' if szov else 'op')
     candidates, seen = [], set()
     for row in rows:
         linkedid = str(row['linkedid'])
@@ -7182,6 +7189,21 @@ def _ai_qa_sample_cdr_audio_state(imported_id):
     if not job or job.get('status') in ('missing', 'error'):
         return qa_sample.AUDIO_MISSING
     return qa_sample.AUDIO_PENDING
+
+
+def _ai_qa_sample_szov_candidates(day):
+    """СЗоВ: с суток переноса звонки дня лежат в касаниях станции, раньше — в Oktell."""
+    moved = _szov_station_first_day()
+    if moved is not None and day >= moved:
+        return _ai_qa_sample_cdr_candidates(day, szov=True)
+    return _ai_qa_sample_oktell_candidates(day)
+
+
+def _ai_qa_sample_szov_import(candidate):
+    """Звонок станции несёт ссылку на запись, звонок Oktell — нет: по ней и выбираем путь."""
+    if candidate['row'].get('recording_url'):
+        return _ai_qa_sample_cdr_import(candidate)
+    return _ai_qa_sample_oktell_import(candidate)
 
 
 def _ai_qa_sample_oktell_candidates(day):
@@ -7342,11 +7364,13 @@ def _ai_qa_sample_remote_cc_import(candidate):
 
 def _ai_qa_sample_pbx_audio_state(imported_id):
     """Oktell и Binotel: запись в облаке — готово, иначе докачка тем же путём, что у
-    аудио-ручки журнала (_ensure_imported_call_audio)."""
+    аудио-ручки журнала (_ensure_imported_call_audio). Звонок СЗоВ со станции — заказ мосту."""
     from call_qa import daily_sample as qa_sample
     rec = db.get_imported_call_audio(imported_id)
     if not rec:
         return qa_sample.AUDIO_MISSING
+    if str(rec.get('notes') or '').endswith(':cdr'):
+        return _ai_qa_sample_cdr_audio_state(imported_id)
     if rec.get('audio_path') or _ensure_imported_call_audio(imported_id, rec):
         return qa_sample.AUDIO_READY
     return qa_sample.AUDIO_PENDING
@@ -7443,8 +7467,8 @@ def _ai_qa_sample_sources():
                              import_call=_ai_qa_sample_cdr_import,
                              audio_state=_ai_qa_sample_cdr_audio_state),
         qa_sample.CallSource(department=OKTELL_CALL_DISTRIBUTION_DEPARTMENT_CODE,
-                             candidates=_ai_qa_sample_oktell_candidates,
-                             import_call=_ai_qa_sample_oktell_import,
+                             candidates=_ai_qa_sample_szov_candidates,
+                             import_call=_ai_qa_sample_szov_import,
                              audio_state=_ai_qa_sample_pbx_audio_state),
         qa_sample.CallSource(department=TEZ_CALL_DISTRIBUTION_DEPARTMENT_CODE,
                              candidates=_ai_qa_sample_binotel_candidates,
@@ -7452,7 +7476,7 @@ def _ai_qa_sample_sources():
                              audio_state=_ai_qa_sample_pbx_audio_state),
         # База удалённого КЦ — направление «Обзвон — подписание АВР» отдела СЗоВ (SZOV-2):
         # 30 случайных разговоров и сверх них — звонки под триггерами фрода. Источник
-        # второй у СЗоВ, после Oktell: проверка записи у отдела общая (pbx_audio_state).
+        # второй у СЗоВ, после его линии: проверка записи у отдела общая (pbx_audio_state).
         qa_sample.CallSource(department=call_qa_config.SZOV_DEPARTMENT_CODE,
                              candidates=qa_remote_cc.candidates,
                              import_call=_ai_qa_sample_remote_cc_import,
@@ -22957,8 +22981,9 @@ def _binotel_random_call(*, operator_id, operator_name, requester_id, incoming, 
 
 def _cdr_random_call(*, operator_id, operator_name, requester_id, incoming, outgoing,
                      date_from, date_to, min_duration_sec=None, max_duration_sec=None,
-                     count=1, source='random', phone=None):
+                     count=1, source='random', phone=None, zone='op'):
     """«Случайный звонок» для отдела продаж из касаний CDR (мост FreePBX). Возвращает Flask-ответ.
+    zone='szov' — то же для СЗоВ: станция одна, касания своей таблицей (зовёт _szov_random_call).
 
     Кандидаты — из СВОЕЙ базы (cdr_touches): к станции ни одного запроса, выборка
     мгновенная. Оператор — по внутреннему номеру касания (users.sip_number), как на табло
@@ -23009,7 +23034,7 @@ def _cdr_random_call(*, operator_id, operator_name, requester_id, incoming, outg
     with db._get_cursor() as cursor:
         rows = cdr_queries.sample_operator_calls(
             cursor, sip, day_from, day_to, call_types, min_d, max_d,
-            limit=CDR_RANDOM_CALL_SAMPLE_CAP, phone_suffix=phone)
+            limit=CDR_RANDOM_CALL_SAMPLE_CAP, phone_suffix=phone, zone=zone)
     if not rows:
         if phone:
             return jsonify({"error": "За период у оператора нет записанных звонков с этим номером",
@@ -23062,10 +23087,43 @@ def _cdr_random_call(*, operator_id, operator_name, requester_id, incoming, outg
     }), 200
 
 
+def _szov_random_call(*, date_from, date_to, min_duration_sec=None, max_duration_sec=None, **call):
+    """«Случайный звонок» СЗоВ: с суток переноса — из касаний станции (запись привозит мост), за дни
+    до них — из Oktell. Период через перенос: сначала станция, не нашлось — прежние дни.
+
+    Oktell выключен, а «Из АТС» перебирает людей: не ответил — десять минут не спрашиваем, и пустая
+    станция остаётся «звонков нет», а не отказом, на котором перебор бы остановился."""
+    moved = _szov_station_first_day()
+    try:
+        day_from, day_to = sorted(datetime.strptime(str(value), '%Y-%m-%d').date()
+                                  for value in (date_from, date_to))
+    except (TypeError, ValueError):
+        return jsonify({"error": "Укажите период (date_from, date_to в формате YYYY-MM-DD)"}), 400
+    empty = None
+    if moved is not None and day_to >= moved:
+        response = _cdr_random_call(
+            date_from=max(day_from, moved).isoformat(), date_to=day_to.isoformat(),
+            min_duration_sec=min_duration_sec, max_duration_sec=max_duration_sec, zone='szov', **call)
+        no_sip = _ai_qa_pull_response_code(response) == 'no_sip'
+        if day_from >= moved or not (response[1] == 404 or no_sip):
+            return response
+        day_to = moved - timedelta(days=1)
+        empty = response if no_sip else (jsonify({
+            "error": "С %s у оператора нет подходящих звонков, а прежние хранятся в Oktell — он сейчас не отвечает"
+                     % moved.strftime('%d.%m.%Y'), "code": "empty_window"}), 404)
+        if time.time() < _szov_oktell_skip['until']:
+            return empty
+    response = _oktell_random_call(date_from=day_from.isoformat(), date_to=day_to.isoformat(), **call)
+    if moved is None or response[1] not in (502, 503):
+        return response
+    _szov_oktell_skip['until'] = time.time() + _SZOV_OKTELL_SKIP_SECONDS
+    return empty or (jsonify({"error": _szov_line_refusal({'start_day': day_from})}), 502)
+
+
 @app.route('/api/call_evaluations/random_call', methods=['POST'])
 @require_api_key
 def fetch_random_evaluation_call():
-    """«Случайный звонок» для журнала (отдел СЗоВ через Oktell, отдел TEZ через Binotel).
+    """«Случайный звонок» для журнала (отдел СЗоВ — станция и Oktell, отдел TEZ через Binotel).
 
     Берёт из Oktell случайный записанный звонок выбранного оператора за период
     по фильтру исход/вход, которого ещё НЕ было в оценках, и сразу кладёт его в
@@ -23137,7 +23195,7 @@ def fetch_random_evaluation_call():
         if dept_code != OKTELL_CALL_DISTRIBUTION_DEPARTMENT_CODE:
             return jsonify({"error": "«Случайный звонок» доступен только для операторов СЗоВ, TEZ и отдела продаж"}), 400
 
-        return _oktell_random_call(
+        return _szov_random_call(
             operator_id=operator_id, operator_name=operator_name, requester_id=requester_id,
             incoming=incoming, outgoing=outgoing,
             date_from=data.get('date_from'), date_to=data.get('date_to'),
@@ -23599,7 +23657,7 @@ def sync_eval_calls_oktell():
         # Изоляция отделов: глава отдела распределяет звонки только своим операторам;
         # глобальный админ/супер-админ — по всем отделам.
         scope_dept = None if _is_global_admin_requester(importer[3], importer_id) else _department_scope_id_for_requester(importer_id)
-        result = sync_oktell_evaluation_calls(
+        result = sync_szov_evaluation_calls(
             month=month,
             date_from=date_from,
             date_to=date_to,
@@ -23621,19 +23679,11 @@ def sync_eval_calls_oktell():
             return jsonify({"error": f"Синхронизация пропущена: {reason or 'unknown'}", "sync": result}), 400
         if status == 'failed':
             return jsonify({"error": result.get('error') or "Синхронизация не выполнена", "sync": result}), 502
-        try:
-            result["call_end_party_backfill"] = backfill_oktell_call_end_parties(
-                batch_size=500, max_batches=8)
-        except Exception:
-            logging.exception("Manual Oktell call-end-party backfill failed")
-            result["call_end_party_backfill"] = {
-                "status": "failed",
-                "updated": 0,
-            }
+        result["call_end_party_backfill"] = _oktell_call_end_parties_after_run()
 
         return jsonify({
             "status": "success",
-            "message": "Пул звонков на оценку синхронизирован из Oktell",
+            "message": _szov_evaluation_calls_message(result),
             "sync": result
         }), 200
     except ValueError as e:
@@ -24653,6 +24703,13 @@ def _call_distribution_source_for_code(department_code):
     return CALL_DISTRIBUTION_SOURCE_BY_DEPARTMENT.get(str(department_code or '').strip().lower())
 
 
+def _call_distribution_source_name(source):
+    """Как назвать источник на экране: у СЗоВ ('oktell') с суток переноса это уже станция."""
+    if source == 'cdr' or (source == 'oktell' and _szov_station_first_day() is not None):
+        return 'FreePBX'
+    return {'oktell': 'Oktell', 'binotel': 'Binotel'}.get(source)
+
+
 def _call_distribution_operator_rows():
     """Операторы звонковой модели как [(id, name)] — чат-менеджеры исключены:
     «Деление звонков» про прослушку разговоров, у чатов свой отбор диалогов."""
@@ -24836,6 +24893,7 @@ def call_distribution_status():
             "department_name": (department or {}).get('name'),
             "departments": options,
             "source": source,
+            "source_name": _call_distribution_source_name(source),
             "can_run": bool((is_admin or is_head) and source),
             "run_job": _call_distribution_job_snapshot(department_id),
         }), 200
@@ -24848,8 +24906,8 @@ def call_distribution_status():
 def call_distribution_run():
     """Запуск добора пула до нормы для ВЫБРАННОГО отдела («Деление звонков»).
 
-    Куда идти за звонками, решает отдел, а не эндпоинт: СЗоВ обслуживает Oktell
-    (синхронно, вместе с аудио — так работало и раньше), ТЭЗ — Binotel (фоном:
+    Куда идти за звонками, решает отдел, а не эндпоинт: у СЗоВ с 18.12.2026 станция, за
+    дни до переноса — Oktell (синхронно, вместе с аудио), ТЭЗ — Binotel (фоном:
     месяц читается по дням, это минута с лишним, а запись докачивается после).
     Отдел без телефонии отвечает 400 — у него раздел только на просмотр.
     """
@@ -24928,8 +24986,8 @@ def call_distribution_run():
                 "source": source,
                 "department_id": department_id,
             }), 200
-        # --- Oktell / СЗоВ: синхронный прогон, как и до появления селектора отделов ---
-        result = sync_oktell_evaluation_calls(
+        # --- СЗоВ: станция и Oktell, синхронный прогон, как и до появления селектора отделов ---
+        result = sync_szov_evaluation_calls(
             month=month,
             triggered_by='manual',
             force=True,
@@ -24949,16 +25007,11 @@ def call_distribution_run():
             return jsonify({"error": f"Синхронизация пропущена: {reason or 'unknown'}", "sync": result}), 400
         if status == 'failed':
             return jsonify({"error": result.get('error') or "Распределение не выполнено", "sync": result}), 502
-        try:
-            result["call_end_party_backfill"] = backfill_oktell_call_end_parties(
-                batch_size=500, max_batches=8)
-        except Exception:
-            logging.exception("Manual Oktell call-end-party backfill failed")
-            result["call_end_party_backfill"] = {"status": "failed", "updated": 0}
+        result["call_end_party_backfill"] = _oktell_call_end_parties_after_run()
 
         return jsonify({
             "status": "success",
-            "message": "Пул звонков на оценку синхронизирован из Oktell",
+            "message": _szov_evaluation_calls_message(result),
             "sync": result,
             "source": source,
             "department_id": department_id,
@@ -41152,7 +41205,7 @@ def sync_oktell_evaluation_calls(month=None, date_from=None, date_to=None, trigg
         allowed_operator_ids = (
             db.get_department_member_ids(department_id) if department_id is not None else None
         )
-        per_month = []
+        per_month, filled = [], set()
         grand_added = 0
         grand_ops = 0
         grand_audio_requested = 0
@@ -41250,10 +41303,9 @@ def sync_oktell_evaluation_calls(month=None, date_from=None, date_to=None, trigg
                     importer_id=importer_id,
                 )
                 month_added = int(import_result.get('imported') or 0)
-                ready_operators = sum(
-                    1 for row in prepared_payload.get('distribution', [])
-                    if row.get('calls')
-                )
+                ready = [row for row in prepared_payload.get('distribution', []) if row.get('calls')]
+                ready_operators = len(ready)
+                filled.update(str(row.get('operator') or '') for row in ready)
             grand_added += month_added
             grand_ops += ready_operators
             grand_audio_requested += int(audio_result.get('requested') or 0)
@@ -41288,6 +41340,7 @@ def sync_oktell_evaluation_calls(month=None, date_from=None, date_to=None, trigg
             'audio_missing': grand_audio_missing,
             'audio_failed': grand_audio_failed,
             'per_month': per_month,
+            'filled': sorted(filled),
             'min_duration_sec': min_d,
             'max_duration_sec': max_d,
             'elapsed_seconds': round(time.time() - started, 2),
@@ -41687,7 +41740,7 @@ def sync_binotel_evaluation_calls(month=None, triggered_by='scheduler', force=Fa
 CDR_EVAL_SYNC_LOCK = threading.Lock()
 
 
-def _cdr_distribution_operators(department_id):
+def _cdr_distribution_operators(department_id, models=CDR_RANDOM_CALL_MODELS):
     """[(op_id, name, sip)] операторов звонковых направлений отдела с внутренним номером."""
     from cdr import queries as cdr_queries
     allowed = db.get_department_member_ids(department_id) if department_id else set()
@@ -41701,19 +41754,20 @@ def _cdr_distribution_operators(department_id):
     result = []
     for op_id, name in ops:
         info = meta.get(op_id) or {}
-        if info.get('model') not in CDR_RANDOM_CALL_MODELS or not info.get('sip'):
+        if info.get('model') not in models or not info.get('sip'):
             continue
         result.append((op_id, name, info['sip']))
     return result
 
 
 def sync_cdr_evaluation_calls(month=None, triggered_by='scheduler', force=False,
-                              importer_id=None, department_id=None):
+                              importer_id=None, department_id=None, szov_from=None):
     """Норма-ориентированное распределение звонков на оценку для отдела продаж из касаний CDR.
 
     department_id — отдел, чьим операторам добираем пул (None → отдел продаж). force=True
     игнорирует флаг enabled в настройках. Диапазон длительности — общие настройки
-    «Деления звонков» (у входящих ОП talk_seconds включает ожидание в очереди)."""
+    «Деления звонков» (у входящих ОП talk_seconds включает ожидание в очереди).
+    szov_from — сутки, с которых на станции СЗоВ: прогон по его операторам и его касаниям."""
     from cdr import queries as cdr_queries, touches as cdr_touches
     started = time.time()
     settings = db.get_call_distribution_settings()
@@ -41724,8 +41778,9 @@ def sync_cdr_evaluation_calls(month=None, triggered_by='scheduler', force=False,
     max_d = int(settings.get('max_duration_sec') or 0)
     months = _oktell_eval_active_months(month)
     if department_id is None:
-        department_id = _call_distribution_department_id_by_code(CDR_CALL_DISTRIBUTION_DEPARTMENT_CODE)
-    operators = _cdr_distribution_operators(department_id)
+        department_id = _call_distribution_department_id_by_code(
+            OKTELL_CALL_DISTRIBUTION_DEPARTMENT_CODE if szov_from else CDR_CALL_DISTRIBUTION_DEPARTMENT_CODE)
+    operators = _cdr_distribution_operators(department_id, *((SZOV_STATION_CALL_MODELS,) if szov_from else ()))
     if not operators:
         return {'status': 'skipped', 'reason': 'no_department_members',
                 'triggered_by': triggered_by, 'months': months}
@@ -41736,7 +41791,7 @@ def sync_cdr_evaluation_calls(month=None, triggered_by='scheduler', force=False,
         name_by_op = {op_id: name for op_id, name, _ in operators}
         sip_by_op = {op_id: sip for op_id, _, sip in operators}
         today = datetime.now(ZoneInfo('Asia/Almaty')).date()
-        per_month = []
+        per_month, filled = [], set()
         grand_added = grand_ops = grand_audio = grand_foreign = 0
         for mstr in months:
             # 1) кому и сколько добирать — та же формула, что у СЗоВ и ТЭЗ.
@@ -41758,6 +41813,10 @@ def sync_cdr_evaluation_calls(month=None, triggered_by='scheduler', force=False,
             y, mo = int(mstr[:4]), int(mstr[5:7])
             day_from = dt_date(y, mo, 1)
             day_to = min(dt_date(y + mo // 12, mo % 12 + 1, 1) - timedelta(days=1), today)
+            if szov_from:
+                day_from = max(day_from, szov_from)
+                if day_from > day_to:
+                    continue                            # месяц целиком до переноса — его добирает Oktell
             existing = db.get_imported_call_keys_for_month(mstr)
             month_added = ready_operators = month_audio = month_foreign = 0
             for op_id, need in need_by_op.items():
@@ -41766,7 +41825,7 @@ def sync_cdr_evaluation_calls(month=None, triggered_by='scheduler', force=False,
                     rows = cdr_queries.sample_operator_calls(
                         cursor, sip, day_from, day_to,
                         [cdr_touches.TYPE_IN, cdr_touches.TYPE_OUT], min_d, max_d,
-                        limit=CDR_RANDOM_CALL_SAMPLE_CAP)
+                        limit=CDR_RANDOM_CALL_SAMPLE_CAP, zone='szov' if szov_from else 'op')
                 already = set(existing.get(op_id) or set())
                 taken = 0
                 for row in rows:                       # уже в случайном порядке
@@ -41799,6 +41858,7 @@ def sync_cdr_evaluation_calls(month=None, triggered_by='scheduler', force=False,
                 if taken:
                     month_added += taken
                     ready_operators += 1
+                    filled.add(name_by_op.get(op_id) or '')
             grand_added += month_added
             grand_ops += ready_operators
             grand_audio += month_audio
@@ -41810,7 +41870,7 @@ def sync_cdr_evaluation_calls(month=None, triggered_by='scheduler', force=False,
         return {
             'status': 'success', 'source': 'cdr', 'triggered_by': triggered_by, 'months': months,
             'operators': grand_ops, 'added': grand_added, 'audio_pending': grand_audio,
-            'foreign_recordings': grand_foreign, 'per_month': per_month,
+            'foreign_recordings': grand_foreign, 'per_month': per_month, 'filled': sorted(filled),
             'min_duration_sec': min_d, 'max_duration_sec': max_d,
             'elapsed_seconds': round(time.time() - started, 2),
         }
@@ -41823,6 +41883,70 @@ def sync_cdr_evaluation_calls(month=None, triggered_by='scheduler', force=False,
             CDR_EVAL_SYNC_LOCK.release()
         except Exception:
             pass
+
+
+def sync_szov_evaluation_calls(month=None, date_from=None, date_to=None, triggered_by='scheduler',
+                               force=False, importer_id=None, department_id=None):
+    """«Деление звонков» СЗоВ: сначала звонки станции (с суток переноса), затем недостающее до нормы —
+    из Oktell за месяц, в котором есть дни до переноса. Выключенный Oktell прогон не срывает: добранное
+    со станции остаётся, причина — в поле oktell."""
+    moved = _szov_station_first_day()
+    common = dict(triggered_by=triggered_by, force=force, importer_id=importer_id)
+    if moved is None or department_id not in (
+            None, _call_distribution_department_id_by_code(OKTELL_CALL_DISTRIBUTION_DEPARTMENT_CODE)):
+        return sync_oktell_evaluation_calls(month=month, date_from=date_from, date_to=date_to,
+                                            department_id=department_id, **common)
+    months = _oktell_eval_active_months(month, date_from, date_to)
+    parts = [sync_cdr_evaluation_calls(month=item, szov_from=moved, **common)
+             for item in months if item >= moved.strftime('%Y-%m')]
+    oktell = None
+    before = [item for item in months if '%s-01' % item < moved.isoformat()]
+    if before and time.time() >= _szov_oktell_skip['until']:
+        for item in before:
+            part = sync_oktell_evaluation_calls(month=item, department_id=department_id, **common)
+            if part.get('status') == 'failed':
+                _szov_oktell_skip['until'] = time.time() + _SZOV_OKTELL_SKIP_SECONDS
+                logging.warning("Деление звонков СЗоВ: Oktell за %s не ответил: %s", item, part.get('error'))
+                oktell = 'unavailable'
+                break
+            parts.append(part)
+    elif before:
+        oktell = 'unavailable'
+    done = [part for part in parts if part.get('status') == 'success']
+    if not done:
+        return parts[0] if parts else {
+            'status': 'failed', 'triggered_by': triggered_by, 'months': months,
+            'error': _szov_line_refusal({'start_day': dt_date(int(before[0][:4]), int(before[0][5:7]), 1)})}
+    return {
+        'status': 'success', 'triggered_by': triggered_by, 'months': months, 'oktell': oktell,
+        'operators': len({name for part in done for name in part.get('filled') or ()}),
+        **{name: sum(int(part.get(name) or 0) for part in done)
+           for name in ('added', 'audio_pending', 'audio_requested', 'audio_ready', 'audio_missing', 'audio_failed',
+                        'foreign_recordings')},
+        'per_month': [row for part in done for row in part.get('per_month') or ()],
+        'elapsed_seconds': round(sum(float(part.get('elapsed_seconds') or 0) for part in done), 2),
+    }
+
+
+def _szov_evaluation_calls_message(result):
+    text = "Пул звонков на оценку добран"
+    if result.get('audio_pending'):
+        text += ", записи приедут со станции"
+    if result.get('oktell'):
+        text += ". Дни до переноса не добраны: Oktell не отвечает"
+    return text
+
+
+def _oktell_call_end_parties_after_run():
+    """Сторону завершения у звонков Oktell добираем следом за ручным запуском. Oktell только что не
+    ответил — второй раз не ждём."""
+    if time.time() < _szov_oktell_skip['until']:
+        return {"status": "skipped", "reason": "oktell_unavailable", "updated": 0}
+    try:
+        return backfill_oktell_call_end_parties(batch_size=500, max_batches=8)
+    except Exception:
+        logging.exception("Manual Oktell call-end-party backfill failed")
+        return {"status": "failed", "updated": 0}
 
 
 def _ws_time_to_minutes(value):
@@ -62723,7 +62847,7 @@ async def run_oktell_operator_statuses_sync_async(triggered_by='scheduler'):
     try:
         dist = await loop.run_in_executor(
             executor_pool,
-            lambda: sync_oktell_evaluation_calls(triggered_by='scheduler-after-status')
+            lambda: sync_szov_evaluation_calls(triggered_by='scheduler-after-status')
         )
         logging.info("Post-status eval distribution: %s", (dist or {}).get('status'))
     except Exception:

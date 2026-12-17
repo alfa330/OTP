@@ -203,7 +203,7 @@ class CallDistributionBackendWiringTests(unittest.TestCase):
         self.assertIn("_call_distribution_resolve_department(", run)
         self.assertIn("if source == 'binotel':", run)
         self.assertIn("_start_binotel_distribution_job(department_id, month, requester_id)", run)
-        self.assertIn("sync_oktell_evaluation_calls(", run)
+        self.assertIn("sync_szov_evaluation_calls(", run)
         self.assertIn("department_id=department_id", run)
         # Отдел без телефонии не запускает распределение молча «в никуда».
         self.assertIn("нет интеграции с телефонией", run)

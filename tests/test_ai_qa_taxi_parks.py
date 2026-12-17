@@ -51,6 +51,8 @@ class TaxiParksTests(unittest.TestCase):
                 client_phone TEXT, channel_name TEXT, wz_channel_id TEXT, source TEXT);
             CREATE TABLE cdr_touches (linkedid TEXT, phone TEXT, call_type TEXT, queue TEXT,
                 line_number TEXT, call_day DATE);
+            CREATE TABLE cdr_touches_szov (linkedid TEXT, phone TEXT, call_type TEXT, queue TEXT,
+                line_number TEXT, call_day DATE);
             INSERT INTO departments VALUES (1, 'op'), (2, 'szov'), (3, 'tez');
             INSERT INTO directions VALUES (10, 1), (20, 2), (30, 3);
             INSERT INTO users VALUES (1, 10, 1), (2, 20, 2), (3, 30, 3);
@@ -113,6 +115,16 @@ class TaxiParksTests(unittest.TestCase):
         items = [{"id": "cdr-1", "subject": "cdr_touch", "phone": phone}
                  for phone in ("87770000001", "77770000099", "999")]
         self.assertEqual(self.attach(items, "op"), ["iTaxi", "Jana такси", None])
+
+    def test_szov_call_from_the_station_is_labelled_like_an_oktell_one(self):
+        """С 18.12.2026 СЗоВ на FreePBX: парк — по очереди линии, подпись та же, что у звонков Oktell."""
+        self.db.executescript("""
+            INSERT INTO imported_calls VALUES (4, 2, '1797500000.5', '77770000008', NULL);
+            INSERT INTO cdr_touches_szov VALUES
+                ('1797500000.5', '7770000008', 'Входящий', '3108', NULL, '2026-12-18');
+        """)
+        self.assertEqual(self.attach([{"id": 4, "subject_kind": "imported_call"}, {"id": 1}]), ["Jana такси", "iTaxi"])
+        self.oktell.assert_not_called()
 
     def test_outgoing_uses_line_not_autodial_queue(self):
         self.db.execute("INSERT INTO cdr_touches VALUES (?, ?, ?, ?, ?, ?)",

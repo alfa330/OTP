@@ -52,6 +52,8 @@ class CallRouteTests(unittest.TestCase):
                 external_id TEXT, phone_number TEXT, notes TEXT);
             CREATE TABLE cdr_touches (linkedid TEXT, phone TEXT, call_type TEXT, queue TEXT,
                 line_number TEXT, call_day DATE);
+            CREATE TABLE cdr_touches_szov (linkedid TEXT, phone TEXT, call_type TEXT, queue TEXT,
+                line_number TEXT, call_day DATE);
             CREATE TABLE tez_lead_calls (general_call_id TEXT PRIMARY KEY, call_type INTEGER);
             INSERT INTO departments VALUES (1, 'op'), (2, 'szov'), (3, 'tez');
             INSERT INTO directions VALUES (10, 1), (20, 2), (30, 3);
@@ -121,6 +123,17 @@ class CallRouteTests(unittest.TestCase):
         # На A-стороне исходящего — внутренний номер оператора, а не номер компании.
         self.assertEqual(self.load("imported_call", 4),
                          {"direction": "out", "client": "7070000004", "line": None})
+
+    def test_szov_call_from_the_station_shows_the_line_of_its_queue(self):
+        """С 18.12.2026 СЗоВ на FreePBX: касание — в своей таблице, линию называет очередь."""
+        self.db.executescript("""
+            INSERT INTO imported_calls VALUES (8, 2, '1797500000.5', '77770000008', 'random:5:cdr');
+            INSERT INTO cdr_touches_szov VALUES
+                ('1797500000.5', '7770000008', 'Входящий', '3108', NULL, '2026-12-18');
+        """)
+        self.assertEqual(self.load("imported_call", 8),
+                         {"direction": "in", "client": "7770000008", "line": "7001222322"})
+        self.oktell.assert_not_called()
 
     def test_old_szov_row_without_source_tail_is_recognised_by_uuid(self):
         self.assertEqual(self.load("imported_call", 6)["line"], "7071112233")

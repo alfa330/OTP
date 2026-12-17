@@ -12792,6 +12792,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
             const [cdDepartments, setCdDepartments] = useState([]);
             const [cdDeptId, setCdDeptId] = useState(null);
             const [cdSource, setCdSource] = useState(null);
+            const [cdSourceName, setCdSourceName] = useState(null);
             const [cdCanRun, setCdCanRun] = useState(false);
             const [cdJob, setCdJob] = useState(null);
             const cdToast = (m, t) => { try { (typeof showToast === 'function' ? showToast : fallbackToast)(m, t); } catch (_) {} };
@@ -12807,6 +12808,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                     setCdDepartments(Array.isArray(d.departments) ? d.departments : []);
                     setCdDeptId(d.department_id ?? null);
                     setCdSource(d.source ?? null);
+                    setCdSourceName(d.source_name ?? null);
                     setCdCanRun(Boolean(d.can_run));
                     setCdJob(d.run_job || null);
                     if (d.settings) {
@@ -13983,7 +13985,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 pool: a.pool + (Number(r.pool_display ?? r.coverage ?? r.in_pool) || 0),
                 ev: a.ev + (Number(r.evaluated) || 0),
             }), { norm: 0, pool: 0, ev: 0 });
-            const cdSourceLabel = cdSource === 'oktell' ? 'Oktell' : cdSource === 'binotel' ? 'Binotel' : null;
+            const cdSourceLabel = cdSourceName || ({ oktell: 'Oktell', binotel: 'Binotel', cdr: 'FreePBX' })[cdSource] || null;
             const cdDeptName = (cdDepartments.find((d) => d.id === cdDeptId) || {}).name || '';
             const cdJobProgress = cdJob?.progress || null;
             const cdJobPct = cdJobProgress?.total ? Math.min(100, Math.round((cdJobProgress.done / cdJobProgress.total) * 100)) : 0;
@@ -14222,6 +14224,9 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                         <div className="mt-3 rounded-2xl border border-emerald-100 bg-emerald-50 px-3.5 py-2.5 text-[13px] text-emerald-700">
                           Добавлено <b>{cdRunResult.added ?? 0}</b> звонков для <b>{cdRunResult.operators ?? 0}</b> операторов
                           {Array.isArray(cdRunResult.months) && cdRunResult.months.length ? ` (${cdRunResult.months.join(', ')})` : ''}.
+                          {Number(cdRunResult.audio_pending || 0) > 0
+                            ? <> Записи докачиваются: <b>{cdRunResult.audio_pending}</b>.</>
+                            : null}
                           {' '}Аудио готово: <b>{cdRunResult.audio_ready ?? 0}</b>
                           {(Number(cdRunResult.audio_missing || 0) + Number(cdRunResult.audio_failed || 0)) > 0
                             ? <> · без аудио пропущено: <b>{Number(cdRunResult.audio_missing || 0) + Number(cdRunResult.audio_failed || 0)}</b></>

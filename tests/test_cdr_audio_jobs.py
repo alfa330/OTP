@@ -516,7 +516,8 @@ class WiringTests(unittest.TestCase):
             self.assertIn(needle, sync, needle)
         operators = self.source[self.source.index('def _cdr_distribution_operators'):]
         operators = operators[:operators.index('\n\n\n')]
-        self.assertIn("info.get('model') not in CDR_RANDOM_CALL_MODELS", operators)
+        self.assertIn('def _cdr_distribution_operators(department_id, models=CDR_RANDOM_CALL_MODELS):', operators)
+        self.assertIn("info.get('model') not in models", operators)
         self.assertNotIn('op_verificator', "CDR_RANDOM_CALL_MODELS = {'op_osnova', 'op_potok', 'op_yandex_reg'}")
         self.assertIn("lambda: sync_cdr_evaluation_calls(triggered_by='scheduler-after-status')", self.source)
         run = self.source[self.source.index('def call_distribution_run'):]

@@ -242,6 +242,32 @@ def test_detail_page_and_export_agree(cursor):
     assert rows.detail_count(cursor, DAY, DAY, 0, 1439)[0] == 8
 
 
+# ── звонки на оценку ──────────────────────────────────────────────────────────
+
+def test_calls_for_review_come_from_the_table_of_the_department(cursor):
+    """Номер 1001 — оператор СЗоВ: его звонков в касаниях ОП нет, а выборка ОП чужих не видит."""
+    from cdr import queries, touches
+    mine, short, foreign = (call('in', talk=90), call('in', at='11:00:00', talk=8),
+                            call('in', queue='3010', ext='6650', line='7005550100', talk=90))
+    tester, silent = call('in', phone=TEST_PHONE, talk=90), call('in', at='12:00:00', talk=90)
+    for item in (mine, short, foreign, tester):
+        item['recording_url'] = 'http://192.168.0.1/q-3101-%s-20261218-100000-%s.wav' % (item['phone'], item['linkedid'])
+    store(cursor, [mine, short, foreign, tester, silent])
+    kinds = [touches.TYPE_IN, touches.TYPE_OUT]
+
+    def person(ext, **kw):
+        return [row['linkedid'] for row in queries.sample_operator_calls(cursor, ext, DAY, DAY, kinds, 30, 0, **kw)]
+
+    def day(exts, **kw):
+        return [row['linkedid'] for row in queries.sample_day_calls(cursor, exts, DAY, kinds, 30, 0, **kw)]
+    assert person('1001', zone='szov') == day(['1001'], zone='szov') == [mine['linkedid']]
+    assert person('1001') == day(['1001']) == []
+    assert person('6650') == day(['6650']) == [foreign['linkedid']]
+    assert person('1001', zone='szov', phone_suffix=mine['phone'][-7:]) == [mine['linkedid']]
+    row = queries.sample_operator_calls(cursor, '1001', DAY, DAY, kinds, 30, 0, zone='szov')[0]
+    assert touches.recording_belongs_to(row['recording_url'], '1001', row['phone'], row['linkedid'])
+
+
 # ── «Операторы» и часы ────────────────────────────────────────────────────────
 
 def phone_event(cursor, operator_id, at, key):
