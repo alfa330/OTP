@@ -9,10 +9,14 @@
 Кто в окне
 ----------
 * стажёрские учётки (роль trainee) — их заводит «Воронка найма» при переводе на обучение (hiring/accounts.py) и тренер;
-* операторские без группы: тренер отметил «Вышел на линию», воронка сделала учётку операторской, чтобы шли смены, а группу,
-  супервайзера, направление и SIP ей никто не дал. В «Операторах» это и есть «Без направления». Такая — только та, что
-  была стажёрской, ни разу не состояла в группе и не оформлена через это окно (история: SETTLED_FIELD). Отсеянного с линии
-  не предлагаем: операторскую учётку воронка при отсеве не закрывает, её увольняют в «Учёте сотрудников».
+* операторские без группы, оставшиеся с прежнего порядка: до 17.12.2026 тренер отмечал «Вышел на линию», воронка делала
+  учётку операторской, а группу, супервайзера, направление и SIP ей никто не давал. В «Операторах» это и есть «Без
+  направления». Такая — только та, что была стажёрской, ни разу не состояла в группе и не оформлена через это окно
+  (история: SETTLED_FIELD). Отсеянного с линии не предлагаем: операторскую учётку воронка при отсеве не закрывает, её
+  увольняют в «Учёте сотрудников».
+
+Сверху — сдавшие аттестацию: обучение они закончили и ждут только аккаунта (владелец 17.12.2026: «Как они могут выйти на
+линию если операторского аккаунта ещё нет… Вышел на линию нужно поменять на сдал аттестацию»).
 
 Чей стажёр
 ----------
@@ -32,9 +36,9 @@ CLOSED_STATUSES = ('fired', 'dismissal')
 # Строка истории сотрудника «стажёра оформили оператором через окно» — кто и когда; по ней учётка из окна уходит и там, где
 # группа необязательна (IT, аналитика).
 SETTLED_FIELD = 'trainee_account'
-# Секции окна: вышли на линию (ждут оформления прямо сейчас), учатся, приглашены, заведены вручную без карточки.
-LINE, TRAINING, INVITED, OTHER = 'line', 'training', 'invited', 'other'
-SECTIONS = (LINE, TRAINING, INVITED, OTHER)
+# Секции окна: сдали аттестацию (ждут оформления прямо сейчас), учатся, приглашены, заведены вручную без карточки.
+PASSED, TRAINING, INVITED, OTHER = 'passed', 'training', 'invited', 'other'
+SECTIONS = (PASSED, TRAINING, INVITED, OTHER)
 # Тёзка — тот же человек, только если учётку завели не раньше чем за столько дней до его обучения: давний оператор с той же
 # фамилией и именем — другой.
 SAME_NAME_DAYS = 7
@@ -45,6 +49,7 @@ _PENDING_SQL = """
            v.name AS vacancy_name, v.department_id AS vacancy_department_id, g.name AS training_group,
            COALESCE(c.training_started_at, c.training_date, g.start_date) AS training_day, t.name AS trainer_name,
            COALESCE(gv.department_id, g.department_id) AS training_department_id, c.line_started_at, c.attestation,
+           c.attestation_at,
            EXISTS (SELECT 1 FROM hiring_touches ct WHERE ct.card_id = c.id AND ct.result = %(vacancy_changed)s) AS vacancy_chosen,
            (SELECT COUNT(*) FROM hiring_attendance a WHERE a.card_id = c.id AND a.present) AS days_present
       FROM users u
@@ -116,19 +121,25 @@ def hire_department(row):
 
 
 def section(row):
+    """Обучение закончено — и у тех, кого тренер по прежнему порядку отметил «Вышел на линию» без аккаунта."""
     if row.get('role') == 'operator' or row.get('stage') in (rules.ON_LINE, rules.HIRED):
-        return LINE
+        return PASSED
     if row.get('stage') == rules.ON_TRAINING:
-        return TRAINING
+        return PASSED if row.get('attestation') == rules.ATTESTATION_PASSED else TRAINING
     return INVITED if row.get('stage') == rules.INVITED_TRAINING else OTHER
 
 
+def passed_day(row):
+    """С какого дня человек ждёт аккаунта: день отметки «Сдал», без неё — прежний «Вышел на линию»."""
+    moment = row.get('attestation_at') if row.get('attestation') == rules.ATTESTATION_PASSED else None
+    return (moment.date() if hasattr(moment, 'date') else moment) or row.get('line_started_at')
+
+
 def _order(row):
-    """Вышедшие на линию — давно ждущие сверху; учащиеся — сдавшие аттестацию первыми; дальше по ФИО."""
+    """Сдавшие аттестацию — давно ждущие сверху; дальше по ФИО."""
     part = section(row)
-    waits = (row.get('line_started_at') or date.max) if part == LINE else date.max
-    passed = 0 if part == TRAINING and row.get('attestation') == rules.ATTESTATION_PASSED else 1
-    return SECTIONS.index(part), waits, passed, str(row.get('name') or '').lower(), row['id']
+    waits = (passed_day(row) or date.max) if part == PASSED else date.max
+    return SECTIONS.index(part), waits, str(row.get('name') or '').lower(), row['id']
 
 
 # ─── Учётка, которую этому человеку уже завели ────────────────────────────────
@@ -206,6 +217,7 @@ def view(row, employee, same, *, departments, today):
         'training_group': row.get('training_group'), 'trainer_name': row.get('trainer_name'),
         'training_day': _iso(row.get('training_day')), 'line_started_at': _iso(row.get('line_started_at')),
         'days_present': int(row.get('days_present') or 0), 'attestation': row.get('attestation'),
+        'passed_day': _iso(passed_day(row)) if section(row) == PASSED else None,
         'same': dict(same, hire_date=_iso(same.get('hire_date'))) if same else None, 'draft': draft,
     }
 

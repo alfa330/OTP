@@ -2903,25 +2903,49 @@ class HiringService:
         снять можно в любой момент, в том числе после выхода на линию или отсева. Смена — строка ленты карточки; та же
         отметка ничего не пишет. Карточку отметка никуда не переводит. Возвращает журнал."""
         payload = payload or {}
-        result = payload.get('result')
-        if result not in (rules.ATTESTATION_PASSED, rules.ATTESTATION_FAILED, None):
-            raise HiringError('HIRING_BAD_ATTESTATION', 'Отметка аттестации — «сдал», «не сдал» или пусто')
+        result = self._attestation_result(payload)
         now = self._now()
         with self._cursor() as cursor:
             group = self._journal_group(cursor, ctx, group_id)
             card = queries.get_card(cursor, _int(payload.get('card_id')) or 0, lock=True)
             if not card or card.get('group_id') != group['id']:
                 raise HiringError('HIRING_NOT_FOUND', 'Стажёра нет в этой группе', 404)
-            if card['stage'] not in rules.ATTESTATION_STAGES:
-                raise HiringError('HIRING_ATTESTATION_EARLY', 'Аттестацию отмечают стажёру, который вышел на обучение', 409)
-            before = card.get('attestation')
-            if before != result:
-                queries.update_card(cursor, card['id'], attestation=result, attestation_at=now if result else None,
-                                    attestation_by=ctx['user_id'] if result else None, updated_at=now)
-                queries.add_touch(cursor, card['id'], rules.TOUCH_SYSTEM, rules.TOUCH_ATTESTATION,
-                                  rules.attestation_text(before, result), ctx['user_id'], ctx['name'], now,
-                                  meta={'from': before, 'to': result, 'group_id': group['id']})
+            self._attest(cursor, ctx, card, result, now)
             return self._journal(cursor, group, now.date(), ctx)
+
+    def card_attestation(self, ctx, card_id, payload):
+        """«Сдал аттестацию» в карточке (владелец 17.12.2026: «Вышел на линию нужно поменять на сдал аттестацию») — та же
+        отметка, что в журнале группы: этим тренер заканчивает обучение, дальше СВ оформляет аккаунт. Нажимают те же, кто
+        нажимал «Вышел на линию»: тренер группы, закреплённый рекрутер и руководитель. Возвращает карточку."""
+        result = self._attestation_result(payload or {})
+        now = self._now()
+        with self._cursor() as cursor:
+            card = self._load_visible(cursor, ctx, card_id, lock=True)
+            kinds = rules.actor_kinds(self._caps(ctx), card, ctx['user_id'], ctx.get('trainer_group_ids') or ())
+            if not kinds & {'owner', 'lead', 'trainer'}:
+                raise _forbidden('Аттестацию отмечают тренер группы, закреплённый рекрутер и руководитель')
+            self._attest(cursor, ctx, card, result, now)
+            return queries.get_card(cursor, card['id'])
+
+    @staticmethod
+    def _attestation_result(payload):
+        result = payload.get('result')
+        if result not in (rules.ATTESTATION_PASSED, rules.ATTESTATION_FAILED, None):
+            raise HiringError('HIRING_BAD_ATTESTATION', 'Отметка аттестации — «сдал», «не сдал» или пусто')
+        return result
+
+    @staticmethod
+    def _attest(cursor, ctx, card, result, now):
+        """Записать отметку аттестации: поле карточки и строка ленты. Прежняя отметка ничего не пишет."""
+        if card['stage'] not in rules.ATTESTATION_STAGES:
+            raise HiringError('HIRING_ATTESTATION_EARLY', 'Аттестацию отмечают стажёру, который вышел на обучение', 409)
+        before = card.get('attestation')
+        if before == result:
+            return
+        queries.update_card(cursor, card['id'], attestation=result, attestation_at=now if result else None,
+                            attestation_by=ctx['user_id'] if result else None, updated_at=now)
+        queries.add_touch(cursor, card['id'], rules.TOUCH_SYSTEM, rules.TOUCH_ATTESTATION, rules.attestation_text(before, result),
+                          ctx['user_id'], ctx['name'], now, meta={'from': before, 'to': result, 'group_id': card.get('group_id')})
 
     def rename_trainee(self, ctx, card_id, payload):
         """ФИО стажёра — и тренеру его группы (владелец 07.12.2026: «у Тренера должна быть возможность поменять фио стажера
@@ -3146,6 +3170,8 @@ class HiringService:
                 if queries.wa_our_message(cursor, [card.get('phone'), card.get('whatsapp')],
                                           self._wa_contact_since(cursor, card), whatsapp.AUTO_REPLY_GAP):
                     checked = dict(card, substage='whatsapp')
+            if rules.TRANSITIONS.get((card['stage'], target), {}).get('operator'):
+                checked = dict(checked, has_operator=self.has_operator(card))
             try:
                 rule = rules.check_transition(checked, target, kinds, payload=payload, today=now.date())
             except rules.TransitionError as exc:
@@ -3209,10 +3235,22 @@ class HiringService:
     # ─── Стажёрская учётка карточки (accounts.py) ─────────────────────────────
     # Владелец 04.12.2026: при переводе на обучение «стажеру должен создаться стажерский аккаунт… и прикрепиться»;
     # срок — «пока идёт обучение»; «должна быть возможность их перевести на обычный операторский аккаунт что бы привязка
-    # к расчет кол-во отработанных дней была правильная».
+    # к расчет кол-во отработанных дней была правильная». Операторской её делает СВ (17.12.2026, trainee_settled): до
+    # этого воронка превращала её в операторскую сама, и оставались операторы без группы, супервайзера и SIP.
 
     def has_accounts(self):
         return self._accounts is not None
+
+    def has_operator(self, card):
+        """Есть ли у кандидата действующий аккаунт сотрудника — прикреплённый к карточке или заведённый отдельно с тем же
+        телефоном. Без него на линию не выходят (rules.TRANSITIONS). Воронка без учёток не знает — не мешает."""
+        if self._accounts is None:
+            return True
+        own = accounts.state(self._accounts.get(card.get('employee_user_id')))
+        if own in ('operator', 'other'):
+            return True
+        return self._accounts.find_employee_by_phone(rules.phone_key(card.get('phone')),
+                                                     exclude_id=card.get('employee_user_id')) is not None
 
     def _attach_account(self, cursor, ctx, card, fields, now):
         """Учётка стажёра карточки, приглашённой на обучение: создать (или открыть прежнюю) и прикрепить к карточке.
@@ -3245,9 +3283,9 @@ class HiringService:
             queries.add_touch(cursor, card_id, rules.TOUCH_SYSTEM, rules.TOUCH_ACCOUNT, text, ctx['user_id'], ctx['name'], now)
 
     def _account_after(self, ctx, card, target, now):
-        """Учётка после записанного перехода карточки: отказ, отсев и возврат в пул закрывают вход стажёра, «Вышел на
-        линию» переводит учётку в операторскую. Сбой учётки переход не отменяет — причина остаётся строкой в ленте
-        карточки, перевод в операторскую можно повторить кнопкой."""
+        """Учётка после записанного перехода карточки: отказ, отсев и возврат в пул закрывают вход стажёра; на линию
+        карточку руками переводят тому, кому аккаунт уже завели отдельно, — она переходит на него. Сбой учётки переход не
+        отменяет — причина остаётся строкой в ленте карточки."""
         user_id = card.get('employee_user_id')
         if self._accounts is None or not user_id:
             return
@@ -3258,15 +3296,14 @@ class HiringService:
             elif target == rules.ON_LINE:
                 # Учётку сотрудника этому человеку уже завели вручную (тот же телефон): смены считаются по ней, вторая
                 # учётка ему не нужна — стажёрская закрывается.
+                own = self._accounts.get(user_id)
                 employee = self._accounts.find_employee_by_phone(rules.phone_key(card.get('phone')), exclude_id=user_id)
-                if employee and self._accounts.get(user_id) and self._accounts.get(user_id)['role'] == accounts.ROLE_TRAINEE:
+                if employee and own and own['role'] == accounts.ROLE_TRAINEE:
                     with self._cursor() as cursor:
                         queries.update_card(cursor, card['id'], employee_user_id=employee['id'])
                     self._accounts.close(user_id, ctx['user_id'])
                     self._account_note(card['id'], ctx, 'У кандидата уже есть учётка сотрудника %s — смены считаются по ней, '
                                                         'стажёрская учётка закрыта' % employee['login'], now)
-                elif self._accounts.to_operator(user_id, ctx['user_id'], phone=card.get('phone')):
-                    self._account_note(card['id'], ctx, 'Учётка переведена в операторскую', now)
         except accounts.AccountError as exc:
             self._account_note(card['id'], ctx, exc.message, now)
         except Exception:  # noqa: BLE001
@@ -3279,7 +3316,7 @@ class HiringService:
         return bool(kinds & {'owner', 'lead', 'trainer'})
 
     def account_brief(self, ctx, card):
-        """Учётка карточки для экрана: {'login', 'state', 'can_password', 'can_operator'} или None — учётки нет либо
+        """Учётка карточки для экрана: {'login', 'state', 'can_password', 'can_delete'} или None — учётки нет либо
         человек ею не распоряжается. state: trainee — стажёрская, operator — операторская, closed — вход закрыт."""
         if self._accounts is None or not card.get('employee_user_id') or not self._manages_account(ctx, card):
             return None
@@ -3289,7 +3326,6 @@ class HiringService:
             return None
         trainee = state == 'trainee' and not card.get('is_closed')
         return {'login': account['login'], 'state': state, 'can_password': trainee,
-                'can_operator': trainee and card['stage'] in (rules.ON_LINE, rules.HIRED),
                 'can_delete': state == 'trainee' and self._deletes_account(ctx, card)}
 
     def _deletes_account(self, ctx, card):
@@ -3303,7 +3339,7 @@ class HiringService:
         стажера деактивировав его (обязательно с подтверждением с ожиданием 5 сек)»; подтверждение с ожиданием — на
         экране). Учётка деактивируется: вход закрыт, открытые входы гаснут, в «Учёте сотрудников» её больше нет среди
         действующих. Запись учётки с её историей остаётся, карточка кандидата, группа и отметки журнала не меняются;
-        повторное приглашение на обучение или выход на линию откроют вход снова, как после отказа. Удаляют тренер группы
+        повторное приглашение на обучение откроет вход снова, как после отказа. Удаляют тренер группы
         карточки и руководитель — на любом этапе, только стажёрскую учётку: операторскую ведут в «Учёте сотрудников».
         Возвращает карточку."""
         now = self._now()
@@ -3345,24 +3381,10 @@ class HiringService:
         self._account_note(card['id'], ctx, 'Выдан новый пароль учётки стажёра', self._now())
         return issued
 
-    def account_to_operator(self, ctx, card_id):
-        """Перевести учётку карточки в операторскую вручную — когда при «Вышел на линию» это не получилось."""
-        card = self._account_card(ctx, card_id)
-        if card['stage'] not in (rules.ON_LINE, rules.HIRED):
-            raise HiringError('HIRING_ACCOUNT_EARLY', 'В операторскую учётку переводят после выхода на линию', 409)
-        try:
-            changed = self._accounts.to_operator(card['employee_user_id'], ctx['user_id'], phone=card.get('phone'))
-        except accounts.AccountError as exc:
-            raise HiringError(exc.code, exc.message, 409)
-        if changed:
-            self._account_note(card['id'], ctx, 'Учётка переведена в операторскую', self._now())
-        with self._cursor() as cursor:
-            return queries.get_card(cursor, card['id'])
-
     # ─── Стажёра оформили оператором в «Учёте сотрудников» ────────────────────
     # Владелец 17.12.2026: СВ, добавляя оператора, выбирает стажёра, дозаполняет данные и переводит его учётку в
     # операторскую (employees/trainees.py, db.promote_trainee_to_operator). Карточка кандидата идёт следом — сама, без
-    # тренера: «Вышел на линию» и операторская учётка — одно событие с 04.12.2026, с какой бы стороны оно ни пришло.
+    # тренера: «Вышел на линию» — это и есть операторский аккаунт, раньше него на линию не выходят.
 
     def trainee_settled(self, user_id, *, line_date, department_id, by, by_name, employee=None, group_name=None):
         """Стажёра с учёткой user_id оформили сотрудником: его карточка — «Вышел на линию» с line_date (дата найма из

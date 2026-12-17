@@ -65,6 +65,8 @@ Blueprint собирается фабрикой и получает зависи
                                              со всеми отметками журнала (тренер группы и руководитель)
     GET    /groups/<id>/journal/search?q=    поиск стажёра из журнала по другим группам (ФИО, телефон, № кандидата)
     PUT    /groups/<id>/attestation          аттестация стажёра «Сдал / Не сдал» или снять (тренер группы и руководитель)
+    PUT    /cards/<id>/attestation           «Сдал аттестацию» из карточки — та же отметка: тренер группы, закреплённый
+                                             рекрутер, руководитель
     PUT    /cards/<id>/name                  ФИО стажёра: тренер его группы, закреплённый рекрутер, руководитель
     PUT    /cards/<id>/vacancy               вакансия стажёра — они же; отдел стажёрской учётки идёт за вакансией
     POST   /cards/<id>/account/delete        удалить (деактивировать) стажёрскую учётку: тренер группы и руководитель
@@ -222,13 +224,15 @@ DAY_ARGS = ((rules.INVITED_OFFICE, 'office_open', 'office_expand'),
             (rules.INVITED_TRAINING, 'training_open', 'training_expand'))
 # Версия цепочки кнопок карточки, которую ведёт сервер: 2 — схема владельца 04.12.2026 (статус связи, «Собеседование онлайн»,
 # «Пришел» → итог → обучение, «Не пришел» → «Не отвечает звонок/чат»); 3 — перевод на обучение спрашивает ФИО и дату
-# рождения стажёра. Портал выходит раньше сервера и без этой отметки в мете раздела рисует прежние кнопки и окна.
-FLOW_VERSION = 3
+# рождения стажёра; 4 — обучение заканчивает «Сдал аттестацию», а «Вышел на линию» ставится с операторским аккаунтом (владелец
+# 17.12.2026). Портал выходит раньше сервера и без этой отметки в мете раздела рисует прежние кнопки и окна.
+FLOW_VERSION = 4
 # Страница, открытая до выкладки шага цепочки, шлёт переход со старой отметкой flow (или без неё) и нужного поля не
 # знает — к отказу добавляется просьба обновить её. Код отказа → (с какой версии страница поле знает, что в ней появится).
 STALE_PAGE_HINTS = {
     'HIRING_NEED_RESULT': (2, 'в карточке появится поле итога'),
     'HIRING_NEED_TRAINEE_NAME': (3, 'в окне перевода появятся ФИО и дата рождения стажёра'),
+    'HIRING_NO_OPERATOR': (4, 'в карточке появится эта кнопка'),
 }
 
 
@@ -250,8 +254,11 @@ def public_card(card, ctx):
     data['no_answer_suggest'] = (card.get('stage') == rules.IN_WORK
                                  and int(card.get('no_answer_streak') or 0) >= rules.NO_ANSWER_SUGGEST_AFTER)
     # Из пула путь один — «Взять в работу» (отдельная кнопка и ручка /take), поэтому целей перехода у
-    # карточки пула нет: иначе интерфейс рисовал бы второй путь в «В работе» мимо закрепления.
-    data['targets'] = [] if card.get('stage') in rules.POOL_STAGES else rules.TARGETS_FROM.get(card.get('stage'), [])
+    # карточки пула нет: иначе интерфейс рисовал бы второй путь в «В работе» мимо закрепления. «Вышел на линию» — цель, только
+    # когда операторский аккаунт уже есть (has_operator выясняет карточка целиком, в списках его нет).
+    data['targets'] = [] if card.get('stage') in rules.POOL_STAGES else [
+        target for target in rules.TARGETS_FROM.get(card.get('stage'), ())
+        if card.get('has_operator') or not rules.TRANSITIONS[(card['stage'], target)].get('operator')]
     return data
 
 
@@ -583,6 +590,8 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
             queries.mark_card_seen(cursor, ctx['user_id'], card_id, now)
             # Вернулась в пул — почему и от кого (владелец 09.12.2026), как пометка на доске.
             queries.attach_pool_returns(cursor, [card])
+            if card['stage'] == rules.ON_TRAINING:
+                card['has_operator'] = service.has_operator(card)
             payload = {
                 'card': public_card(card, ctx),
                 'touches': _json(queries.card_touches(cursor, card_id)),
@@ -672,15 +681,15 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
         return jsonify({'card': public_card(card, ctx), 'stages': _json(stages), 'motivation': _json(motivation),
                         'account': issued})
 
-    # Стажёрская учётка карточки (hiring/accounts.py): новый пароль и перевод в операторскую вручную.
+    # «Сдал аттестацию» на месте прежнего «Вышел на линию» (владелец 17.12.2026): {result: 'passed' | 'failed' | null}.
+    @hiring_route('/cards/<int:card_id>/attestation', methods=('PUT',))
+    def hiring_card_attestation(card_id, ctx):
+        return jsonify({'card': public_card(service.card_attestation(ctx, card_id, _body()), ctx)})
+
+    # Стажёрская учётка карточки (hiring/accounts.py): новый пароль.
     @hiring_route('/cards/<int:card_id>/account/password', methods=('POST',))
     def hiring_account_password(card_id, ctx):
         return jsonify({'account': service.account_password(ctx, card_id)})
-
-    @hiring_route('/cards/<int:card_id>/account/operator', methods=('POST',))
-    def hiring_account_operator(card_id, ctx):
-        card = service.account_to_operator(ctx, card_id)
-        return jsonify({'card': public_card(card, ctx), 'account': service.account_brief(ctx, card)})
 
     # Удалить учётку стажёра (владелец 10.12.2026): деактивировать — вход закрыт; тренер группы и руководитель.
     @hiring_route('/cards/<int:card_id>/account/delete', methods=('POST',))

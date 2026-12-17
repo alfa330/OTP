@@ -430,7 +430,7 @@ const GroupJournal = ({ open, group, onClose, api, toast, onOpenCard, onSettings
                                 <span className="inline-flex min-w-0 grow basis-0 items-center gap-1 text-[13px] text-slate-500">
                                     <span className="truncate">{attestationLine(rows) || 'Отмечать пока некого — сначала отметьте «Был»'}</span>
                                     <IosHint label="Как отмечать аттестацию"
-                                             text="Отметку ставят стажёрам, которые вышли на обучение. Поменять её можно в любой момент; нажатие на выбранную снимает." />
+                                             text="Отметку ставят стажёрам, которые вышли на обучение. Поменять её можно в любой момент; нажатие на выбранную снимает. Сдавших супервайзер видит первыми, когда оформляет операторские аккаунты." />
                                 </span>
                             ) : (
                                 <span className="inline-flex min-w-0 grow basis-0 items-center gap-1 text-[13px] text-slate-500">

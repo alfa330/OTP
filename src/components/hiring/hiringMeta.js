@@ -1188,16 +1188,20 @@ export const SYSTEM_TOUCH_LABELS = {
  * cardFlow — что сейчас делать с кандидатом: вид шага (step), кнопки в порядке схемы (actions) и можно ли оформить
  * отказ или отсев (closing). Кнопка: { key, label, primary? } и одно из — status (статус связи: PUT /substage),
  * move (переход: окно с его полями), act (действие карточки: came, no_show, result, reschedule, undo_came, thinking,
- * undo_thinking). can(target) — вправе ли человек на переход (права считает карточка по ролям), ownerOrLead —
- * закреплённый рекрутер или руководитель: статус связи, «Пришел», итог, «Думает» и перенос — его. thinking — сервер знает
- * «Думает» после собеседования (thinkingAfterInterview).
+ * undo_thinking, attested, undo_attested). can(target) — вправе ли человек на переход (права считает карточка по ролям),
+ * ownerOrLead — закреплённый рекрутер или руководитель: статус связи, «Пришел», итог, «Думает» и перенос — его. thinking —
+ * сервер знает «Думает» после собеседования (thinkingAfterInterview). attest — обучение заканчивает «Сдал аттестацию»: true
+ * — человек вправе её отметить, false — нет, null — сервер ещё прежний, и тренер сам переводит на линию.
  */
-export const FLOW_VERSION = 3;
-// С какой версии сервер ведёт шаг: 2 — сама цепочка кнопок, 3 — ФИО и дата рождения стажёра в окне перевода на обучение.
+export const FLOW_VERSION = 4;
+// С какой версии сервер ведёт шаг: 2 — сама цепочка кнопок, 3 — ФИО и дата рождения стажёра в окне перевода на обучение,
+// 4 — «Сдал аттестацию» вместо «Вышел на линию»: на линию без операторского аккаунта не выходят (владелец 17.12.2026).
 const FLOW_CHAIN = 2;
 const FLOW_TRAINEE = 3;
+const FLOW_ATTESTATION = 4;
 export const flowReady = (boot) => Number(boot?.meta?.flow) >= FLOW_CHAIN;
 export const traineeStepReady = (boot) => Number(boot?.meta?.flow) >= FLOW_TRAINEE;
+export const attestationStepReady = (boot) => Number(boot?.meta?.flow) >= FLOW_ATTESTATION;
 // Связь с кандидатом есть — из «В работе» можно приглашать. «Думает» здесь — отметка «В работе», поставленная 05–07.12.2026:
 // кандидат тогда ответил; новой такой отметки нет — «Думает» ставят после собеседования.
 export const CONTACT_SUBSTAGES = ['dial', 'whatsapp', 'thinking'];
@@ -1228,7 +1232,7 @@ export const thinkingAfterInterview = (meta) => {
 // Собеседование состоялось: в офисе — «Пришел», онлайн — «Проведено»; снятый «Думает» возвращает сюда же.
 export const HELD_SUBSTAGES = { invited_office: 'came', online_interview: 'done' };
 
-export const cardFlow = (card, { ownerOrLead = false, can = () => false, statuses = CONTACT_STATUSES, thinking = false } = {}) => {
+export const cardFlow = (card, { ownerOrLead = false, can = () => false, statuses = CONTACT_STATUSES, thinking = false, attest = null } = {}) => {
     const empty = { step: null, actions: [], closing: null };
     if (!card || card.is_closed && !can('in_work')) return empty;
     const stage = card.stage;
@@ -1294,7 +1298,16 @@ export const cardFlow = (card, { ownerOrLead = false, can = () => false, statuse
             closing: closingOf('refused'),
         };
     }
-    if (stage === 'on_training') return { step: 'on_training', actions: moves('on_line').map((action) => ({ ...action, primary: true })), closing: closingOf('dropped') };
+    if (stage === 'on_training') {
+        // «Вышел на линию» — только с операторским аккаунтом: его оформляет супервайзер, и этап ставится сам. Кнопка есть,
+        // когда аккаунт человеку уже завели отдельно (сервер называет этап среди целей карточки).
+        const line = moves('on_line').map((action) => ({ ...action, primary: true }));
+        const passed = card.attestation === 'passed';
+        const mark = !attest ? [] : passed
+            ? [{ key: 'undo_attested', act: 'undo_attested', label: 'Снять «Сдал аттестацию»', quiet: true }]
+            : [{ key: 'attested', act: 'attested', label: 'Сдал аттестацию', primary: line.length === 0 }];
+        return { step: attest !== null && passed ? 'attested' : 'on_training', actions: [...line, ...mark], closing: closingOf('dropped') };
+    }
     if (stage === 'on_line') return { step: 'on_line', actions: [], closing: closingOf('dropped') };
     if (stage === ARCHIVE_STAGE) return { step: 'no_response', actions: moves('in_work'), closing: closingOf('refused') };
     return empty;
@@ -1324,7 +1337,13 @@ export const flowHeadline = (card, flow, { noResponseHours = 48 } = {}) => {
             const day = trainingDay(card);
             return [day ? `Обучение с ${longTime(day)}` : 'Обучение', card.group_name].filter(Boolean).join(' · ');
         }
-        case 'on_training': return card.training_started_at ? `На обучении с ${longTime(card.training_started_at)}` : 'На обучении';
+        case 'on_training':
+            return [card.training_started_at ? `На обучении с ${longTime(card.training_started_at)}` : 'На обучении',
+                card.has_operator && 'операторский аккаунт уже есть'].filter(Boolean).join(' · ');
+        case 'attested': {
+            const day = card.attestation_at ? ` ${longTime(String(card.attestation_at).slice(0, 10))}` : '';
+            return `Сдал аттестацию${day} · ${card.has_operator ? 'операторский аккаунт уже есть' : 'аккаунт оформит супервайзер'}`;
+        }
         case 'on_line': return card.line_started_at ? `На линии с ${longTime(card.line_started_at)}` : 'На линии';
         case 'no_response': return 'Вернётся в работу, когда кандидат выйдет на связь';
         default: return '';
@@ -1654,9 +1673,9 @@ export const attendanceSummary = (attendance) => {
 
 /*
  * Стажёрская учётка карточки (владелец 04.12.2026; задача IC-355): создаётся при переводе на обучение и прикрепляется
- * к карточке, отказ и отсев закрывают вход, выход на линию делает её операторской. account карточки —
- * { login, state, can_password, can_operator } (hiring/service.py, account_brief): её получают закреплённый рекрутер,
- * руководитель и тренер группы; сервер без учёток её не отдаёт.
+ * к карточке, отказ и отсев закрывают вход, операторской её делает супервайзер в «Учёте сотрудников» (17.12.2026). account
+ * карточки — { login, state, can_password, can_delete } (hiring/service.py, account_brief): её получают закреплённый
+ * рекрутер, руководитель и тренер группы; сервер без учёток её не отдаёт.
  */
 export const ACCOUNT_STATE_LABELS = { trainee: 'стажёрская', operator: 'операторская', closed: 'вход закрыт' };
 /** «trainee_ab12cd34 · стажёрская» — строка учётки в карточке. */

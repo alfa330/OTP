@@ -11,7 +11,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import {
-    TRAINEE_SEARCH_FROM, readTrainees, sameFacts, shortDay, traineeDraft, traineeFacts, traineeMatches, traineeSections,
+    TRAINEE_SEARCH_FROM, readTrainees, sameFacts, sectionOf, shortDay, traineeDraft, traineeFacts, traineeMatches, traineeSections,
 } from '../src/components/employees/traineeChoice.js';
 
 const NOW = new Date(2026, 11, 17);
@@ -22,9 +22,9 @@ const person = (id, section, extra = {}) => ({
 });
 
 test('секции: кто ждёт оформления — первым, приглашённые свёрнуты', () => {
-    const items = [person(1, 'line'), person(2, 'training'), person(3, 'training'), person(4, 'invited'), person(5, 'other')];
+    const items = [person(1, 'passed'), person(2, 'training'), person(3, 'training'), person(4, 'invited'), person(5, 'other')];
     assert.deepEqual(traineeSections(items).map((section) => [section.label, section.items.map((item) => item.id), section.folded]), [
-        ['Вышли на линию', [1], false], ['Учатся', [2, 3], false], ['Заведены вручную', [5], false], ['Приглашены на обучение', [4], true],
+        ['Сдали аттестацию', [1], false], ['Учатся', [2, 3], false], ['Заведены вручную', [5], false], ['Приглашены на обучение', [4], true],
     ]);
     // Одни приглашённые — раскрыты сразу; незнакомая секция нового сервера не теряет людей.
     assert.deepEqual(traineeSections([person(4, 'invited')]).map((section) => section.folded), [false]);
@@ -33,8 +33,19 @@ test('секции: кто ждёт оформления — первым, пр�
     assert.deepEqual(traineeSections(null), []);
 });
 
+test('сайт новее сервера: прежний «на линии» и сдавшие среди учащихся — это «Сдали аттестацию»', () => {
+    // Владелец 17.12.2026: «Как они могут выйти на линию если операторского аккаунта ещё нет… поменять на сдал аттестацию».
+    const items = [person(1, 'line', { line_started_at: '2026-12-16' }), person(2, 'training', { attestation: 'passed' }),
+        person(3, 'training', { attestation: 'failed' }), person(4, 'training')];
+    assert.deepEqual(traineeSections(items).map((section) => [section.key, section.items.map((item) => item.id)]), [['passed', [1, 2]], ['training', [3, 4]]]);
+    assert.deepEqual(items.map(sectionOf), ['passed', 'passed', 'training', 'training']);
+    assert.deepEqual([sectionOf(null), sectionOf({}), sectionOf({ section: 'invited', attestation: 'passed' })], ['other', 'other', 'invited']);
+    // Дня ожидания прежний сервер не присылал — справа пусто, а не «undefined»; «на линии» не говорим.
+    assert.deepEqual(items.slice(0, 2).map((item) => traineeFacts(item, { now: NOW }).when), ['', '']);
+});
+
 test('поиск: по словам ФИО, казахские буквы и «ё» не мешают; найденное раскрыто', () => {
-    const items = [person(1, 'line', { name: 'Дәрібаев Қайрат' }), person(2, 'invited', { name: 'Семёнова Алёна' })];
+    const items = [person(1, 'passed', { name: 'Дәрібаев Қайрат' }), person(2, 'invited', { name: 'Семёнова Алёна' })];
     assert.deepEqual(traineeSections(items, 'дарибаев').map((section) => section.items[0].id), [1]);
     assert.deepEqual(traineeSections(items, '  алена  семен').map((section) => [section.items[0].id, section.folded]), [[2, false]]);
     assert.equal(traineeMatches(items[0], 'кайрат дарибаев'), true);
@@ -42,7 +53,7 @@ test('поиск: по словам ФИО, казахские буквы и «�
     assert.equal(traineeMatches(items[0], '5550505'), true);
     assert.equal(traineeMatches(items[0], 'кайрат семенова'), false);
     assert.deepEqual(traineeSections(items, 'никого'), []);
-    const both = [person(1, 'line', { name: 'Ким Анна' }), person(2, 'invited', { name: 'Ким Олег' })];
+    const both = [person(1, 'passed', { name: 'Ким Анна' }), person(2, 'invited', { name: 'Ким Олег' })];
     assert.deepEqual([traineeSections(both, 'ким'), traineeSections(both)].map((found) => found.map((section) => section.folded)),
         [[false, false], [false, true]], 'нашлись и приглашённые — видны сразу');
     assert.ok(TRAINEE_SEARCH_FROM >= 5 && TRAINEE_SEARCH_FROM <= 12, 'короткому списку поиск не нужен, длинному — да');
@@ -50,16 +61,16 @@ test('поиск: по словам ФИО, казахские буквы и «�
 
 test('строка: когда, где учится, чья вакансия', () => {
     const facts = (item, options = {}) => traineeFacts(item, { now: NOW, ...options });
-    assert.equal(facts(person(1, 'line', { line_started_at: '2026-12-16' })).when, 'на линии с 16.12');
-    assert.equal(facts(person(1, 'line')).when, 'на линии');
-    assert.equal(facts(person(1, 'line', { line_started_at: '2025-12-30' })).when, 'на линии с 30.12.2025');
+    assert.equal(facts(person(1, 'passed', { passed_day: '2026-12-16' })).when, 'ждёт с 16.12');
+    assert.equal(facts(person(1, 'passed')).when, '');
+    assert.equal(facts(person(1, 'passed', { passed_day: '2025-12-30' })).when, 'ждёт с 30.12.2025');
     assert.equal(facts(person(1, 'training')).when, 'учится с 14.12');
     assert.deepEqual([1, 3, 5, 11, 21].map((days) => facts(person(1, 'training', { days_present: days })).when),
         ['1 день обучения', '3 дня обучения', '5 дней обучения', '11 дней обучения', '21 день обучения']);
     assert.equal(facts(person(1, 'invited', { training_day: '2026-12-21' })).when, 'обучение 21.12');
     assert.equal(facts(person(1, 'invited', { training_day: null })).when, '');
     assert.equal(facts(person(1, 'other')).when, '');
-    assert.equal(facts(person(1, 'training', { attestation: 'passed' })).place, 'ОАК 11:00 · аттестация сдана · тренер Сапарова Айгерим');
+    assert.equal(facts(person(1, 'passed', { attestation: 'passed' })).place, 'ОАК 11:00 · тренер Сапарова Айгерим');       // о ней говорит секция
     assert.equal(facts(person(1, 'training', { attestation: 'failed' })).place, 'ОАК 11:00 · аттестация не сдана · тренер Сапарова Айгерим');
     assert.equal(facts(person(1, 'other', { training_group: null, trainer_name: null })).place, '');
     assert.equal(facts(person(1, 'training'), { withDepartment: true }).place, 'СЗоВ · ОАК 11:00 · тренер Сапарова Айгерим');
@@ -76,7 +87,7 @@ test('строка: когда, где учится, чья вакансия', (
 
 test('черновик формы: известное о стажёре поверх полей кнопки, без id', () => {
     const base = { name: '', rate: 1, direction_id: '', hire_date: '', supervisor_id: 5, status: 'working', role: 'operator' };
-    const draft = traineeDraft(base, person(7, 'line', {
+    const draft = traineeDraft(base, person(7, 'passed', {
         draft: { id: 7, name: 'Касымов Тимур', phone: '+77055550505', supervisor_id: null, email: '', hire_date: '2026-12-16', rate: 0.75, has_proxy: false },
     }));
     assert.deepEqual(draft, {
@@ -87,7 +98,7 @@ test('черновик формы: известное о стажёре пове
 });
 
 test('стажёров нет или ручки ещё нет — сразу форма; сервер не ответил — ошибка, а не тихая пустая форма', async () => {
-    const people = [person(1, 'line')];
+    const people = [person(1, 'passed')];
     const failing = (error) => async () => { throw error; };
     const answered = (status) => Object.assign(new Error('x'), { response: { status } });
     const probe = (status) => async () => ({ status });
@@ -187,11 +198,11 @@ const handlers = (log, items) => ({
 
 test('окно: стажёры есть — список; выбор ведёт в форму, «Нет в списке» — в пустую', async () => {
     const log = [];
-    const ui = openWindow({ request: request(), ...handlers(log, [person(1, 'line', { line_started_at: '2026-12-16' }), person(2, 'invited')]) });
+    const ui = openWindow({ request: request(), ...handlers(log, [person(1, 'passed', { attestation: 'passed', passed_day: '2026-12-16' }), person(2, 'invited')]) });
     const modal = await ui.settle();
     assert.equal(modal.props.open, true);
     assert.equal(modal.props.title, 'Добавить оператора');
-    assert.match(ui.text(), /Вышли на линию 1 .*Стажёр 1/);
+    assert.match(ui.text(), /Сдали аттестацию 1 Стажёр 1 ждёт с 16\.12 /);
     assert.ok(!ui.text().includes('Стажёр 2'), 'приглашённые свёрнуты');
     await ui.click('Показать');
     assert.ok(ui.text().includes('Стажёр 2'));
@@ -247,7 +258,7 @@ test('окно: сервер не ответил — «Повторить» чи
     let calls = 0;
     const log = [];
     const ui = openWindow({ request: request(), ...handlers(log, []),
-        load: async () => { calls += 1; if (calls === 1) throw Object.assign(new Error('x'), { response: { status: 500 } }); return [person(3, 'line')]; } });
+        load: async () => { calls += 1; if (calls === 1) throw Object.assign(new Error('x'), { response: { status: 500 } }); return [person(3, 'passed')]; } });
     await ui.settle();
     assert.match(ui.text(), /Не удалось загрузить стажёров/);
     assert.deepEqual(log, []);

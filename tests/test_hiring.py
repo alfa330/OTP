@@ -736,8 +736,8 @@ class GroupsAndBoardInterfaceTests(unittest.TestCase):
 
     def test_trainee_account_wiring(self):
         """Владелец 04.12.2026: при переводе на обучение «стажеру должен создаться стажерский аккаунт согласно задаче
-        IC-355 и прикрепиться»; «должна быть возможность их перевести на обычный операторский аккаунт». Учётки заводит
-        hiring/accounts.py через Database монолита; экран показывает логин и пароль один раз."""
+        IC-355 и прикрепиться». Учётки заводит hiring/accounts.py через Database монолита; экран показывает логин и пароль
+        один раз. Операторской стажёрскую делает СВ в «Учёте сотрудников» (17.12.2026, tests/test_trainee_settlement.py)."""
         monolith = (ROOT / 'bot_schedule2.py').read_text(encoding='utf-8')
         routes_text = (ROOT / 'hiring' / 'routes.py').read_text(encoding='utf-8')
         service = (ROOT / 'hiring' / 'service.py').read_text(encoding='utf-8')
@@ -749,7 +749,9 @@ class GroupsAndBoardInterfaceTests(unittest.TestCase):
         self.assertIn("issued = self._attach_account(cursor, ctx, card, fields, now) if target == rules.INVITED_TRAINING else None", service)
         self.assertIn('self._account_after(ctx, moved, target, now)', service)
         self.assertIn("if target in (rules.REFUSED, rules.DROPPED) or target in rules.POOL_STAGES:", service)
-        self.assertIn("if self._accounts.to_operator(user_id, ctx['user_id'], phone=card.get('phone')):", service)
+        # Операторскую учётку воронка не делает (владелец 17.12.2026): её оформляет СВ, а на линию без неё не выходят.
+        self.assertNotIn('to_operator(', service + module + routes_text)
+        self.assertIn("checked = dict(checked, has_operator=self.has_operator(card))", service)
         # Пароль уходит только в ответ на перевод и на «Новый пароль» — в карточку и в ленту он не попадает.
         self.assertIn("issued = card.pop('account_issued', None)", routes_text)
         self.assertIn("'account': issued})", routes_text)
@@ -765,14 +767,27 @@ class GroupsAndBoardInterfaceTests(unittest.TestCase):
         self.assertIn("if (reply?.account?.password) setIssued(reply.account);", self.sheet)
         self.assertIn('target={move} boot={boot} caps={caps} api={api} toast={toast} onDone={moved} />}', self.sheet)
         self.assertIn("const { data: reply } = await api.post(`/cards/${card.id}/account/password`);", self.sheet)
-        self.assertIn("await api.post(`/cards/${card.id}/account/operator`);", self.sheet)
         self.assertIn("data.account.can_password && { key: 'password', label: 'Новый пароль', onSelect: () => setResetting(true) },", self.sheet)
-        self.assertIn("data.account.can_operator && { key: 'operator', label: 'Перевести в операторы', onSelect: toOperator },", self.sheet)
         self.assertIn('<CredentialsDialog issued={issued} onClose={() => setIssued(null)} toast={toast} />', self.sheet)
-        for route in ("@hiring_route('/cards/<int:card_id>/account/password', methods=('POST',))",
-                      "@hiring_route('/cards/<int:card_id>/account/operator', methods=('POST',))"):
-            self.assertIn(route, routes_text)
+        self.assertIn("@hiring_route('/cards/<int:card_id>/account/password', methods=('POST',))", routes_text)
+        for gone in ('account/operator', 'can_operator', 'Перевести в операторы'):
+            self.assertNotIn(gone, self.sheet + self.meta + routes_text + service)
         self.assertIn("account: 'Учётка',", self.meta)
+
+    def test_card_attestation_wiring(self):
+        """«Вышел на линию нужно поменять на сдал аттестацию» (владелец 17.12.2026): кнопка карточки ставит ту же отметку, что
+        журнал группы; сдавший виден на доске плашкой; бросок карточки на «Вышел на линию» объясняет, почему рано."""
+        routes_text = (ROOT / 'hiring' / 'routes.py').read_text(encoding='utf-8')
+        board = (ROOT / 'src' / 'components' / 'hiring' / 'BoardTab.jsx').read_text(encoding='utf-8')
+        self.assertIn("await api.put(`/cards/${card.id}/attestation`, { result });", self.sheet)
+        self.assertIn("@hiring_route('/cards/<int:card_id>/attestation', methods=('PUT',))", routes_text)
+        self.assertIn("if (act === 'attested') return setAttestation('passed');", self.sheet)
+        self.assertIn("if (act === 'undo_attested') return setAttestation(null);", self.sheet)
+        self.assertIn("card['has_operator'] = service.has_operator(card)", routes_text)
+        self.assertIn("{card.stage === 'on_training' && attestationOf(card) === 'passed' && <Pill tone=\"green\">Сдал аттестацию</Pill>}", board)
+        drop = board[board.index("if (!(card.targets || []).includes(stage)) {"):board.index("onOpenCard(id, { move: stage });")]
+        self.assertIn("if (stage === 'on_line' && card.stage === 'on_training') {", drop)
+        self.assertIn('когда супервайзер оформит операторский аккаунт', drop)
 
     def test_board_and_card_wiring_for_sources(self):
         """Связки интерфейса правки 20.11.2026 (каналы → источники, «Отклики» группами); период — общий (24.11.2026)."""
@@ -863,7 +878,8 @@ class GroupsAndBoardInterfaceTests(unittest.TestCase):
         from hiring import routes
         self.assertIn('export const FLOW_VERSION = %d;' % routes.FLOW_VERSION, self.meta)
         self.assertIn('const flow = card && flowReady(boot)\n        ? cardFlow(card, { ownerOrLead: isOwnerOrLead, can: canMoveTo, '
-                      'statuses: contactStatuses(boot.meta),\n                           thinking: thinkingAfterInterview(boot.meta) })'
+                      'statuses: contactStatuses(boot.meta),\n                           thinking: thinkingAfterInterview(boot.meta),\n'
+                      "                           attest: attestationStepReady(boot) ? isOwnerOrLead || actor.includes('trainer') : null })"
                       ' : null;', self.sheet)
         self.assertIn('{flow && (\n                                    <FlowSteps card={card} flow={flow} meta={boot.meta} onStatus={setSubstage} onMove={setMove}',
                       self.sheet)
@@ -1150,6 +1166,40 @@ class TransitionTests(unittest.TestCase):
         with self.assertRaises(rules.TransitionError):
             self.check({'stage': 'refused'}, 'in_work', ['owner'])
         self.check({'stage': 'dropped'}, 'in_work', ['lead'])
+
+    def test_line_needs_the_operator_account(self):
+        """Владелец 17.12.2026: «Как они могут выйти на линию если операторского аккаунта ещё нет». Отказ говорит, кто его
+        оформит и что отметить сейчас, — раньше просьбы о дате; с аккаунтом переход прежний."""
+        card = {'stage': 'on_training', 'attestation': 'passed'}
+        for kinds in (['trainer'], ['owner'], ['lead'], ['trainer', 'owner', 'lead', 'dept_head']):
+            for payload in ({}, {'line_started_at': '2026-12-18'}):
+                with self.assertRaises(rules.TransitionError) as caught:
+                    self.check(card, 'on_line', kinds, payload=payload)
+                self.assertEqual(caught.exception.code, 'HIRING_NO_OPERATOR')
+        self.assertIn('оформит супервайзер', caught.exception.message)
+        self.assertIn('«Сдал аттестацию»', caught.exception.message)
+        ready = dict(card, has_operator=True)
+        with self.assertRaises(rules.TransitionError) as caught:
+            self.check(ready, 'on_line', ['trainer'])
+        self.assertEqual(caught.exception.code, 'HIRING_NEED_LINE_DATE')
+        for kinds in (['trainer'], ['owner'], ['lead']):
+            self.check(ready, 'on_line', kinds, payload={'line_started_at': '2026-12-18'})
+        with self.assertRaises(rules.TransitionError) as caught:                    # чужому — «кто вправе», а не про аккаунт
+            self.check(card, 'on_line', ['dept_head'])
+        self.assertEqual(caught.exception.code, 'HIRING_FORBIDDEN')
+        self.assertEqual([pair for pair, rule in rules.TRANSITIONS.items() if rule.get('operator')], [('on_training', 'on_line')])
+
+    def test_the_line_is_a_target_only_with_the_account(self):
+        """Цели карточки: «Вышел на линию» есть, только когда аккаунт есть; в списках о нём не знают — и цели нет."""
+        from hiring import routes
+        ctx = {'user_id': 1, 'role': 'super_admin', 'name': 'Админ'}
+        for has_operator, targets in ((None, ['dropped']), (False, ['dropped']), (True, ['on_line', 'dropped'])):
+            card = {'id': 5, 'stage': 'on_training', 'phone': None}
+            if has_operator is not None:
+                card['has_operator'] = has_operator
+            self.assertEqual(routes.public_card(card, ctx)['targets'], targets)
+        self.assertEqual(routes.public_card({'id': 5, 'stage': 'on_line', 'phone': None}, ctx)['targets'], ['dropped'])
+        self.assertEqual(routes.public_card({'id': 5, 'stage': 'responses', 'phone': None}, ctx)['targets'], [])
 
     def test_drop_needs_initiator_reason_day(self):
         card = {'stage': 'on_training'}

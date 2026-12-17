@@ -35,6 +35,8 @@ from employees import trainees  # noqa: E402
 from employees.routes import build_employees_blueprint  # noqa: E402
 from hiring import accounts, queries, rules  # noqa: E402
 from tests import source_cache, test_analytics_department_direction as add_user_harness  # noqa: E402
+from hiring.service import HiringError  # noqa: E402
+from tests.test_hiring_accounts_postgres import old_line  # noqa: E402
 from tests.test_hiring_postgres import (  # noqa: E402,F401 — фикстуры раздела: своя схема, люди, вакансия, группа
     LEAD_GRANT, OP_HEAD, PORT, REC1, STRANGER, SUPER, TRAINER, ctx_of, db, ready_for_training, trainee, world,
 )
@@ -159,9 +161,18 @@ def studying(office, phone, name, day='2026-10-20', **extra):
     return office['service'].move(ctx_of(office, TRAINER), card['id'], 'on_training', {'training_started_at': day})
 
 
-def on_line(office, phone, name, day='2026-10-23', **extra):
+def passed(office, phone, name, day=date(2026, 10, 23), **extra):
+    """Тренер отметил «Сдал аттестацию» в карточке — обучение закончено, аккаунта ещё нет."""
     card = studying(office, phone, name, **extra)
-    return office['service'].move(ctx_of(office, TRAINER), card['id'], 'on_line', {'line_started_at': day})
+    card = office['service'].card_attestation(ctx_of(office, TRAINER), card['id'], {'result': 'passed'})
+    with office['db']._get_cursor() as cur:
+        queries.update_card(cur, card['id'], attestation_at=datetime(day.year, day.month, day.day, 18, 0))
+    return card
+
+
+def on_line(office, phone, name, day='2026-10-23', **extra):
+    """Остался от прежнего порядка: на линии, учётка операторская, но без группы и супервайзера."""
+    return old_line(office, studying(office, phone, name, **extra), date.fromisoformat(day))
 
 
 def rows(office, sql, *params):
@@ -214,9 +225,9 @@ def promote(office, user_id, **fields):
 # ─── Кто в окне ───────────────────────────────────────────────────────────────
 
 def test_who_waits_and_whose_trainee(office):
-    """В окне — стажёры отдела и те, кого тренер уже вывел на линию, а СВ не оформил («Без направления» на скриншоте
-    владельца). Пришёл по поддержке, а учится в группе продаж — виден обоим отделам; выбрали вакансию осознанно — только
-    её отделу. Оформленных, уволенных и тех, кто стажёром не был, здесь нет."""
+    """В окне — стажёры отдела и те, кого по прежнему порядку вывели на линию, а СВ не оформил («Без направления» на
+    скриншоте владельца). Пришёл по поддержке, а учится в группе продаж — виден обоим отделам; выбрали вакансию осознанно —
+    только её отделу. Оформленных, уволенных и тех, кто стажёром не был, здесь нет."""
     service, trainer = office['service'], ctx_of(office, TRAINER)
     first = invited(office, '8 705 555 92 01', 'Ахметова Асель')
     second = studying(office, '8 705 555 92 02', 'Беков Бауыржан', vacancy_id=office['support_vacancy'])
@@ -226,7 +237,7 @@ def test_who_waits_and_whose_trainee(office):
     gone = invited(office, '8 705 555 92 05', 'Дулатов Данияр')
     office['accounts'].close(gone['employee_user_id'], TRAINER)
     rows(office, "INSERT INTO users (id, name, role, department_id, login) VALUES (700, 'Есенова Елена', 'trainee', 367, 'trainee_byhand')")
-    ids = {'line': third['employee_user_id'], 'training': second['employee_user_id'], 'invited': first['employee_user_id'], 'other': 700}
+    ids = {'passed': third['employee_user_id'], 'training': second['employee_user_id'], 'invited': first['employee_user_id'], 'other': 700}
 
     found = waiting(office)
     assert [(trainees.section(row), row['id']) for row in found] == list(ids.items())
@@ -252,15 +263,17 @@ def test_who_waits_and_whose_trainee(office):
 
 
 def test_order_inside_sections(office):
-    """Вышедшие на линию — кто ждёт дольше, выше; среди учащихся первыми сдавшие аттестацию; дальше — по ФИО."""
-    late = on_line(office, '8 705 555 92 11', 'Абаев Адиль', day='2026-10-25')
-    early = on_line(office, '8 705 555 92 12', 'Яковлева Яна', day='2026-10-22')
+    """Сдавшие аттестацию — кто ждёт аккаунта дольше, выше, и оставшиеся от прежнего порядка — среди них; потом те, кто
+    учится, — по ФИО: «не сдал» вверх не поднимает."""
+    late = passed(office, '8 705 555 92 11', 'Абаев Адиль', day=date(2026, 10, 25))
+    early = passed(office, '8 705 555 92 12', 'Яковлева Яна', day=date(2026, 10, 22))
+    old = on_line(office, '8 705 555 92 15', 'Мусин Марат', day='2026-10-23')
     plain = studying(office, '8 705 555 92 13', 'Баев Болат')
-    passed = studying(office, '8 705 555 92 14', 'Юсупова Юлия')
-    with office['db']._get_cursor() as cur:
-        queries.update_card(cur, passed['id'], attestation=rules.ATTESTATION_PASSED)
-    assert [row['name'] for row in waiting(office)] == ['Яковлева Яна', 'Абаев Адиль', 'Юсупова Юлия', 'Баев Болат']
-    assert {late['id'], early['id'], plain['id'], passed['id']} == {row['card_id'] for row in waiting(office)}
+    failed = studying(office, '8 705 555 92 14', 'Акимов Аким')
+    office['service'].card_attestation(ctx_of(office, TRAINER), failed['id'], {'result': 'failed'})
+    assert [(row['name'], trainees.section(row)) for row in waiting(office)] == [
+        ('Яковлева Яна', 'passed'), ('Мусин Марат', 'passed'), ('Абаев Адиль', 'passed'), ('Акимов Аким', 'training'), ('Баев Болат', 'training')]
+    assert {late['id'], early['id'], old['id'], plain['id'], failed['id']} == {row['card_id'] for row in waiting(office)}
 
 
 def test_operator_without_group_leaves_the_window_once_settled(office):
@@ -307,7 +320,7 @@ def test_dropped_from_the_line_is_not_offered(office):
     service.move(ctx_of(office, REC1), back['id'], 'refused', {'initiator': 'candidate', 'reason_id': reason})
     assert [row['card_id'] for row in waiting(office)] == [card['id']]
     rows(office, "UPDATE users SET status = 'working' WHERE id = %s", back['employee_user_id'])
-    assert [(row['card_id'], trainees.section(row)) for row in waiting(office)] == [(card['id'], 'line'), (back['id'], 'other')]
+    assert [(row['card_id'], trainees.section(row)) for row in waiting(office)] == [(card['id'], 'passed'), (back['id'], 'other')]
 
 
 def test_the_open_card_wins_over_a_closed_one(office):
@@ -433,10 +446,11 @@ def test_promotion_refuses_and_leaves_everything_as_it_was(office):
 # ─── Карточка кандидата ───────────────────────────────────────────────────────
 
 def test_card_goes_to_the_line_with_the_account(office):
-    """СВ оформил учащегося — карточка «Вышел на линию» с датой найма, мотивация ждёт смен; приглашённый, которого тренер
-    не отметил, проходит и «Вышел на обучение». Вакансия была другого отдела — становится вакансией группы обучения."""
+    """СВ оформил сдавшего аттестацию — карточка «Вышел на линию» с датой найма, мотивация ждёт смен; приглашённый,
+    которого тренер не отметил, проходит и «Вышел на обучение». Вакансия была другого отдела — становится вакансией группы
+    обучения."""
     service = office['service']
-    card = studying(office, '8 705 555 92 51', 'Петров Павел', vacancy_id=office['support_vacancy'])
+    card = passed(office, '8 705 555 92 51', 'Петров Павел', vacancy_id=office['support_vacancy'])
     settled = service.trainee_settled(card['employee_user_id'], line_date=date(2026, 10, 24), department_id=SALES, by=SV_SALES,
                                       by_name='Супервайзер Продаж', group_name='Продажи 1')
     assert settled == {'card_id': card['id'], 'moved': True}
@@ -467,7 +481,7 @@ def test_card_goes_to_the_line_with_the_account(office):
 
 
 def test_card_already_on_the_line_keeps_its_day(office):
-    """Тренер отметил выход на линию раньше: этап и дата прежние, в ленте — кто оформил. Вакансию меняем только на
+    """По прежнему порядку на линию уже вывели: этап и дата прежние, в ленте — кто оформил. Вакансию меняем только на
     единственную или вакансию группы: выбирать не из чего — остаётся своя. Карточки нет — нечего и двигать."""
     service = office['service']
     card = on_line(office, '8 705 555 92 53', 'Сабитов Санжар', day='2026-10-22')
@@ -628,7 +642,7 @@ def test_window_row_prefills_the_form(office):
         'id': card['employee_user_id'], 'name': 'Эм Эмиль', 'login': account(office, card['employee_user_id'], 'login')[0],
         'section': 'training', 'stage': 'on_training', 'department_name': 'СЗоВ', 'vacancy_name': 'Оператор поддержки', 'other_vacancy': True,
         'training_group': 'Группа 1', 'trainer_name': 'Тренер Групп', 'training_day': '2026-10-20', 'line_started_at': None,
-        'days_present': 1, 'attestation': None, 'same': None}
+        'days_present': 1, 'attestation': None, 'passed_day': None, 'same': None}
     today = datetime.now(ZoneInfo('Asia/Almaty')).date().isoformat()
     assert {key: draft[key] for key in ('name', 'role', 'status', 'birth_date', 'phone', 'city', 'hire_date', 'department_id', 'rate')} == {
         'name': 'Эм Эмиль', 'role': 'operator', 'status': 'working', 'birth_date': '2001-03-12', 'phone': '+77055559273', 'city': 'Алматы',
@@ -638,9 +652,17 @@ def test_window_row_prefills_the_form(office):
     assert window.open(SUPER, SUPPORT)[1]['items'][0]['draft']['department_id'] == SUPPORT
     assert window.open(SV_SUPPORT)[1]['items'][0]['other_vacancy'] is False
 
-    service.move(trainer, card['id'], 'on_line', {'line_started_at': '2026-10-24'})
+    # Сдал аттестацию — первый в окне и ждёт с этого дня; датой найма остаётся сегодня: на линию выйдет с аккаунтом.
+    service.card_attestation(trainer, card['id'], {'result': 'passed'})
     item = window.open(SV_SALES)[1]['items'][0]
-    assert (item['section'], item['line_started_at'], item['draft']['hire_date']) == ('line', '2026-10-24', '2026-10-24')
+    assert (item['section'], item['attestation'], item['passed_day'], item['line_started_at'], item['draft']['hire_date']) == (
+        'passed', 'passed', '2026-10-21', None, today)
+    # Остался от прежнего порядка: ждёт с «Вышел на линию», эта дата и уйдёт в форму.
+    rows(office, 'UPDATE hiring_cards SET attestation = NULL, attestation_at = NULL WHERE id = %s', card['id'])
+    old_line(office, card, date(2026, 10, 24))
+    item = window.open(SV_SALES)[1]['items'][0]
+    assert (item['section'], item['passed_day'], item['line_started_at'], item['draft']['hire_date']) == (
+        'passed', '2026-10-24', '2026-10-24', '2026-10-24')
     rows(office, "INSERT INTO users (id, name, role, department_id, login, birth_date) VALUES (842, 'Юнусов Юнус', 'trainee', 902, 'trainee_842', NULL)")
     item = window.open(HEAD_OF_TWO)[1]['items'][0]
     assert (item['section'], item['draft']['department_id'], item['draft']['birth_date'], item['draft']['phone']) == ('other', 902, '', '')
@@ -714,6 +736,39 @@ def form(user_id=None, **fields):
         payload['trainee_user_id'] = user_id
     payload.update(fields)
     return payload
+
+
+def test_the_line_comes_with_the_operator_account(office):
+    """Весь путь по порядку владельца (17.12.2026: «Как они могут выйти на линию если операторского аккаунта ещё нет»): тренер
+    отмечает «Сдал аттестацию», на линию сам не выводит — аккаунта нет; СВ видит стажёра первым, оформляет его, и карточка
+    выходит на линию с датой найма. Отметка аттестации остаётся."""
+    service, trainer = office['service'], ctx_of(office, TRAINER)
+    other = studying(office, '8 705 555 92 86', 'Аубакиров Аян')
+    card = studying(office, '8 705 555 92 87', 'Якупов Ярослав')
+    # Руководитель отдела карточку видит, но аттестацию отмечают тренер группы, закреплённый рекрутер и руководитель рекрутинга.
+    with pytest.raises(HiringError) as caught:
+        service.card_attestation(ctx_of(office, OP_HEAD), card['id'], {'result': 'passed'})
+    assert (caught.value.code, caught.value.status) == ('HIRING_FORBIDDEN', 403) and card_now(office, card['id'])['attestation'] is None
+    marked = service.card_attestation(trainer, card['id'], {'result': 'passed'})
+    assert (marked['stage'], marked['attestation'], marked['line_started_at']) == ('on_training', 'passed', None)
+    assert account(office, card['employee_user_id'], 'role', 'phone') == ('trainee', None)
+    with pytest.raises(HiringError) as caught:
+        service.move(trainer, card['id'], 'on_line', {'line_started_at': '2026-10-23'})
+    assert caught.value.code == 'HIRING_NO_OPERATOR' and stages(office, card['id'])[-1] == 'on_training'
+    assert [(row['card_id'], trainees.section(row)) for row in waiting(office, [SALES])] == [(card['id'], 'passed'), (other['id'], 'training')]
+    status, body = add_user(office, SV_SALES, form(card['employee_user_id'], name='Якупов Ярослав', phone='+77055559287'))
+    assert (status, body['card_moved']) == (200, True), body
+    now = card_now(office, card['id'])
+    assert (now['stage'], now['line_started_at'], now['attestation']) == ('on_line', date(2026, 10, 23), 'passed')
+    assert account(office, card['employee_user_id'], 'role', 'supervisor_id') == ('operator', SV_SALES)
+    assert notes(office, card['id'], rules.TOUCH_ATTESTATION) == ['Аттестация: сдал']
+    assert [row['card_id'] for row in waiting(office)] == [other['id']]
+    # Оператора завели мимо окна, с телефоном кандидата, — тогда на линию его выводят кнопкой карточки.
+    rows(office, """INSERT INTO users (id, name, role, department_id, login, phone, hire_date) VALUES
+        (855, 'Аубакиров Аян Ерланович', 'operator', 367, 'user_855', '+77055559286', '2026-10-24')""")
+    moved = service.move(trainer, other['id'], 'on_line', {'line_started_at': '2026-10-24'})
+    assert moved['stage'] == 'on_line' and card_now(office, other['id'])['employee_user_id'] == 855
+    assert account(office, other['employee_user_id'], 'role', 'status') == ('trainee', 'fired')
 
 
 def test_supervisor_turns_a_trainee_into_an_operator(office):

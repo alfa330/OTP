@@ -37,7 +37,7 @@ def row(**fields):
         'department_id': SUPPORT, 'department_name': 'СЗоВ', 'card_id': 5, 'stage': 'on_training', 'card_phone': '77055550505',
         'card_city': 'Алматы', 'vacancy_id': 1, 'vacancy_name': 'Оператор тех. поддержки', 'vacancy_department_id': SUPPORT,
         'training_group': 'ОАК 11:00', 'training_day': date(2026, 12, 14), 'trainer_name': 'Тренер Групп', 'training_department_id': SALES,
-        'line_started_at': None, 'attestation': None, 'vacancy_chosen': False, 'days_present': 3}
+        'line_started_at': None, 'attestation': None, 'attestation_at': None, 'vacancy_chosen': False, 'days_present': 3}
     return dict(base, **fields)
 
 
@@ -62,10 +62,28 @@ class WhoseTraineeTests(unittest.TestCase):
         self.assertEqual((trainees.home_departments(nobody), trainees.hire_department(nobody)), (set(), None))
 
     def test_sections(self):
-        for fields, section in (({'role': 'operator', 'stage': 'on_line'}, 'line'), ({'stage': 'on_line'}, 'line'), ({'stage': 'hired'}, 'line'),
-                                ({'role': 'operator', 'stage': None}, 'line'), ({}, 'training'), ({'stage': 'invited_training'}, 'invited'),
+        """Владелец 17.12.2026: «Вышел на линию нужно поменять на сдал аттестацию» — сверху те, кто её сдал. Туда же те, кого
+        тренер по прежнему порядку отметил на линии без аккаунта."""
+        for fields, section in (({'attestation': 'passed'}, 'passed'), ({'attestation': 'failed'}, 'training'), ({}, 'training'),
+                                ({'role': 'operator', 'stage': 'on_line'}, 'passed'), ({'stage': 'on_line'}, 'passed'),
+                                ({'stage': 'hired'}, 'passed'), ({'role': 'operator', 'stage': None}, 'passed'),
+                                ({'stage': 'invited_training'}, 'invited'), ({'stage': 'invited_training', 'attestation': 'passed'}, 'invited'),
                                 ({'stage': None}, 'other'), ({'stage': 'in_work'}, 'other')):
             self.assertEqual(trainees.section(row(**fields)), section, fields)
+
+    def test_since_when_he_waits_for_the_account(self):
+        passed = {'attestation': 'passed', 'attestation_at': datetime(2026, 12, 16, 18, 40)}
+        self.assertEqual(trainees.passed_day(row(**passed)), date(2026, 12, 16))
+        self.assertEqual(trainees.passed_day(row(stage='on_line', line_started_at=date(2026, 12, 15))), date(2026, 12, 15))
+        self.assertEqual(trainees.passed_day(row(line_started_at=date(2026, 12, 15), **passed)), date(2026, 12, 16))
+        # «Не сдал» — не срок ожидания; отметки без времени и пустая строка дня не дают.
+        self.assertIsNone(trainees.passed_day(row(attestation='failed', attestation_at=datetime(2026, 12, 16, 18, 40))))
+        self.assertIsNone(trainees.passed_day(row(attestation='passed')))
+        self.assertIsNone(trainees.passed_day(row()))
+        view = lambda **fields: trainees.view(row(**fields), RowTests.EMPLOYEE, None, departments=[SALES], today=TODAY)  # noqa: E731
+        self.assertEqual((view(**passed)['section'], view(**passed)['passed_day']), ('passed', '2026-12-16'))
+        self.assertEqual(view(**passed)['draft']['hire_date'], '2026-12-17')            # на линию выйдет с аккаунтом, а не в день аттестации
+        self.assertIsNone(view(line_started_at=date(2026, 12, 15))['passed_day'])       # учится — ждать ещё нечего
 
     def test_who_opens_the_window(self):
         def scope(role, *, headed=(), hr=False, requested=None, own=SALES):

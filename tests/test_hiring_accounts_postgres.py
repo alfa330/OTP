@@ -108,6 +108,20 @@ def account_notes(world, card_id):
         return [touch['body'] for touch in queries.card_touches(cur, card_id) if touch['result'] == rules.TOUCH_ACCOUNT]
 
 
+def old_line(world, card, day):
+    """Прежний порядок, до вечера 17.12.2026: тренер отмечал «Вышел на линию», и воронка сама делала учётку операторской —
+    с телефоном, но без группы и супервайзера. Такие учётки остались, и раздел с ними работает."""
+    with world['db']._get_cursor() as cur:
+        cur.execute("UPDATE users SET role = 'operator' WHERE id = %s", (card['employee_user_id'],))
+        cur.execute("INSERT INTO user_history (user_id, changed_by, field_changed, old_value, new_value) VALUES (%s, %s, 'role', 'trainee', 'operator')",
+                    (card['employee_user_id'], TRAINER))
+        queries.update_card(cur, card['id'], stage='on_line', substage=None, line_started_at=day)
+        queries.add_stage(cur, card['id'], 'on_line', None, TRAINER, 'Тренер Групп', world['clock'].now)
+    world['portal'].update_user(card['employee_user_id'], 'phone', card['phone'], changed_by=TRAINER)
+    with world['db']._get_cursor() as cur:
+        return queries.get_card(cur, card['id'])
+
+
 def test_account_is_created_and_attached_on_the_move_to_training(portal):
     """Перевод на обучение заводит учётку «Стажёр» и прикрепляет её к карточке; логин и пароль отдаются один раз — в
     ответе на перевод. Телефона у стажёрской учётки нет: до выхода на линию человек не сотрудник."""
@@ -127,7 +141,7 @@ def test_account_is_created_and_attached_on_the_move_to_training(portal):
     assert account_notes(portal, card['id']) == ['Создана учётка стажёра: %s' % issued['login']]
     # Учёткой распоряжаются закреплённый рекрутер, руководитель и тренер группы; чужой рекрутер её не видит. Удалить её
     # (10.12.2026) — тренер группы и руководитель, рекрутер — нет.
-    brief = {'login': issued['login'], 'state': 'trainee', 'can_password': True, 'can_operator': False}
+    brief = {'login': issued['login'], 'state': 'trainee', 'can_password': True}
     assert service.account_brief(lead, moved) == service.account_brief(trainer, moved) == dict(brief, can_delete=True)
     assert service.account_brief(me, moved) == dict(brief, can_delete=False)
     assert service.account_brief(other, moved) is None
@@ -143,15 +157,12 @@ def test_account_is_created_and_attached_on_the_move_to_training(portal):
     assert portal['portal'].revoked == [moved['employee_user_id']]
     assert account_notes(portal, card['id'])[-1] == 'Выдан новый пароль учётки стажёра'
     assert all(again['password'] not in note for note in account_notes(portal, card['id']))
-    # Рано переводить в операторы: учётка становится операторской с выходом на линию.
-    with pytest.raises(HiringError) as caught:
-        service.account_to_operator(me, card['id'])
-    assert caught.value.code == 'HIRING_ACCOUNT_EARLY'
 
 
-def test_account_follows_the_card_refusal_closes_and_the_line_makes_it_an_operator(portal):
+def test_account_follows_the_card_and_the_line_waits_for_the_operator_account(portal):
     """Срок учётки — «пока идёт обучение»: отказ и отсев закрывают вход сразу, повторное приглашение открывает ту же
-    учётку; «Вышел на линию» делает её операторской — та же учётка, по ней и считаются смены."""
+    учётку. На линию без операторского аккаунта не выходят (владелец 17.12.2026): тренеру отказ, учётка остаётся
+    стажёрской. СВ сделал её операторской — та же учётка, по ней и считаются смены."""
     service, clock = portal['service'], portal['clock']
     me, lead, trainer = ctx_of(portal, REC1), ctx_of(portal, LEAD_GRANT), ctx_of(portal, TRAINER)
     card = ready_for_training(portal, REC1, '8 705 850 00 02')
@@ -181,35 +192,41 @@ def test_account_follows_the_card_refusal_closes_and_the_line_makes_it_an_operat
     # ФИО и дата рождения учётки идут за карточкой.
     service.edit_card(me, card['id'], {'full_name': 'Беков Бауыржан Маратович', 'birth_date': '2000-02-02'})
     assert (user(portal, account_id)['name'], user(portal, account_id)['birth_date']) == ('Беков Бауыржан Маратович', date(2000, 2, 2))
-    # Обучение и линия: учётка становится операторской, с телефоном карточки; смены считаются по ней.
+    # Обучение закончилось, а операторского аккаунта нет: на линию не выйти никому, ни карточка, ни учётка не меняются.
     clock.now = datetime(2026, 10, 21, 10, 0)
     service.move(trainer, card['id'], 'on_training', {'training_started_at': '2026-10-20'})
-    assert user(portal, account_id)['role'] == 'trainee'
-    on_line = service.move(trainer, card['id'], 'on_line', {'line_started_at': '2026-10-28'})
-    account = user(portal, account_id)
-    assert (account['role'], account['status'], account['login'], account['phone']) == ('operator', 'working', login, on_line['phone'])
-    assert on_line['employee_user_id'] == account_id
-    assert account_notes(portal, card['id'])[-1] == 'Учётка переведена в операторскую'
     with portal['db']._get_cursor() as cur:
-        cur.execute("SELECT old_value, new_value FROM user_history WHERE user_id = %s AND field_changed = 'role'", (account_id,))
-        assert cur.fetchall() == [('trainee', 'operator')]
+        assert service.has_operator(queries.get_card(cur, card['id'])) is False
+    for who in (trainer, me, lead):
+        with pytest.raises(HiringError) as caught:
+            service.move(who, card['id'], 'on_line', {'line_started_at': '2026-10-28'})
+        assert (caught.value.code, caught.value.status) == ('HIRING_NO_OPERATOR', 409)
+        assert 'оформит супервайзер' in caught.value.message and '«Сдал аттестацию»' in caught.value.message
+    assert (user(portal, account_id)['role'], user(portal, account_id)['phone']) == ('trainee', None)
+    # СВ сделал ту же учётку операторской (db.promote_trainee_to_operator) — карточка на линии сама, смены по ней.
+    with portal['db']._get_cursor() as cur:
+        cur.execute("UPDATE users SET role = 'operator', phone = %s, supervisor_id = 30 WHERE id = %s", (again['phone'], account_id))
+    assert service.trainee_settled(account_id, line_date=date(2026, 10, 28), department_id=367, by=30, by_name='СВ') == {
+        'card_id': card['id'], 'moved': True}
+    with portal['db']._get_cursor() as cur:
+        on_line = queries.get_card(cur, card['id'])
         cur.execute("INSERT INTO daily_hours (operator_id, day, work_time) VALUES (%s, '2026-10-28', 8), (%s, '2026-10-29', 8)",
                     (account_id, account_id))
+    assert (on_line['stage'], on_line['employee_user_id'], user(portal, account_id)['login']) == ('on_line', account_id, login)
     clock.now = datetime(2026, 10, 30, 10, 0)
     service.sync_shifts()
     with portal['db']._get_cursor() as cur:
         assert queries.get_card(cur, card['id'])['shifts_done'] == 2
     # Операторскую учётку воронка больше не закрывает и пароль ей не меняет: отсев с линии — дело «Учёта сотрудников».
     brief = service.account_brief(lead, on_line)
-    assert (brief['state'], brief['can_password'], brief['can_operator']) == ('operator', False, False)
+    assert brief == {'login': login, 'state': 'operator', 'can_password': False, 'can_delete': False}
     service.move(lead, card['id'], 'dropped', {'initiator': 'self', 'reason_id': reasons['drop_self'], 'day': 2})
     assert (user(portal, account_id)['role'], user(portal, account_id)['status']) == ('operator', 'working')
 
 
 def test_namesake_and_the_pool(portal):
     """Двум стажёрам с одним ФИО портал учётки не даёт: перевод отказывает и карточку не двигает, чужая учётка цела.
-    Возврат карточки в пул закрывает вход, как отказ. Не получилось перевести в операторы — карточка всё равно на линии,
-    причина в ленте, перевод повторяют кнопкой."""
+    Возврат карточки в пул закрывает вход, как отказ. Оператор-однофамилец — не он: на линию стажёра это не пускает."""
     service = portal['service']
     me, lead, trainer = ctx_of(portal, REC1), ctx_of(portal, LEAD_GRANT), ctx_of(portal, TRAINER)
     first = ready_for_training(portal, REC1, '8 705 850 00 03')
@@ -239,24 +256,41 @@ def test_namesake_and_the_pool(portal):
     service.reassign(lead, first['id'], None, 'не выходит на связь')
     assert user(portal, first_account)['status'] == 'fired'
     assert account_notes(portal, first['id'])[-1] == 'Вход стажёрской учётки закрыт'
-    # Оператор с таким ФИО уже есть: карточка выходит на линию, учётка остаётся стажёрской, причина — в ленте.
+    # Оператор с таким ФИО есть, но без её телефона: узнаёт человека СВ в окне стажёров, а не воронка по имени.
     with portal['db']._get_cursor() as cur:
         cur.execute("INSERT INTO users (id, name, role, status, department_id, login) VALUES (900, 'Иванова Анна Петровна', 'operator', 'working', 367, 'user_900')")
     service.move(trainer, second['id'], 'on_training', {})
-    on_line = service.move(trainer, second['id'], 'on_line', {'line_started_at': '2026-10-28'})
-    assert on_line['stage'] == 'on_line' and user(portal, second_account)['role'] == 'trainee'
-    assert 'уже есть оператор с таким ФИО' in account_notes(portal, second['id'])[-1]
-    brief = service.account_brief(me, on_line)
-    assert (brief['state'], brief['can_operator']) == ('trainee', True)
     with pytest.raises(HiringError) as caught:
-        service.account_to_operator(me, second['id'])
-    assert caught.value.code == 'HIRING_OPERATOR_NAME_TAKEN'
-    # Однофамильца-оператора переименовали в «Учёте сотрудников» — кнопка переводит учётку.
-    with portal['db']._get_cursor() as cur:
-        cur.execute("UPDATE users SET name = 'Иванова Анна Петровна (ОП)' WHERE id = 900")
-    service.account_to_operator(me, second['id'])
-    assert user(portal, second_account)['role'] == 'operator'
-    assert account_notes(portal, second['id'])[-1] == 'Учётка переведена в операторскую'
+        service.move(trainer, second['id'], 'on_line', {'line_started_at': '2026-10-28'})
+    assert caught.value.code == 'HIRING_NO_OPERATOR' and user(portal, second_account)['role'] == 'trainee'
+
+
+def test_who_already_has_an_operator_account(portal):
+    """На линию карточку пускает действующий аккаунт сотрудника: прикреплённый к ней или с её телефоном. Стажёрский,
+    уволенный и чужой номер — не в счёт; у карточки без учётки решает телефон."""
+    service = portal['service']
+    me = ctx_of(portal, REC1)
+    card = ready_for_training(portal, REC1, '8 705 555 85 08')
+    card = service.move(me, card['id'], 'invited_training', trainee(portal['group_id'], 'Оразова Оля'))
+    bare = dict(card, employee_user_id=None)
+    assert service.has_operator(card) is False and service.has_operator(bare) is False
+
+    def employee(**fields):
+        with portal['db']._get_cursor() as cur:
+            cur.execute("DELETE FROM users WHERE id = 905")
+            values = dict({'role': 'operator', 'status': 'working', 'phone': card['phone']}, **fields)
+            cur.execute("INSERT INTO users (id, name, role, status, department_id, login, phone) VALUES (905, 'Другая Учётка', %s, %s, 367, 'user_905', %s)",
+                        (values['role'], values['status'], values['phone']))
+    for fields, ready in (({}, True), ({'role': 'sv'}, True), ({'status': 'fired'}, False), ({'status': 'dismissal'}, False),
+                          ({'role': 'trainee'}, False), ({'phone': '+77055550000'}, False), ({'phone': None}, False)):
+        employee(**fields)
+        assert (service.has_operator(card), service.has_operator(bare)) == (ready, ready), fields
+    # Своя учётка карточки уже операторская — телефон не нужен; уволена — аккаунта нет.
+    employee(phone=None)
+    assert service.has_operator(dict(card, employee_user_id=905)) is True
+    employee(phone=None, status='fired')
+    assert service.has_operator(dict(card, employee_user_id=905)) is False
+    assert service.has_operator(dict(bare, phone=None)) is False
 
 
 def test_accounts_made_by_hand_are_picked_up(portal):
@@ -301,7 +335,7 @@ def test_accounts_made_by_hand_are_picked_up(portal):
     with portal['db']._get_cursor() as cur:
         assert queries.get_card(cur, card['id'])['shifts_done'] == 1
     brief = service.account_brief(me, dict(on_line, employee_user_id=701))
-    assert (brief['login'], brief['state'], brief['can_password'], brief['can_operator']) == ('user_byhand2', 'operator', False, False)
+    assert brief == {'login': 'user_byhand2', 'state': 'operator', 'can_password': False, 'can_delete': False}
 
 
 def test_trainee_without_birth_date(portal):
@@ -396,15 +430,17 @@ def test_trainer_deletes_trainee_account(portal):
     assert touch['author_id'] == TRAINER
     row = {row['card_id']: row for row in service.group_journal(trainer, portal['group_id'])['rows']}[card['id']]
     assert (row['account'], row['marks']) == ('closed', {'2026-10-20': True})
-    assert service.account_brief(lead, deleted) == {'login': login, 'state': 'closed', 'can_password': False,
-                                                    'can_operator': False, 'can_delete': False}
+    assert service.account_brief(lead, deleted) == {'login': login, 'state': 'closed', 'can_password': False, 'can_delete': False}
     with pytest.raises(HiringError) as caught:
         service.delete_trainee_account(lead, card['id'])
     assert (caught.value.code, caught.value.status) == ('HIRING_ACCOUNT_CLOSED', 409)
 
-    # Вышел на линию — удалённая учётка становится операторской и открывается; её трогать отсюда больше нельзя.
-    service.move(trainer, card['id'], 'on_line', {'line_started_at': '2026-10-25'})
-    assert (user(portal, account_id)['role'], user(portal, account_id)['status']) == ('operator', 'working')
+    # Удалённая учётка на линию не выводит и сама не открывается; операторскую отсюда не удаляют.
+    with pytest.raises(HiringError) as caught:
+        service.move(trainer, card['id'], 'on_line', {'line_started_at': '2026-10-25'})
+    assert caught.value.code == 'HIRING_NO_OPERATOR' and user(portal, account_id)['status'] == 'fired'
+    with portal['db']._get_cursor() as cur:
+        cur.execute("UPDATE users SET role = 'operator', status = 'working' WHERE id = %s", (account_id,))
     with pytest.raises(HiringError) as caught:
         service.delete_trainee_account(lead, card['id'])
     assert caught.value.code == 'HIRING_ACCOUNT_NOT_TRAINEE'
@@ -476,8 +512,8 @@ def test_trainer_changes_vacancy_and_the_account_follows_to_the_department(porta
 
 
 def test_vacancy_moves_the_account_only_until_the_supervisor_sets_it_up(portal):
-    """Вышел на линию — учётка уже операторская, но СВ её ещё не оформил (ни группы, ни супервайзера): отдел по-прежнему
-    идёт за вакансией. Оформил — сотрудника между отделами переводят в «Учёте сотрудников», вакансия его не трогает.
+    """Учётка осталась от прежнего порядка — операторская, но СВ её не оформил (ни группы, ни супервайзера): отдел
+    по-прежнему идёт за вакансией. Оформил — сотрудника между отделами переводят в «Учёте сотрудников», вакансия его не трогает.
     После «Отработал 7 дней» и до приглашения на обучение вакансию здесь не меняют."""
     service, clock = portal['service'], portal['clock']
     me, trainer = ctx_of(portal, REC1), ctx_of(portal, TRAINER)
@@ -491,7 +527,7 @@ def test_vacancy_moves_the_account_only_until_the_supervisor_sets_it_up(portal):
     account_id = card['employee_user_id']
     clock.now = datetime(2026, 10, 28, 12, 0)
     service.move(trainer, card['id'], 'on_training', {})
-    service.move(trainer, card['id'], 'on_line', {'line_started_at': '2026-10-28'})
+    old_line(portal, card, date(2026, 10, 28))
     assert (user(portal, account_id)['role'], user(portal, account_id)['department_id']) == ('operator', 367)
     service.change_vacancy(trainer, card['id'], {'vacancy_id': support})
     assert user(portal, account_id)['department_id'] == 1

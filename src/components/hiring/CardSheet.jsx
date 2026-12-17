@@ -10,7 +10,7 @@ import { copyText } from '../call_qa/evalLink';
 import { IosHint, IosMenu, IosModal, IosSegmented, iosBtnPrimary, iosBtnSecondary, iosGroupLabel } from '../ui/ios';
 import {
     ACCOUNT_DELETE_HOLD, ARCHIVE_STAGE, ASSIGNMENT_LABELS, CALL_DIRECTION_LABELS, CALL_RESULT_LABELS, CALL_RESULT_TONES, FINAL_STAGES, FLOW_VERSION,
-    attestationLabel, attestationOf,
+    attestationLabel, attestationOf, attestationStepReady,
     HELD_SUBSTAGES, MOTIVATION_LABELS, MOTIVATION_TONES, POOL_STAGES, SOURCE_COLOR_CODES, STAGE_LABELS, STAGE_TONES, SUBSTAGE_LABELS, SUBSTAGE_TONES,
     SYSTEM_TOUCH_LABELS, TOUCH_LABELS, TOUCH_RESULT_LABELS, accountLine, addDays, ageText, attendanceSummary, birthDateIso, birthDateOptional,
     birthDateProblem, canReschedule, cardFlow, contactStatuses, credentialsText,
@@ -1286,16 +1286,28 @@ const CardSheet = ({
             return false;
         }
     };
+    const setAttestation = async (result) => {
+        try {
+            await api.put(`/cards/${card.id}/attestation`, { result });
+            changed();
+        } catch (requestError) {
+            toast(errorOf(requestError, 'Отметка аттестации не сохранилась'), 'error');
+        }
+    };
     // Цепочка кнопок (схема владельца 04.12.2026): шаг карточки, если сервер её ведёт (meta.flow); иначе — прежние кнопки.
     const flow = card && flowReady(boot)
         ? cardFlow(card, { ownerOrLead: isOwnerOrLead, can: canMoveTo, statuses: contactStatuses(boot.meta),
-                           thinking: thinkingAfterInterview(boot.meta) }) : null;
+                           thinking: thinkingAfterInterview(boot.meta),
+                           attest: attestationStepReady(boot) ? isOwnerOrLead || actor.includes('trainer') : null }) : null;
     const flowAct = (act) => {
         if (act === 'came') return setSubstage('came');
         if (act === 'undo_came') return setSubstage('expected');
         // «Думает» после собеседования (владелец 07.12.2026); снятая отметка возвращает «Пришел» / «Проведено».
         if (act === 'thinking') return setSubstage('thinking');
         if (act === 'undo_thinking') return setSubstage(HELD_SUBSTAGES[card.stage]);
+        // «Сдал аттестацию» (владелец 17.12.2026) — та же отметка, что в журнале группы: дальше аккаунт оформляет супервайзер.
+        if (act === 'attested') return setAttestation('passed');
+        if (act === 'undo_attested') return setAttestation(null);
         if (act === 'no_show') return setMove('no_response');
         if (act === 'reschedule') return setRescheduling(true);
         return undefined;
@@ -1330,15 +1342,6 @@ const CardSheet = ({
             toast(errorOf(requestError, 'Пароль не выдан'), 'error');
         } finally {
             setResetBusy(false);
-        }
-    };
-    const toOperator = async () => {
-        try {
-            await api.post(`/cards/${card.id}/account/operator`);
-            toast('Учётка переведена в операторскую', 'success');
-            changed();
-        } catch (requestError) {
-            toast(errorOf(requestError, 'Учётка не переведена'), 'error');
         }
     };
     // «Удалить учётку» стажёра (владелец 10.12.2026) — тренер группы и руководитель; подтверждение ждёт пять секунд.
@@ -1606,7 +1609,6 @@ const CardSheet = ({
                                                     <span className="break-all">{accountLine(data.account)}</span>
                                                     <IosMenu label="Действия с учёткой" trigger={{ className: ACCOUNT_MENU_BTN, icon: <MoreHorizontal size={15} /> }} items={[
                                                         data.account.can_password && { key: 'password', label: 'Новый пароль', onSelect: () => setResetting(true) },
-                                                        data.account.can_operator && { key: 'operator', label: 'Перевести в операторы', onSelect: toOperator },
                                                         data.account.can_delete && { key: 'delete', label: 'Удалить учётку', danger: true, onSelect: () => setDeletingAccount(true) },
                                                     ]} />
                                                 </span>

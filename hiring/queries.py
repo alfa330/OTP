@@ -44,7 +44,7 @@ _ACCESS_CONTEXT_SQL = """
                   WHERE h.head_user_id = u.id AND COALESCE(h.is_active, TRUE) AND h.code IS NOT NULL),
            (SELECT p.kind FROM hiring_people p WHERE p.user_id = u.id AND p.is_active),
            -- Группы тренера: действующие и завершённые, где ещё идёт обучение (приглашён / вышел на обучение) —
-           -- тренер завершил группу, а отметить выход на линию и отсев ему всё ещё нужно (разбор 18.11.2026).
+           -- тренер завершил группу, а отметить аттестацию и отсев ему всё ещё нужно (разбор 18.11.2026).
            ARRAY(SELECT g.id FROM hiring_groups g WHERE g.trainer_id = u.id
                     AND (g.status = 'active' OR EXISTS (
                         SELECT 1 FROM hiring_cards c WHERE c.group_id = g.id AND NOT c.is_closed

@@ -9,9 +9,10 @@
 
 import { plural } from './employeesPhoneList.js';
 
-/* Приглашённые свёрнуты: их больше всех, и многие на обучение ещё не вышли, — а СВ пришёл за теми, кто уже здесь. */
+/* Сверху — сдавшие аттестацию: обучение они закончили и ждут только аккаунта; на линию без него не выходят (владелец
+   17.12.2026). Приглашённые свёрнуты: их больше всех, и многие на обучение ещё не вышли, — а СВ пришёл за теми, кто уже здесь. */
 export const TRAINEE_SECTIONS = [
-    { key: 'line', label: 'Вышли на линию' },
+    { key: 'passed', label: 'Сдали аттестацию' },
     { key: 'training', label: 'Учатся' },
     { key: 'other', label: 'Заведены вручную' },
     { key: 'invited', label: 'Приглашены на обучение', folded: true },
@@ -32,15 +33,22 @@ export const traineeMatches = (item, query) => {
     return words.every((word) => text.includes(word));
 };
 
+/* Секция стажёра. Сайт обновляется раньше сервера: прежний присылал 'line' («Вышел на линию» без аккаунта) и сдавших держал
+   среди тех, кто учится, — обе части и есть «Сдали аттестацию». Незнакомая секция — к заведённым вручную. */
+const KNOWN_SECTIONS = new Set(TRAINEE_SECTIONS.map((section) => section.key));
+export const sectionOf = (item) => {
+    if (item?.section === 'line' || (item?.section === 'training' && item.attestation === 'passed')) return 'passed';
+    return KNOWN_SECTIONS.has(item?.section) ? item.section : 'other';
+};
+
 /* Список → секции с людьми: [{ key, label, items, folded }]. Пустых нет; порядок внутри — сервера. Единственная секция и
-   любая при поиске раскрыты: прятать найденное незачем. Незнакомая секция (новый сервер) — к заведённым вручную. */
+   любая при поиске раскрыты: прятать найденное незачем. */
 export const traineeSections = (items, query = '') => {
     const found = (items || []).filter((item) => traineeMatches(item, query));
-    const known = new Set(TRAINEE_SECTIONS.map((section) => section.key));
     const sections = TRAINEE_SECTIONS
         .map((section) => ({
             key: section.key, label: section.label, folded: !!section.folded,
-            items: found.filter((item) => (known.has(item.section) ? item.section : 'other') === section.key),
+            items: found.filter((item) => sectionOf(item) === section.key),
         }))
         .filter((section) => section.items.length);
     const open = sections.length === 1 || searchText(query) !== '';
@@ -56,16 +64,19 @@ export const shortDay = (value, now = new Date()) => {
 };
 
 /* Что сказать о стажёре: when — справа, place — второй строкой (группа обучения, тренер, аттестация; отдел — тому, кто
-   смотрит всю компанию), note — янтарём: пришёл по вакансии другого отдела. */
+   смотрит всю компанию), note — янтарём: пришёл по вакансии другого отдела. У сдавших аттестацию об этом говорят сама
+   секция и день справа — с него человек ждёт аккаунта. */
 export const traineeFacts = (item, { withDepartment = false, now = new Date() } = {}) => {
+    const section = sectionOf(item);
     const day = shortDay(item.training_day, now);
     const days = Number(item.days_present) || 0;
+    const passedDay = shortDay(item.passed_day, now);
     const when = {
-        line: item.line_started_at ? `на линии с ${shortDay(item.line_started_at, now)}` : 'на линии',
+        passed: passedDay ? `ждёт с ${passedDay}` : '',
         training: days ? `${days} ${plural(days, ['день', 'дня', 'дней'])} обучения` : (day ? `учится с ${day}` : ''),
         invited: day ? `обучение ${day}` : '',
-    }[item.section] || '';
-    const attestation = { passed: 'аттестация сдана', failed: 'аттестация не сдана' }[item.attestation];
+    }[section] || '';
+    const attestation = { failed: 'аттестация не сдана' }[item.attestation];
     return {
         when,
         // Длинное режется с конца: имя тренера СВ знает и так, аттестацию — нет. У отдела — короткое имя: «СЗоВ».

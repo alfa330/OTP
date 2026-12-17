@@ -400,9 +400,14 @@ TOUCH_LABELS = {TOUCH_CALL: 'Звонок', TOUCH_WHATSAPP: 'WhatsApp', TOUCH_CO
 # needs — что обязано прийти с переходом: office (дата визита), group (группа на обучение),
 # refusal (инициатор и причина), drop (инициатор, причина, день), line (дата выхода).
 # contact — связь с кандидатом установлена: подстатус «Дозвон» или «Переписка в WhatsApp» (CONTACT_SUBSTAGES);
+# operator — у кандидата уже есть аккаунт сотрудника (карточка: has_operator, его выясняет service.move);
 # result — записан итог собеседования, в офисе или онлайн (карточка: interview_result).
 # «Вышел на линию» → «Отработал 7 дней» здесь нет: его делает сама система на седьмой смене из статусов
 # (shift_credits, HiringService._credit_shifts), руками не переводят (23.11.2026).
+# «Вышел на линию» — только с операторским аккаунтом (владелец 17.12.2026: «Как они могут выйти на линию если операторского
+# аккаунта ещё нет… Вышел на линию нужно поменять на сдал аттестацию»). Тренер отмечает аттестацию, аккаунт оформляет СВ в
+# «Учёте сотрудников», и карточка выходит на линию сама (HiringService.trainee_settled). Руками — лишь когда аккаунт человеку
+# завели мимо окна стажёров.
 #
 # Цепочка — схема владельца 04.12.2026: из «В работе» после дозвона или переписки — в офис или на собеседование онлайн; на
 # обучение (в группу) — только после «Пришел» и итога либо после итога собеседования онлайн. Прямого пути «В работе» →
@@ -432,7 +437,7 @@ TRANSITIONS = {
     (ONLINE_INTERVIEW, REFUSED): {'who': ('owner', 'lead'), 'needs': ('refusal',)},
     (INVITED_TRAINING, ON_TRAINING): {'who': ('trainer', 'owner', 'lead')},
     (INVITED_TRAINING, REFUSED): {'who': ('owner', 'lead'), 'needs': ('refusal',)},
-    (ON_TRAINING, ON_LINE): {'who': ('trainer', 'owner', 'lead'), 'needs': ('line',)},
+    (ON_TRAINING, ON_LINE): {'who': ('trainer', 'owner', 'lead'), 'operator': True, 'needs': ('line',)},
     (ON_TRAINING, DROPPED): {'who': ('trainer', 'owner', 'lead'), 'needs': ('drop',)},
     (ON_LINE, DROPPED): {'who': ('dept_head', 'owner', 'lead'), 'needs': ('drop',)},
     (REFUSED, IN_WORK): {'who': ('lead',), 'reactivate': True},
@@ -498,6 +503,9 @@ def check_transition(card, target, kinds, *, payload, today=None):
         raise TransitionError('HIRING_FORBIDDEN', _who_message(rule['who']))
     if rule.get('take') and card.get('recruiter_id'):
         raise TransitionError('HIRING_ALREADY_TAKEN', 'Уже в работе')
+    if rule.get('operator') and not card.get('has_operator'):
+        raise TransitionError('HIRING_NO_OPERATOR', 'Операторского аккаунта ещё нет: его оформит супервайзер, и «Вышел на линию» '
+                                                    'отметится само. Сейчас отметьте «Сдал аттестацию»')
     if rule.get('contact') and card.get('substage') not in CONTACT_SUBSTAGES:
         raise TransitionError('HIRING_NO_CONTACT', 'Сначала отметьте связь с кандидатом: «Дозвон» или «Переписка в WhatsApp»')
     if rule.get('substage_in') and card.get('substage') not in rule['substage_in']:
@@ -678,8 +686,9 @@ def group_day_problem(day, start_date, days):
 # возможность отметить сдал не сдал (с возможностью в дальнейшем поменять)». Отметку ставят в журнале группы её тренер и
 # руководитель рекрутинга — стажёру, который вышел на обучение (и дальше: на линии, «Отработал 7 дней», в отсеве — отсев
 # бывает только с обучения или с линии). Нажатие на выбранную отметку её снимает, как у «Был / Не был»; каждая смена —
-# строка в ленте карточки: кто и когда поменял. Карточку отметка никуда не переводит — на линию и в отсев переводят, как
-# раньше.
+# строка в ленте карточки: кто и когда поменял. Карточку отметка никуда не переводит. С 17.12.2026 «Сдал аттестацию» — и
+# кнопка самой карточки на месте прежнего «Вышел на линию»: ею тренер заканчивает обучение, а сдавших СВ видит первыми в
+# окне «Добавить оператора» (employees/trainees.py).
 ATTESTATION_PASSED, ATTESTATION_FAILED = 'passed', 'failed'
 ATTESTATION_RESULTS = ((ATTESTATION_PASSED, 'Сдал'), (ATTESTATION_FAILED, 'Не сдал'))
 ATTESTATION_LABELS = dict(ATTESTATION_RESULTS)

@@ -6,7 +6,7 @@ import { IosHint, IosModal, IosSegmented, iosBtnPrimary, iosBtnSecondary, iosCar
 import { quickPeriods } from '../ui/periodRange';
 import {
     ARCHIVE_STAGE, DATED_STAGES, HH_AUTO_RESPONSE_HINTS, PERIOD_BASE_OPTIONS, PERIOD_BY_HINT, PERIOD_BY_TAKEN, POOL_STAGES, STAGE_TONES,
-    SUBSTAGE_LABELS, SUBSTAGE_TONES, boardCardDay, boardQuery, canReschedule, codeOf, columnCollapsed, dayKey, dayLabel, daysSince,
+    SUBSTAGE_LABELS, SUBSTAGE_TONES, attestationOf, boardCardDay, boardQuery, canReschedule, codeOf, columnCollapsed, dayKey, dayLabel, daysSince,
     errorOf, formUnfitLabel, formUnfitReasons, groupCards, groupKey, hhAutoResponseLabel, initials, isPastDay, meetingLine, openDaysFrom, openICorePhoneCall,
     periodBasisFrom, poolReturnHint, rescheduleLabel, shortTime, sourceTone, todayIso, toggleInList, withExpanded, withExpandedDay,
 } from './hiringMeta';
@@ -165,6 +165,8 @@ const CardTile = ({
                     <Pill key={reason} tone="amber" title={formUnfitLabel(card.form_answers)}>{reason}</Pill>
                 ))}
                 {card.substage && <Pill tone={SUBSTAGE_TONES[card.substage]}>{SUBSTAGE_LABELS[card.substage]}</Pill>}
+                {/* Сдал аттестацию и ждёт операторского аккаунта (владелец 17.12.2026): после выхода на линию плашка не нужна. */}
+                {card.stage === 'on_training' && attestationOf(card) === 'passed' && <Pill tone="green">Сдал аттестацию</Pill>}
                 {/* Вернулась в пул от рекрутера (владелец 09.12.2026) — не новый отклик: почему и от кого — в подсказке и в карточке. */}
                 {inPool && card.pool_return && <Pill title={poolReturnHint(card.pool_return)}><Undo2 size={11} /> вернулась</Pill>}
                 {card.repeat_of_card_id && <Pill tone="blue" title="Повторное обращение"><Repeat size={11} /> повторно</Pill>}
@@ -546,6 +548,11 @@ const BoardTab = ({ api, toast, boot, caps, onOpenCard, version, onChanged }) =>
             return;
         }
         if (!(card.targets || []).includes(stage)) {
+            // Без операторского аккаунта на линию не выходят (владелец 17.12.2026): почему не вышло и что будет дальше.
+            if (stage === 'on_line' && card.stage === 'on_training') {
+                toast('«Вышел на линию» отметится само, когда супервайзер оформит операторский аккаунт', 'error');
+                return;
+            }
             toast(`Из «${(columns || []).find((c) => c.stage === card.stage)?.label}» в «${(columns || []).find((c) => c.stage === stage)?.label}» карточка не переходит`, 'error');
             return;
         }

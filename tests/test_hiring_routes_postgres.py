@@ -237,7 +237,7 @@ def test_boot_rights_and_dictionaries(client):
                                            {'code': 'invited_training', 'label': 'Приглашен на обучение'}]
     # Цепочка кнопок — версия 2: портал выходит раньше сервера и по этой отметке включает новые шаги; срок молчания —
     # тоже из меты (подсказки карточки).
-    assert lead['meta']['flow'] == 3 and lead['meta']['no_response_hours'] == 48
+    assert lead['meta']['flow'] == 4 and lead['meta']['no_response_hours'] == 48
     # Дата рождения стажёра в окне перевода необязательна — по этой отметке окно перестаёт её требовать.
     assert lead['meta']['birth_date_optional'] is True
     assert lead['meta']['targets']['in_work'] == ['invited_office', 'online_interview', 'refused']
@@ -667,7 +667,8 @@ def test_group_journal_through_routes(client):
 
 def test_trainee_account_through_routes(client):
     """Стажёрская учётка (владелец 04.12.2026; IC-355): перевод на обучение отдаёт логин и пароль один раз, карточка
-    показывает учётку тем, кто ею распоряжается, новый пароль и перевод в операторскую — своими ручками."""
+    показывает учётку тем, кто ею распоряжается, новый пароль — своей ручкой. Обучение заканчивает «Сдал аттестацию», а на
+    линию без операторского аккаунта не выходят (17.12.2026)."""
     from hiring import accounts
     from tests.test_hiring_accounts_postgres import PORTAL_DDL, PortalDb
 
@@ -695,7 +696,7 @@ def test_trainee_account_through_routes(client):
     assert 'account_issued' not in moved.get_json()['card']
     # Карточка: учётка — рекрутеру, руководителю и тренеру группы; чужому рекрутеру карточка не видна вовсе.
     # Удалить учётку (10.12.2026) — тренер группы и руководитель; рекрутер карточки — нет.
-    brief = {'login': issued['login'], 'state': 'trainee', 'can_password': True, 'can_operator': False}
+    brief = {'login': issued['login'], 'state': 'trainee', 'can_password': True}
     for who, deletes in ((rec, False), (lead, True), (trainer, True)):
         assert client.get(base, headers=who).get_json()['account'] == dict(brief, can_delete=deletes)
     forbidden = client.post(base + '/account/delete', headers=rec)
@@ -708,22 +709,47 @@ def test_trainee_account_through_routes(client):
     assert again.status_code == 200
     fresh = again.get_json()['account']
     assert fresh['login'] == issued['login'] and fresh['password'] != issued['password']
-    early = client.post(base + '/account/operator', headers=rec)
-    assert early.status_code == 409 and early.get_json()['code'] == 'HIRING_ACCOUNT_EARLY'
-    # Линия: учётка становится операторской сама, кнопка больше не нужна.
+    # Воронка операторскую учётку не делает: ручного перевода больше нет.
+    assert client.post(base + '/account/operator', headers=rec).status_code == 404
+    early = client.put(base + '/attestation', json={'result': 'passed'}, headers=trainer)
+    assert early.status_code == 409 and early.get_json()['code'] == 'HIRING_ATTESTATION_EARLY'
     assert client.post(base + '/move', json={'target': 'on_training'}, headers=trainer).status_code == 200
-    on_line = client.post(base + '/move', json={'target': 'on_line', 'line_started_at': '2026-11-10'}, headers=trainer)
+    # Аттестация из карточки (владелец 17.12.2026) — тренер группы, закреплённый рекрутер, руководитель; посторонним нет.
+    assert client.put(base + '/attestation', json={'result': 'passed'}, headers=other).status_code == 404
+    assert client.put(base + '/attestation', json={'result': 'passed'}, headers=as_user(STRANGER)).status_code in (403, 404)
+    wrong = client.put(base + '/attestation', json={'result': 'сдал'}, headers=trainer)
+    assert wrong.status_code == 400 and wrong.get_json()['code'] == 'HIRING_BAD_ATTESTATION'
+    marked = client.put(base + '/attestation', json={'result': 'passed'}, headers=trainer)
+    assert marked.status_code == 200 and marked.get_json()['card']['attestation'] == 'passed'
+    for who in (rec, lead):
+        assert client.put(base + '/attestation', json={'result': None}, headers=who).get_json()['card']['attestation'] is None
+        assert client.put(base + '/attestation', json={'result': 'passed'}, headers=who).get_json()['card']['attestation'] == 'passed'
+    full = client.get(base, headers=trainer).get_json()
+    assert (full['card']['stage'], full['card']['has_operator'], full['card']['targets']) == ('on_training', False, ['dropped'])
+    journal = client.get('/api/hiring/groups/%s/journal' % client.world['group_id'], headers=trainer).get_json()['journal']
+    assert [row['attestation'] for row in journal['rows'] if row['card_id'] == card['id']] == ['passed']     # та же отметка
+    # На линию — только с операторским аккаунтом; странице со старыми кнопками — просьба обновиться.
+    line = {'target': 'on_line', 'line_started_at': '2026-11-10'}
+    old = client.post(base + '/move', json=dict(line, flow=3), headers=trainer)
+    assert old.status_code == 409 and old.get_json()['code'] == 'HIRING_NO_OPERATOR' and 'Обновите страницу' in old.get_json()['error']
+    fresh = client.post(base + '/move', json=dict(line, flow=4), headers=trainer)
+    assert fresh.status_code == 409 and 'Обновите страницу' not in fresh.get_json()['error']
+    with client.world['db']._get_cursor() as cur:
+        phone = queries.get_card(cur, card['id'])['phone']
+        cur.execute("INSERT INTO users (id, name, role, status, department_id, login, phone) VALUES (910, 'Ахметова А', 'operator', 'working', 367, 'user_910', %s)", (phone,))
+    ready = client.get(base, headers=trainer).get_json()
+    assert ready['card']['has_operator'] is True and ready['card']['targets'] == ['on_line', 'dropped']
+    on_line = client.post(base + '/move', json=dict(line, flow=4), headers=trainer)
     assert on_line.status_code == 200 and on_line.get_json()['account'] is None
     full = client.get(base, headers=rec).get_json()
-    assert full['account'] == {'login': issued['login'], 'state': 'operator', 'can_password': False, 'can_operator': False,
-                               'can_delete': False}
+    assert full['account'] == {'login': 'user_910', 'state': 'operator', 'can_password': False, 'can_delete': False}
+    assert full['card']['targets'] == ['dropped']
     # Операторскую учётку отсюда не удаляют — её ведут в «Учёте сотрудников».
     operator = client.post(base + '/account/delete', headers=lead)
     assert operator.status_code == 409 and operator.get_json()['code'] == 'HIRING_ACCOUNT_NOT_TRAINEE'
     assert [touch['body'] for touch in full['touches'] if touch['result'] == 'account'] == [
-        'Создана учётка стажёра: %s' % issued['login'], 'Выдан новый пароль учётки стажёра', 'Учётка переведена в операторскую']
-    done = client.post(base + '/account/operator', headers=rec)
-    assert done.status_code == 200 and done.get_json()['account']['state'] == 'operator'
+        'Создана учётка стажёра: %s' % issued['login'], 'Выдан новый пароль учётки стажёра',
+        'У кандидата уже есть учётка сотрудника user_910 — смены считаются по ней, стажёрская учётка закрыта']
 
 
 def test_sources_with_color_through_routes(client):

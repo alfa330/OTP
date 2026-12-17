@@ -9,10 +9,12 @@
 - создаётся при переводе карточки на обучение (роль «Стажёр») и прикрепляется к карточке
   (hiring_cards.employee_user_id);
 - отказ, отсев и возврат карточки в пул закрывают вход, повторное приглашение открывает его снова;
-- «Вышел на линию» переводит её в операторскую — учётка та же, поэтому смены на линии («Отработал 7 / 10 дней»)
-  считаются по ней, без поиска сотрудника по телефону;
-- группу, супервайзера, направление и SIP ей даёт СВ — в «Учёте сотрудников», «Добавить оператора» → выбрать стажёра
-  (владелец 17.12.2026, employees/trainees.py). Пока он этого не сделал, отдел учётки — отдел вакансии карточки.
+- операторской её делает СВ — в «Учёте сотрудников», «Добавить оператора» → выбрать стажёра, дать группу, направление и SIP
+  (владелец 17.12.2026, employees/trainees.py; db.promote_trainee_to_operator). Учётка та же, поэтому смены на линии
+  («Отработал 7 / 10 дней») считаются по ней, без поиска сотрудника по телефону; карточка с этого дня — «Вышел на линию».
+  До 17.12.2026 операторской её делала сама воронка, когда тренер нажимал «Вышел на линию», и оставались операторы без
+  группы, супервайзера и SIP;
+- пока СВ её не оформил, отдел учётки — отдел вакансии карточки.
 
 Здесь — работа с учётками портала поверх Database монолита (db.create_user, db.update_user, …): воронка сама таблицу
 users не заполняет. Телефон стажёрской учётке не ставится — до выхода на линию человек не сотрудник, и правило приёма
@@ -74,11 +76,6 @@ def name_taken(ask_birth_date=False):
                             'нет — уточните ФИО, например добавьте отчество')
     return AccountError('HIRING_TRAINEE_NAME_TAKEN',
                         'Стажёр с таким ФИО уже есть в «Учёте сотрудников» — уточните ФИО, например добавьте отчество')
-
-
-def operator_name_taken():
-    return AccountError('HIRING_OPERATOR_NAME_TAKEN',
-                        'В «Учёте сотрудников» уже есть оператор с таким ФИО — учётка осталась стажёрской')
 
 
 def not_trainee():
@@ -280,42 +277,3 @@ class TraineeAccounts:
         self._db.update_user_password(current['id'], password)
         self._db.revoke_all_user_sessions(user_id=current['id'])
         return {'login': current['login'], 'password': password}
-
-    def to_operator(self, user_id, by, phone=None):
-        """Перевести стажёрскую учётку в операторскую (кандидат вышел на линию): та же учётка, роль «Оператор»,
-        телефон из карточки. True — переведена, False — уже операторская. Иная роль или занятое ФИО — AccountError."""
-        if not user_id:
-            raise no_account()
-        with self._db._get_cursor() as cursor:
-            cursor.execute("SELECT lower(COALESCE(role, '')), lower(COALESCE(status, 'working')) FROM users WHERE id = %s FOR UPDATE",
-                           (int(user_id),))
-            row = cursor.fetchone()
-            if not row:
-                raise no_account()
-            role, status = row
-            if role == ROLE_OPERATOR:
-                return False
-            if role != ROLE_TRAINEE:
-                raise not_trainee()
-            cursor.execute("SAVEPOINT hiring_to_operator")
-            try:
-                cursor.execute("UPDATE users SET role = %s WHERE id = %s", (ROLE_OPERATOR, int(user_id)))
-            except Exception as exc:  # noqa: BLE001
-                cursor.execute("ROLLBACK TO SAVEPOINT hiring_to_operator")
-                if 'unique_name_role' in str(exc):
-                    raise operator_name_taken()
-                raise
-            cursor.execute("RELEASE SAVEPOINT hiring_to_operator")
-            cursor.execute("""
-                INSERT INTO user_history (user_id, changed_by, field_changed, old_value, new_value)
-                VALUES (%s, %s, 'role', %s, %s)
-            """, (int(user_id), by, ROLE_TRAINEE, ROLE_OPERATOR))
-        # Вход, закрытый на время (кандидата возвращали), сотруднику открыт; телефон — уже как у сотрудника.
-        if status in CLOSED_STATUSES:
-            self._db.update_user(int(user_id), 'status', STATUS_WORKING, changed_by=by)
-        if phone:
-            try:
-                self._db.update_user(int(user_id), 'phone', phone, changed_by=by)
-            except Exception:  # noqa: BLE001
-                log.exception('hiring: телефон учётки %s после перевода в операторы не записан', user_id)
-        return True

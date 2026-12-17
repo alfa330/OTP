@@ -12,7 +12,7 @@ import {
     DATED_STAGES, dayKey, dayLabel, isPastDay, openDaysFrom, visitTime, withExpandedDay,
     SYSTEM_TOUCH_LABELS, canReschedule, rescheduleBody, rescheduleGroupReady, rescheduleProblem, trainingDay,
     groupDirection, groupPickSections, groupTimeInName, otherDirection,
-    CONTACT_STATUSES, FLOW_VERSION, cardFlow, contactStatuses, flowHeadline, flowReady, hoursText, meetingLine, rescheduleKind,
+    CONTACT_STATUSES, FLOW_VERSION, attestationStepReady, cardFlow, contactStatuses, flowHeadline, flowReady, hoursText, meetingLine, rescheduleKind,
     rescheduleLabel, CONTACT_SUBSTAGES, HELD_SUBSTAGES, thinkingAfterInterview,
     TRAINEE_AGE_MAX, TRAINEE_AGE_MIN, ageOn, ageText, birthDateIso, birthDateOptional, birthDateProblem, maskBirthDate, traineeName,
     traineeProblem,
@@ -938,7 +938,7 @@ const flowOf = (card, { ownerOrLead = true, allowed = null } = {}) => {
 };
 
 test('card flow: the server says it runs the chain; without the mark the card keeps the old buttons', () => {
-    assert.equal(FLOW_VERSION, 3);
+    assert.equal(FLOW_VERSION, 4);
     assert.equal(flowReady({ meta: { flow: 2 } }), true);
     assert.equal(flowReady({ meta: { flow: 3 } }), true);
     assert.equal(flowReady({ meta: {} }), false);                       // сервер ещё прежний
@@ -1309,6 +1309,7 @@ test('card flow: later stages keep their steps; refusal on every stage before tr
     // Тренер группы: отмечает выход на обучение, дату не переносит и не отказывает.
     assert.deepEqual(flowOf(training, { ownerOrLead: false, allowed: ['on_training'] }),
         { step: 'training', buttons: ['Вышел на обучение'], closing: null, primary: ['Вышел на обучение'] });
+    // Прежний сервер (flow 3): на линию тренер переводит сам.
     assert.deepEqual(flowOf({ stage: 'on_training' }), { step: 'on_training', buttons: ['Вышел на линию'], closing: 'dropped', primary: ['Вышел на линию'] });
     assert.deepEqual(flowOf({ stage: 'on_line' }), { step: 'on_line', buttons: [], closing: 'dropped', primary: [] });
     assert.deepEqual(flowOf({ stage: 'no_response' }), { step: 'no_response', buttons: ['Снова в работу'], closing: 'refused', primary: [] });
@@ -1321,6 +1322,39 @@ test('card flow: later stages keep their steps; refusal on every stage before tr
     assert.equal(flowOf({ stage: 'hired', is_closed: true }, { allowed: [] }).step, null);
     assert.equal(flowOf({ stage: 'responses' }).step, null);
     assert.equal(cardFlow(null).step, null);
+});
+
+test('card flow: training ends with the attestation, the line comes with the operator account', () => {
+    // Владелец 17.12.2026: «Как они могут выйти на линию если операторского аккаунта ещё нет… Вышел на линию нужно поменять на
+    // сдал аттестацию». Цель «Вышел на линию» сервер называет, только когда аккаунт есть.
+    assert.deepEqual([{ meta: { flow: 4 } }, { meta: { flow: 3 } }, { meta: {} }, null].map(attestationStepReady), [true, false, false, false]);
+    const flowFor = (card, { attest = true, allowed = ['dropped'] } = {}) => {
+        const flow = cardFlow({ stage: 'on_training', training_started_at: '2026-12-14', ...card }, { can: (target) => allowed.includes(target), attest });
+        return { step: flow.step, buttons: flow.actions.map((action) => action.label), acts: flow.actions.map((action) => action.act || action.move),
+            primary: flow.actions.filter((action) => action.primary).map((action) => action.label),
+            quiet: flow.actions.filter((action) => action.quiet).map((action) => action.label), closing: flow.closing };
+    };
+    const ready = ['on_line', 'dropped'];
+    assert.deepEqual(flowFor({}), { step: 'on_training', buttons: ['Сдал аттестацию'], acts: ['attested'], primary: ['Сдал аттестацию'], quiet: [], closing: 'dropped' });
+    assert.deepEqual(flowFor({ attestation: 'failed' }).buttons, ['Сдал аттестацию']);                       // пересдал
+    assert.deepEqual(flowFor({ attestation: 'passed' }), {
+        step: 'attested', buttons: ['Снять «Сдал аттестацию»'], acts: ['undo_attested'], primary: [], quiet: ['Снять «Сдал аттестацию»'], closing: 'dropped' });
+    // Аккаунт завели отдельно — «Вышел на линию» главной кнопкой, отметка рядом.
+    assert.deepEqual(flowFor({}, { allowed: ready }), {
+        step: 'on_training', buttons: ['Вышел на линию', 'Сдал аттестацию'], acts: ['on_line', 'attested'], primary: ['Вышел на линию'], quiet: [], closing: 'dropped' });
+    assert.deepEqual(flowFor({ attestation: 'passed' }, { allowed: ready }).buttons, ['Вышел на линию', 'Снять «Сдал аттестацию»']);
+    // Кто отметить не вправе — видит состояние без кнопок; прежнему серверу отметка в карточке незнакома.
+    assert.deepEqual([flowFor({ attestation: 'passed' }, { attest: false, allowed: [] }), flowFor({}, { attest: false, allowed: [] })].map((flow) => [flow.step, flow.buttons]),
+        [['attested', []], ['on_training', []]]);
+    assert.deepEqual(flowFor({ attestation: 'passed' }, { attest: null, allowed: ready }), {
+        step: 'on_training', buttons: ['Вышел на линию'], acts: ['on_line'], primary: ['Вышел на линию'], quiet: [], closing: 'dropped' });
+    const line = (card) => flowHeadline({ stage: 'on_training', training_started_at: '2026-12-14', ...card }, { step: card.attestation === 'passed' ? 'attested' : 'on_training' });
+    assert.equal(line({ attestation: 'passed', attestation_at: '2026-12-16T18:40:00' }), 'Сдал аттестацию 16 декабря · аккаунт оформит супервайзер');
+    assert.equal(line({ attestation: 'passed', attestation_at: '2026-12-16T18:40:00', has_operator: true }), 'Сдал аттестацию 16 декабря · операторский аккаунт уже есть');
+    assert.equal(line({ attestation: 'passed' }), 'Сдал аттестацию · аккаунт оформит супервайзер');
+    assert.equal(line({}), 'На обучении с 14 декабря');
+    assert.equal(line({ has_operator: false }), 'На обучении с 14 декабря');
+    assert.equal(line({ has_operator: true }), 'На обучении с 14 декабря · операторский аккаунт уже есть');       // почему есть «Вышел на линию»
 });
 
 test('reschedule: an online interview gets its time without a reason, moving it needs one', () => {
