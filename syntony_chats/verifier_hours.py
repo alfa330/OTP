@@ -1,8 +1,13 @@
-"""Часы верификаторов ОП по статусам Syntony: «Учёт часов» и «Графики работы» (с 08.12.2026).
+"""Часы верификаторов ОП — только по статусам Syntony: «Учёт часов» и «Графики работы» (с 08.12.2026).
 
 Владелец 09.12.2026: «сделать чтобы у верификаторов подтягивались часы из синтони по их статусам в
 учете часов и графике работы». Решения того же дня: с 08.12 («давай с вчерашнего дня») — сутки
 раньше не трогаются; в часы работы идёт только «Онлайн».
+
+Владелец 17.12.2026: «сделай так, чтобы часы считались только по смене статуса в синтони, архивные
+чаты не нужны». Решения того же дня: кнопка «Начать смену» в «Архивных чатах» остаётся для входа в
+раздел, но в часы не идёт ни в какой день; с 08.12, прошлые сутки пересчитать. До этого у кого за
+сутки статусов Syntony не было, сутки оставались по кнопке смены — теперь такие сутки пустые (0 ч).
 
 Раньше отрезки статусов дня верификаторам давала только кнопка смены раздела «Чаты ОП» (с 04.12 —
 «Архивные чаты», wazzup/shift.py). Переписка у них в Syntony с 17.11, статусы Syntony — со 02.12, с
@@ -27,19 +32,25 @@ operator_status_segments закрытых суток, которые стату�
 Кто и какие сутки:
 * верификатор на дату — участник группы модели op_verificator (состав табло ОП «Чат»); человек в
   интервале — наш id в partnerUserIds, без него — ФИО среди верификаторов (verifiers.status_matcher);
-* у кого за сутки есть хоть один статус Syntony, сутки целиком по Syntony — даже если он жал кнопку
-  смены или работал в телефоне. События кнопки и телефона остаются (кнопку читает «Отчёт по сменам ·
-  Чат»), но в часы не идут: сутки размечены готовыми отрезками до полуночи, а пересборка отрезков
-  по событиям (нажатие кнопки, телефон, выгрузка соседних суток) день под готовыми отрезками не
-  дорисовывает (db/resource_fte._clip_part_after_authoritative защищает сутки до их конца). Ночная
-  выгрузка Oktell этих людей в эти сутки не пишет (owned_days) — иначе заменяла бы их своими
-  событиями;
-* у кого за сутки статусов нет (не выходил в Syntony), сутки остаются как были — по кнопке смены;
+* у кого за сутки есть хоть один статус Syntony, сутки целиком по Syntony;
+* у кого статусов нет, а в сутках лежат отрезки другого источника (кнопка смены до 17.12, телефон,
+  выгрузка Oktell, Syntony отозвала статусы) — сутки целиком «не в сети» готовым отрезком (gap_pieces):
+  часов нет. У кого в сутках ничего нет, сутки не трогаются;
+* события кнопки и телефона остаются (кнопку читает «Отчёт по сменам · Чат»), но отрезков не дают:
+  пересборка по событиям не берёт живые события верификатора с дня перехода (syntony_only_from,
+  db/operator_status._syntony_only_live_ranges_tx), а закрытые сутки защищены готовыми отрезками до
+  полуночи (db/resource_fte._clip_part_after_authoritative). Ночная выгрузка Oktell верификаторов с
+  дня перехода не пишет вовсе (owned_days);
 * сутки раньше дня перехода (OP_VERIFIER_HOURS_SYNTONY_FROM, по умолчанию 08.12.2026) не трогаются.
 
-Сутки сверяются с базой каждым прогоном и переписываются только при расхождении. Сегодняшние часы
-появляются после закрытия суток, как у чатников: в незакрытом дне пересчёт счёл бы ранним уходом всё
-время до конца смены.
+Сутки сверяются с базой каждым прогоном и переписываются только при расхождении.
+
+Незакрытые сутки (сегодня, а до конца отсрочки после полуночи — и вчера) переносятся тем же путём до
+отметки сторожа (live_days): часы растут по ходу смены, как раньше по нажатиям кнопки — владелец
+17.12.2026: «чтобы прогресс подтягивался не в конце смены, а как было до этого». Открытый статус
+опоры «не в сети» не получает: пересборка тянет его до своего момента, как тянула нажатие кнопки.
+Ранний уход в идущей смене пересчёт считает до последнего отрезка и снимает к её концу — так же было
+с кнопкой. Обнуляются только закрытые сутки; закрытие переписывает сутки целиком до полуночи.
 """
 
 import logging
@@ -86,6 +97,18 @@ def first_day(environ=None):
         return FROM_DEFAULT
 
 
+def syntony_only_from(environ=None):
+    """С каких суток живые события верификатора (кнопка смены «Архивных чатов», телефон) не дают ему
+    отрезков статусов — их не берёт пересборка (db/operator_status._syntony_only_live_ranges_tx).
+
+    None — статусы Syntony в базу не идут (szov.data_enabled: ни сторожа, ни вебхука), и прогон
+    переноса не работает (bot_schedule2 его не запускает): тогда часы верификаторов по-прежнему из
+    событий, иначе у них не осталось бы никаких часов."""
+    if not szov.data_enabled(environ):
+        return None
+    return first_day(environ)
+
+
 def status_key(interval):
     """Ключ отрезка iCORE для интервала Syntony у верификатора."""
     key = str(interval.key or '').strip().lower()
@@ -94,11 +117,14 @@ def status_key(interval):
     return employees.status_key(interval)
 
 
-def day_pieces(intervals, day):
+def day_pieces(intervals, day, until=None):
     """Интервалы одного человека → отрезки суток day стенным временем Алматы: его статусы Syntony
     (employees.flatten с ключами верификатора) и «не в сети» на промежутках — от полуночи до
-    полуночи. Нет ни одного статуса за сутки — [] (сутки не по Syntony)."""
+    полуночи, у незакрытых суток — до until (открытый статус тянется до него). Нет ни одного
+    статуса за сутки — [] (сутки не по Syntony)."""
     start, end = szov.local_day_bounds(day)
+    if until is not None:
+        end = min(end, until)
     pieces = employees.flatten(intervals, start, end, key_of=status_key)
     if not pieces:
         return []
@@ -116,13 +142,15 @@ def day_pieces(intervals, day):
     return [(employees._wall(left), employees._wall(right), key) for left, right, key in out]
 
 
-def import_rows(day, segments_by_person):
+def import_rows(day, segments_by_person, until=None):
     """(события, отрезки) для save_operator_status_import. Отрезки — все куски суток; события —
     начала статусов (без «не в сети» промежутков) и опора «не в сети» (обычное, не готовое событие)
     в конце последнего статуса, если он кончился до полуночи: пересборка следующих суток по
     событиям берёт её последним событием дня, а не давний статус другого источника
-    (employees.import_rows)."""
-    day_end = employees._wall(szov.local_day_bounds(day)[1])
+    (employees.import_rows). У незакрытых суток граница — until: статус, открытый на ней, опоры не
+    получает — человек ещё в нём."""
+    day_end = szov.local_day_bounds(day)[1]
+    day_end = employees._wall(min(day_end, until) if until is not None else day_end)
     events, segments = [], []
     for operator_id in sorted(segments_by_person):
         pieces = segments_by_person[operator_id]
@@ -142,71 +170,106 @@ def import_rows(day, segments_by_person):
     return events, segments
 
 
-def day_changes(target, actual, written):
-    """Кого переписать за сутки → (заменить отрезками Syntony, вернуть к событиям).
+def gap_pieces(day):
+    """Сутки без статусов Syntony — целиком «не в сети», от полуночи до полуночи стенным временем."""
+    start, end = szov.local_day_bounds(day)
+    return [(employees._wall(start), employees._wall(end), GAP_KEY)]
 
-    target — отрезки Syntony; actual — отрезки в базе; written — у кого в базе готовые отрезки.
-    Заменяются все, у кого отрезки в базе не те, — и при кнопке смены или телефоне (в отличие от
-    чатников, employees.status_day_changes): сутки верификатора со статусами Syntony — по Syntony.
-    Возвращаются к событиям те, кому раньше писали Syntony, а теперь она за сутки ничего не отдаёт.
+
+def day_changes(target, actual, day, until=None):
+    """Кого переписать за сутки → (заменить отрезками Syntony, обнулить — сутки «не в сети»).
+
+    target — отрезки Syntony у тех, у кого за сутки есть статусы; actual — отрезки в базе у состава
+    суток. Заменяются все, у кого отрезки в базе не те, — и при кнопке смены или телефоне (в
+    отличие от чатников, employees.status_day_changes): сутки верификатора — только по Syntony.
+    Обнуляются те, у кого статусов Syntony нет, а в сутках лежат отрезки другого источника (кнопка
+    смены, телефон, выгрузка Oktell) или прежние отрезки Syntony, которые она отозвала: владелец
+    17.12.2026 — «часы считались только по смене статуса в синтони». У кого в сутках ничего нет или
+    уже целиком «не в сети», сутки не трогаются.
+
+    Незакрытые сутки (until) только переносят статусы: обнулять там нечего — живые события
+    верификатора отрезков уже не дают (db/operator_status._syntony_only_live_ranges_tx), а остальное
+    обнулит закрытие суток. actual у них — только готовые отрезки (_day_written): хвост, который
+    пересборка тянет за until, сравнение не ломает.
     """
     replace = sorted(operator_id for operator_id, pieces in target.items()
                      if actual.get(operator_id) != pieces)
-    restore = sorted(set(written) - set(target))
-    return replace, restore
+    if until is not None:
+        return replace, []
+    empty = gap_pieces(day)
+    clear = sorted(operator_id for operator_id, pieces in actual.items()
+                   if operator_id not in target and pieces and pieces != empty)
+    return replace, clear
 
 
 def _matcher(names, name_matcher):
     return verifiers.status_matcher(names, name_matcher(names))
 
 
-def day_targets(intervals, names, name_matcher, day):
-    """{id верификатора: отрезки суток} — у кого за сутки есть хоть один статус Syntony."""
+def day_targets(intervals, names, name_matcher, day, until=None):
+    """{id верификатора: отрезки суток} — у кого за сутки (до until) есть хоть один статус Syntony."""
     roster = {int(operator_id) for operator_id in names}
     if not roster:
         return {}
     return employees.day_segments(intervals, _matcher(names, name_matcher), day, roster,
-                                  pieces_of=day_pieces)
+                                  pieces_of=lambda items, item_day: day_pieces(items, item_day, until))
 
 
-def _status_day(db, day, names, name_matcher):
+def _day_written(cursor, day, roster):
+    """{id: готовые отрезки суток} — только is_authoritative, без хвоста пересборки за until."""
+    cursor.execute("""
+        SELECT operator_id, start_at, end_at, status_key
+          FROM operator_status_segments
+         WHERE status_date = %s AND operator_id = ANY(%s) AND COALESCE(is_authoritative, FALSE)
+         ORDER BY operator_id, start_at, end_at, id
+    """, (day, sorted(roster)))
+    out = {}
+    for operator_id, left, right, key in cursor.fetchall():
+        out.setdefault(int(operator_id), []).append(
+            (left, right, ' '.join(str(key or '').strip().lower().split())))
+    return out
+
+
+def _status_day(db, day, names, name_matcher, until=None):
+    """Сутки day: перенос статусов Syntony и обнуление (закрытые) или перенос до until (незакрытые)."""
     start, end = szov.local_day_bounds(day)
     roster = {int(operator_id) for operator_id in names}
     with db._get_cursor() as cursor:
-        intervals = statuses.load_window(cursor, start, end)
-        actual, written = employees._day_actual(cursor, day, roster)
-    target = day_targets(intervals, names, name_matcher, day)
-    replace, restore = day_changes(target, actual, written)
-    if not replace and not restore:
+        intervals = statuses.load_window(cursor, start, end if until is None else min(end, until))
+        if until is None:
+            actual, _written = employees._day_actual(cursor, day, roster)
+        else:
+            actual = _day_written(cursor, day, roster)
+    target = day_targets(intervals, names, name_matcher, day, until)
+    replace, clear = day_changes(target, actual, day, until)
+    if not replace and not clear:
         return None
-    meta = {'api': 'syntony_statuses', 'source': SOURCE, 'day': day.isoformat()}
-    if replace:
-        events, segments = import_rows(day, {operator_id: target[operator_id] for operator_id in replace})
-        db.save_operator_status_import(
-            events=events,
-            segments=segments,
-            imported_by=None,
-            summary={'source_rows': len(intervals), 'valid_events': len(events),
-                     # Готовые начало и конец, как у Binotel и у чатников: пересборка по точкам
-                     # переключения растянула бы разрывы между интервалами.
-                     'meta': dict(meta, segments_authoritative=True)},
-            # События кнопки смены и телефона остаются: кнопку читает «Отчёт по сменам · Чат».
-            keep_live_events=True,
-        )
-    if restore:
-        # Сутки возвращаются к событиям (кнопка смены, телефон): отрезки Syntony и её события
-        # снимаются, отрезки пересобираются из оставшихся событий — без готовых отрезков.
-        day_start = employees._wall(start)
-        db.save_operator_status_import(
-            events=[employees._anchor(operator_id, day_start) for operator_id in restore],
-            segments=[],
-            imported_by=None,
-            summary={'source_rows': len(intervals), 'valid_events': len(restore),
-                     'meta': dict(meta, restored=True)},
-            keep_live_events=True,
-            clear_operator_days=[(operator_id, day) for operator_id in restore],
-        )
-    return {'day': day.isoformat(), 'replaced': len(replace), 'restored': len(restore)}
+    pieces = {operator_id: target[operator_id] for operator_id in replace}
+    pieces.update({operator_id: gap_pieces(day) for operator_id in clear})
+    events, segments = import_rows(day, pieces, until)
+    meta = {'api': 'syntony_statuses', 'source': SOURCE, 'day': day.isoformat(),
+            'segments_authoritative': True, 'cleared': len(clear)}
+    if until is not None:
+        meta['until'] = until.isoformat()
+    db.save_operator_status_import(
+        events=events,
+        segments=segments,
+        imported_by=None,
+        summary={'source_rows': len(intervals), 'valid_events': len(events),
+                 # Готовые начало и конец, как у Binotel и у чатников: пересборка по точкам
+                 # переключения растянула бы разрывы между интервалами. Обнулённые сутки —
+                 # тоже готовым отрезком до полуночи: так их не дорисует пересборка по событиям.
+                 'meta': meta},
+        # События кнопки смены и телефона остаются: кнопку читает «Отчёт по сменам · Чат».
+        keep_live_events=True,
+        # У обнулённых событий в импорте нет — их прежние события выгрузки (Oktell) за сутки
+        # снимаются этим списком, как у чатников без статусов Syntony (SZOV-11).
+        clear_operator_days=[(operator_id, day) for operator_id in clear],
+    )
+    result = {'day': day.isoformat(), 'replaced': len(replace), 'cleared': len(clear)}
+    if until is not None:
+        result['live'] = True
+    return result
 
 
 def closed_days(state, *, first_day, now):
@@ -222,6 +285,29 @@ def closed_days(state, *, first_day, now):
     return sorted(employees.covered_days(state, days, first_day=first_day))
 
 
+def live_days(state, *, first_day, now):
+    """[(сутки, докуда)] — незакрытые сутки с first_day, которые уже начались: сегодня, а до конца
+    отсрочки закрытия (CLOSED_GRACE) и вчера. Докуда — меньшее из «сейчас» и отметки сторожа
+    (статусы позже неё ещё не забраны); статусы должны покрывать сутки с полуночи до этой точки."""
+    since = state.get('since')
+    if since is None or state.get('from') is None:
+        return []
+    bound = min(now, since[0])
+    today = now.astimezone(szov.LOCAL_TZ).date()
+    out = []
+    for day in (today - timedelta(days=1), today):
+        if day < first_day:
+            continue
+        start, end = szov.local_day_bounds(day)
+        if now >= end + CLOSED_GRACE:
+            continue                      # закрыты — их ведёт closed_days
+        until = min(bound, end)
+        if until - start < MIN_PIECE or not szov.statuses_cover(state, start, until):
+            continue
+        out.append((day, until))
+    return out
+
+
 def _names_by_day(roster_by_day, cursor, days):
     """{сутки: {id: ФИО}} — верификаторы на каждые сутки (roster_by_day — состав табло ОП «Чат»)."""
     names, by_day = roster_by_day(cursor, days[0], days[-1])
@@ -231,7 +317,8 @@ def _names_by_day(roster_by_day, cursor, days):
 
 
 def refresh(db, *, roster_by_day, name_matcher, first_day, now):
-    """Статусы Syntony → отрезки закрытых покрытых суток верификаторов → [итог по суткам с записью].
+    """Статусы Syntony → отрезки суток верификаторов: закрытые покрытые сутки целиком (с обнулением),
+    незакрытые — до отметки сторожа → [итог по суткам с записью; у незакрытых 'live': True].
 
     roster_by_day(cursor, с, по) → ({id: ФИО}, {дата: id верификаторов}); name_matcher({id: ФИО})
     → resolve(ФИО Syntony) → id или None; now — момент с поясом."""
@@ -239,44 +326,38 @@ def refresh(db, *, roster_by_day, name_matcher, first_day, now):
         state = statuses.state(cursor)
     if state.get('since') is None or state.get('from') is None:
         return []
-    days = closed_days(state, first_day=first_day, now=now)
+    days = [(day, None) for day in closed_days(state, first_day=first_day, now=now)]
+    days += live_days(state, first_day=first_day, now=now)
     if not days:
         return []
     with db._get_cursor() as cursor:
-        names_by_day = _names_by_day(roster_by_day, cursor, days)
+        names_by_day = _names_by_day(roster_by_day, cursor, sorted({day for day, _until in days}))
     results = []
-    for day in days:
+    for day, until in days:
         names = names_by_day.get(day) or {}
         if not names:
             continue
         try:
-            result = _status_day(db, day, names, name_matcher)
+            result = _status_day(db, day, names, name_matcher, until)
         except Exception:  # noqa: BLE001 — одни сутки не держат остальные
             logger.exception('Часы верификаторов по Syntony: сутки %s не перенеслись', day)
             result = {'day': day.isoformat(), 'error': True}
+            if until is not None:
+                result['live'] = True
         if result:
             results.append(result)
     return results
 
 
-def owned_days(db, days, *, roster_by_day, name_matcher, first_day):
-    """{сутки: id верификаторов, чьи сутки пишет Syntony} из days — для ночной выгрузки Oktell: этих
-    людей в эти сутки она не пишет. Правила те же, что у переноса: сутки не раньше first_day,
-    статусы покрывают их целиком, у человека за сутки есть хоть один статус Syntony."""
+def owned_days(db, days, *, roster_by_day, first_day, name_matcher=None):
+    """{сутки: id верификаторов} из days не раньше first_day — для ночной выгрузки Oktell: этих
+    людей в эти сутки она не пишет. С дня перехода часы верификатора — только по Syntony (владелец
+    17.12.2026), поэтому и в сутки без статусов Syntony выгрузка их не трогает: иначе её события
+    дали бы часы, которых в Syntony нет. name_matcher не нужен — принимается для общей проводки
+    с refresh (bot_schedule2._syntony_verifier_hours_args)."""
     days = sorted({day for day in days or () if day >= first_day})
     if not days:
         return {}
     with db._get_cursor() as cursor:
-        state = statuses.state(cursor)
-        covered = sorted(employees.covered_days(state, days, first_day=first_day))
-        if not covered:
-            return {}
-        names_by_day = _names_by_day(roster_by_day, cursor, covered)
-        windows = {day: statuses.load_window(cursor, *szov.local_day_bounds(day))
-                   for day in covered if names_by_day.get(day)}
-    out = {}
-    for day, intervals in windows.items():
-        people = set(day_targets(intervals, names_by_day[day], name_matcher, day))
-        if people:
-            out[day] = people
-    return out
+        names_by_day = _names_by_day(roster_by_day, cursor, days)
+    return {day: set(names) for day, names in names_by_day.items() if names}

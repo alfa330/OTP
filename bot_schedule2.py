@@ -30386,8 +30386,8 @@ def sync_oktell_operator_statuses(day=None, date_from=None, date_to=None, trigge
             range_from, range_to, all_op_ids
         )
         operator_lookup = _status_import_build_operator_lookup(restrict_to_ids=operator_model_op_ids)
-        # Сутки верификаторов, которые пишет Syntony (с 08.12.2026, syntony_chats/verifier_hours.py),
-        # выгрузка не трогает: заменила бы их своими событиями, а прогон Syntony — обратно.
+        # Сутки верификаторов с 08.12.2026 пишет только Syntony (syntony_chats/verifier_hours.py) —
+        # выгрузка их не трогает, и в сутки без статусов Syntony тоже: её события дали бы часы.
         syntony_owned = _syntony_verifier_owned_days(target_days)
 
         def _oktell_operator_day(operator_id, day_iso):
@@ -36842,8 +36842,10 @@ def _syntony_verifier_owned_days(days):
 
 def syntony_verifier_hours_job(now=None):
     """Статусы Syntony верификаторов ОП → отрезки статусов закрытых суток («Учёт часов», «Графики
-    работы»), syntony_chats/verifier_hours.py. Раз в 10 минут, только база: интервалы в неё кладёт
-    сторож статусов."""
+    работы»), syntony_chats/verifier_hours.py. Сутки без статусов Syntony — «не в сети», без часов
+    (владелец 17.12.2026: «часы считались только по смене статуса в синтони»); сегодняшние — до
+    отметки сторожа, часы растут по ходу смены. Раз в 10 минут, только база: интервалы в неё
+    кладёт сторож статусов."""
     if not syntony_chats_szov.data_enabled():
         return None
     try:
@@ -36852,11 +36854,16 @@ def syntony_verifier_hours_job(now=None):
     except Exception:
         logging.exception("Часы верификаторов по Syntony: прогон упал")
         return None
-    if results:
+    # «сутки: по Syntony/обнулено» — закрытые сутки; обнулены сутки без статусов Syntony, где лежали
+    # отрезки другого источника (кнопка смены, телефон, Oktell): с 17.12.2026 часы — только по
+    # Syntony. Сегодняшний перенос (item['live']) идёт каждым прогоном — в лог не пишется, его
+    # ошибки пишет сам verifier_hours.refresh.
+    closed = [item for item in (results or []) if not item.get('live')]
+    if closed:
         logging.info("Часы верификаторов по Syntony: %s", ', '.join(
-            '%s: %s/%s%s' % (item['day'], item.get('replaced', 0), item.get('restored', 0),
+            '%s: %s/%s%s' % (item['day'], item.get('replaced', 0), item.get('cleared', 0),
                              ' (ошибка)' if item.get('error') else '')
-            for item in results))
+            for item in closed))
     return results
 
 
@@ -64445,9 +64452,9 @@ if __name__ == '__main__':
         next_run_time=datetime.now(ZoneInfo('Asia/Almaty')) + timedelta(minutes=4)
     )
 
-    # Часы верификаторов ОП по статусам Syntony (с 08.12.2026): закрытые сутки — в отрезки
-    # статусов раз в 10 минут, со сдвигом на 5 минут от биллинга чата; первый прогон — через
-    # 5 минут после старта, когда сторож уже дочитал статусы.
+    # Часы верификаторов ОП по статусам Syntony (с 08.12.2026): закрытые сутки и сегодняшние до
+    # отметки сторожа — в отрезки статусов раз в 10 минут, со сдвигом на 5 минут от биллинга чата;
+    # первый прогон — через 5 минут после старта, когда сторож уже дочитал статусы.
     scheduler.add_job(
         run_syntony_verifier_hours_async,
         CronTrigger(minute='5-59/10', timezone=ZoneInfo('Asia/Almaty')),

@@ -4,6 +4,7 @@
 без изменений тел. Модульные помощники и константы — в db/core.py."""
 from db.core import (  # noqa: F401
     _minutes_to_time,
+    CALCULATION_MODEL_OP_VERIFICATOR,
     CALCULATION_MODEL_OPERATOR,
     CHAT_MANAGER_ACTION_STATUS_KEYS,
     date,
@@ -438,6 +439,64 @@ class OperatorStatusMixin:
                 (self.STATUS_SEGMENT_OPERATOR_LOCK_NAMESPACE, operator_id),
             )
 
+    def _syntony_only_live_ranges_tx(self, cursor, operator_ids, until_date):
+        """[(id, с, по)] — когда живые события человека (кнопка смены «Архивных чатов», телефон) не
+        дают ему отрезков статусов: он верификатор ОП, а сутки не раньше дня перехода на Syntony.
+
+        Владелец 17.12.2026: «сделай так, чтобы часы считались только по смене статуса в синтони,
+        архивные чаты не нужны» — кнопка остаётся для входа в раздел, в часы не идёт ни в какой
+        день. Закрытые сутки верификатора пишет перенос статусов Syntony готовыми отрезками
+        (syntony_chats/verifier_hours.py); здесь — чтобы незакрытый день и сутки, которые перенос
+        ещё не переписал, не получали отрезков, а с ними часов, от нажатий кнопки.
+
+        Верификатор на дату — по тому же правилу, что состав табло ОП «Чат»
+        (op_wallboard.routes.load_chat_verifier_days): группа членства с самым поздним началом,
+        модель op_verificator. Границы — naive-время Алматы, как event_at событий. Пусто, если
+        статусы Syntony в базу не идут (verifier_hours.syntony_only_from) или верификаторов среди
+        людей нет — тогда пересборка прежняя."""
+        from syntony_chats import verifier_hours
+
+        first_day = verifier_hours.syntony_only_from()
+        op_ids = sorted({int(v) for v in (operator_ids or []) if v is not None})
+        if first_day is None or not op_ids or until_date < first_day:
+            return []
+        cursor.execute(
+            """
+            WITH verifier_people AS (
+                SELECT DISTINCT m.operator_id
+                FROM group_operator_memberships m
+                JOIN groups g ON g.id = m.group_id
+                WHERE m.operator_id = ANY(%s)
+                  AND LOWER(COALESCE(g.calculation_model_code, '')) = %s
+                  AND m.start_date <= %s
+                  AND (m.end_date IS NULL OR m.end_date >= %s)
+            )
+            SELECT DISTINCT ON (m.operator_id, d.day)
+                m.operator_id, d.day::date, LOWER(COALESCE(g.calculation_model_code, ''))
+            FROM verifier_people v
+            CROSS JOIN generate_series(%s::date, %s::date, interval '1 day') AS d(day)
+            JOIN group_operator_memberships m
+              ON m.operator_id = v.operator_id
+             AND m.start_date <= d.day::date
+             AND (m.end_date IS NULL OR m.end_date >= d.day::date)
+            JOIN groups g ON g.id = m.group_id
+            ORDER BY m.operator_id, d.day, m.start_date DESC, m.id DESC
+            """,
+            (op_ids, CALCULATION_MODEL_OP_VERIFICATOR, until_date, first_day, first_day, until_date),
+        )
+        ranges = []
+        for operator_id, day_value, model in (cursor.fetchall() or []):
+            if model != CALCULATION_MODEL_OP_VERIFICATOR:
+                continue
+            day_value = day_value.date() if isinstance(day_value, datetime) else day_value
+            starts_at = datetime.combine(day_value, dt_time.min)
+            ends_at = starts_at + timedelta(days=1)
+            if ranges and ranges[-1][0] == int(operator_id) and ranges[-1][2] == starts_at:
+                ranges[-1] = (ranges[-1][0], ranges[-1][1], ends_at)
+            else:
+                ranges.append((int(operator_id), starts_at, ends_at))
+        return ranges
+
     def _rebuild_operator_status_segments_tx(self, cursor, operator_ids, start_date, end_date, imported_by=None):
         op_ids = sorted({int(v) for v in (operator_ids or []) if v is not None})
         if not op_ids:
@@ -474,6 +533,34 @@ class OperatorStatusMixin:
             if self._normalize_import_status_key(item)
         })
 
+        # Верификатор ОП с дня перехода на Syntony: его живые события остаются в журнале (кнопку
+        # смены читает «Отчёт по сменам · Чат»), но в пересборку не идут — ни внутри окна, ни
+        # опорными на его границах (_syntony_only_live_ranges_tx). Конец — с запасом на опорное
+        # событие после окна.
+        live_ranges = self._syntony_only_live_ranges_tx(
+            cursor, op_ids, max(end_date_obj, datetime.now().date()) + timedelta(days=1)
+        )
+        live_exclusion_sql = ''
+        live_exclusion_params = ()
+        if live_ranges:
+            live_exclusion_sql = """
+                  AND NOT (
+                      client_event_id IS NOT NULL
+                      AND EXISTS (
+                          SELECT 1
+                          FROM unnest(%s::int[], %s::timestamp[], %s::timestamp[])
+                               AS syntony_only(operator_id, starts_at, ends_at)
+                          WHERE syntony_only.operator_id = operator_status_events.operator_id
+                            AND operator_status_events.event_at >= syntony_only.starts_at
+                            AND operator_status_events.event_at < syntony_only.ends_at
+                      )
+                  )"""
+            live_exclusion_params = (
+                [item[0] for item in live_ranges],
+                [item[1] for item in live_ranges],
+                [item[2] for item in live_ranges],
+            )
+
         # is_live — событие пришло само (iCORE Phone, рабочее место «Чатов ОП»), а не
         # выгрузкой. Опорные события до и после окна берём ПО ИСТОЧНИКУ: человеку с двумя
         # источниками (_overlay_live_status_sessions) на границе окна нужно знать и
@@ -494,7 +581,7 @@ class OperatorStatusMixin:
                 WHERE operator_id = ANY(%s)
                   AND COALESCE(event_kind, 'status') <> 'action'
                   AND COALESCE(is_authoritative, FALSE) = FALSE
-                  AND NOT (LOWER(TRIM(status_key)) = ANY(%s))
+                  AND NOT (LOWER(TRIM(status_key)) = ANY(%s))""" + live_exclusion_sql + """
             ),
             previous_events AS (
                 SELECT DISTINCT ON (operator_id, is_live)
@@ -526,7 +613,8 @@ class OperatorStatusMixin:
             ) e
             ORDER BY operator_id, event_at, id
             """,
-            (op_ids, action_status_keys, window_start, window_start, window_end, window_end)
+            (op_ids, action_status_keys) + live_exclusion_params
+            + (window_start, window_start, window_end, window_end)
         )
         rows = cursor.fetchall() or []
 

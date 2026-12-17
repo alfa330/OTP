@@ -378,6 +378,12 @@ class TezStatusAuthoritativeSegmentTests(unittest.TestCase):
                 return None
 
             @staticmethod
+            def _syntony_only_live_ranges_tx(_cursor, _operator_ids, _until_date):
+                # Верификаторов среди людей нет — пересборка прежняя (верификаторы ОП с 17.12.2026 —
+                # tests/test_syntony_verifier_hours_postgres.py).
+                return []
+
+            @staticmethod
             def _normalize_import_status_key(value):
                 return str(value or "").strip().lower()
 

@@ -3,6 +3,8 @@
 
 Владелец 09.12.2026: «сделать чтобы у верификаторов подтягивались часы из синтони по их статусам в
 учете часов и графике работы»; с 08.12 («давай с вчерашнего дня»), в часы — только «Онлайн».
+Владелец 17.12.2026: «сделай так, чтобы часы считались только по смене статуса в синтони, архивные
+чаты не нужны» — с дня перехода кнопка смены отрезков не даёт, сутки без статусов Syntony пустые.
 
 Каждый шаг — настоящий метод: смена (save_shift), нажатия кнопки смены «Архивных чатов» (события
 wzws-, append_operator_status_event — с пересборкой и пересчётом), интервалы сторожа статусов,
@@ -20,6 +22,7 @@ otp-verify: 55433 / verify). Тест заводит свою базу, разв
 import json
 import os
 import subprocess
+from datetime import date, timedelta
 import sys
 import uuid
 from pathlib import Path
@@ -47,6 +50,12 @@ DAY = datetime.now(ALMATY).date() - timedelta(days=1)
 BEFORE = DAY - timedelta(days=1)
 AFTER = DAY + timedelta(days=1)
 out = {'day': DAY.isoformat()}
+
+# Статусы Syntony в базу идут (вебхук настроен) — с дня перехода (вчера) пересборка не берёт живые
+# события верификаторов (verifier_hours.syntony_only_from).
+import os
+os.environ['SYNTONY_CHATS_WEBHOOK_SECRET'] = 'verifier-hours-test'
+os.environ['OP_VERIFIER_HOURS_SYNTONY_FROM'] = DAY.isoformat()
 
 
 def at(day, hour, minute=0):
@@ -138,12 +147,16 @@ for op in (A, B, C):
     for day in (BEFORE, DAY):
         db.save_shift(op, day.isoformat(), '09:00', '18:00', actor_id=sv)
 
-# Кнопка смены: A — накануне 09:00–18:00, в сутки перехода 09:00–20:00; B — 09:00–17:00; C — 09:00–18:00.
+# Кнопка смены: A — накануне 09:00–18:00, в сутки перехода 09:00–20:00; C — 09:00–18:00.
 press(A, at(BEFORE, 9), 'готов', 'b1'); press(A, at(BEFORE, 18), 'выключен', 'b2')
 press(A, at(DAY, 9), 'готов', 'd1'); press(A, at(DAY, 20), 'выключен', 'd2')
-press(B, at(DAY, 9), 'готов', 'd1'); press(B, at(DAY, 17), 'выключен', 'd2')
 press(C, at(DAY, 9), 'готов', 'd1'); press(C, at(DAY, 18), 'выключен', 'd2')
+# B — 09:00–17:00 ещё до правки 17.12.2026: тогда кнопка давала отрезки и в сутки перехода.
+os.environ['OP_VERIFIER_HOURS_SYNTONY_FROM'] = (AFTER + timedelta(days=1)).isoformat()
+press(B, at(DAY, 9), 'готов', 'd1'); press(B, at(DAY, 17), 'выключен', 'd2')
+os.environ['OP_VERIFIER_HOURS_SYNTONY_FROM'] = DAY.isoformat()
 out['before'] = {'a': hours(A, DAY), 'b': hours(B, DAY), 'c': hours(C, DAY), 'a_prev': hours(A, BEFORE)}
+out['before_segments_a'] = segments(A, DAY)
 
 # Статусы Syntony (сторож): A — накануне весь день «Онлайн» (до дня перехода — не трогается), в
 # сутки перехода с 09:10, перерыв, «Занят» и «Онлайн» после смены; C (не верификатор) — тоже есть.
@@ -176,11 +189,12 @@ out['segments_c'] = segments(C, DAY)
 out['segments_a_prev'] = segments(A, BEFORE)
 out['button_events_a'] = button_events(A, DAY)
 
-# Поздние нажатия кнопки — в те же сутки после последнего статуса и на следующий день: пересборка
-# по событиям сутки Syntony не дорисовывает.
+# Поздние нажатия кнопки — в те же сутки после последнего статуса и сегодня сразу после полуночи:
+# сутки Syntony пересборка не дорисовывает, а сегодня кнопка отрезков не даёт вовсе.
 press(A, at(DAY, 21), 'готов', 'late')
-press(A, at(AFTER, 9), 'готов', 'next')
-out['after_presses'] = {'hours': hours(A, DAY), 'segments': segments(A, DAY)}
+press(A, at(AFTER, 0, 1), 'готов', 'next')
+out['after_presses'] = {'hours': hours(A, DAY), 'segments': segments(A, DAY),
+                        'today_segments': segments(A, AFTER), 'button_events': button_events(A, DAY)}
 out['run2'] = verifier_hours.refresh(db, now=NOW, **ARGS)
 
 # Лента «Графиков работы».
@@ -190,11 +204,19 @@ person = next(item for item in rows if int(item['id']) == A)
 out['timeline_a'] = [[item['stateKey'], item['stateName'], item['isWork'], item['isBreak']]
                      for item in (person.get('importedStatusTimelineDays') or {}).get(DAY.isoformat()) or []]
 
-# Syntony больше не отдаёт за сутки статусов A — сутки возвращаются к кнопке смены.
+# Сегодня — незакрытые сутки (владелец 17.12.2026: «чтобы прогресс подтягивался не в конце смены, а
+# как было до этого»): статусы до отметки сторожа (00:20) переносятся каждым прогоном, открытый —
+# до отметки и дальше хвостом пересборки; пока отметка стоит, повторный прогон тихий.
+syntony(8, A, 'Айгерим Тестова', 'available', aware(AFTER, 0, 5))
+out['run_live'] = verifier_hours.refresh(db, now=NOW, **ARGS)
+out['live_written_a'] = [segment for segment in segments(A, AFTER) if segment[3]]
+out['run_live2'] = verifier_hours.refresh(db, now=NOW, **ARGS)
+
+# Syntony больше не отдаёт за сутки статусов A — сутки пустые, к кнопке смены не возвращаются.
 with db._get_cursor() as cur:
     cur.execute("DELETE FROM syntony_operator_statuses WHERE id IN ('st-2', 'st-3', 'st-4', 'st-5', 'st-6')")
 out['run3'] = verifier_hours.refresh(db, now=NOW, **ARGS)
-out['restored'] = {'hours': hours(A, DAY), 'segments': segments(A, DAY)}
+out['retracted'] = {'hours': hours(A, DAY), 'segments': segments(A, DAY)}
 out['ids'] = {'a': A, 'b': B, 'c': C}
 print('RESULT_JSON:' + json.dumps(out, default=str, ensure_ascii=False), flush=True)
 '''
@@ -230,10 +252,19 @@ def result():
         admin.close()
 
 
-def test_before_the_transfer_hours_come_from_the_shift_button(result):
-    assert result['before']['a']['work'] == pytest.approx(9.0)
+def _work(hours):
+    return (hours or {}).get('work', 0)
+
+
+def test_button_counts_only_before_the_transfer_and_for_non_verifiers(result):
+    assert result['before']['a_prev']['work'] == pytest.approx(9.0)    # накануне дня перехода
+    assert result['before']['c']['work'] == pytest.approx(9.0)         # не верификатор
+    # Верификатор в сутки перехода: нажатия кнопки отрезков и часов не дают. Хвост «выключен» от
+    # вчерашнего ухода может лечь на сутки (пересборка тянет последнее событие до 48 ч) — не работа.
+    assert not any(segment[2] == 'готов' for segment in result['before_segments_a'])
+    assert _work(result['before']['a']) == 0
+    # B — отрезки по кнопке, нарисованные до правки 17.12.2026.
     assert result['before']['b']['work'] == pytest.approx(8.0)
-    assert result['before']['a_prev']['work'] == pytest.approx(9.0)
 
 
 def test_verifier_day_with_syntony_statuses_is_counted_by_online_only(result):
@@ -245,7 +276,7 @@ def test_verifier_day_with_syntony_statuses_is_counted_by_online_only(result):
     assert a['late'] == 10                       # «Онлайн» с 09:10
     assert a['early'] == 60                      # последний «Онлайн» в смене кончился в 17:00
     assert a['overtime'] == 20                   # «Онлайн» 18:00–18:20 после смены
-    assert result['run1'] == [{'day': result['day'], 'replaced': 1, 'restored': 0}]
+    assert result['run1'] == [{'day': result['day'], 'replaced': 1, 'cleared': 1}]
 
 
 def test_verifier_day_segments_are_syntony_and_cover_the_whole_day(result):
@@ -258,23 +289,36 @@ def test_verifier_day_segments_are_syntony_and_cover_the_whole_day(result):
     assert result['button_events_a'] == 2
 
 
+def test_verifier_without_syntony_statuses_gets_an_empty_day(result):
+    """B в Syntony не выходил — сутки целиком «не в сети», часов нет (владелец 17.12.2026)."""
+    assert result['segments_b'] == [['00:00', '24:00', 'не в сети', True]]
+    assert _work(result['after']['b']) == 0
+
+
 def test_others_and_days_before_the_transfer_are_untouched(result):
-    # B в Syntony не выходил — сутки по кнопке; C — не верификатор; накануне — до дня перехода.
-    assert result['after']['b'] == result['before']['b']
+    # C — не верификатор; накануне — до дня перехода.
     assert result['after']['c'] == result['before']['c']
     assert result['after']['a_prev'] == result['before']['a_prev']
-    for name in ('segments_b', 'segments_c', 'segments_a_prev'):
+    for name in ('segments_c', 'segments_a_prev'):
         assert result[name] and not any(segment[3] for segment in result[name]), name
-    assert ['09:00', '17:00', 'готов', False] in result['segments_b']
+    assert ['09:00', '18:00', 'готов', False] in result['segments_c']
 
 
-def test_oktell_skips_exactly_the_syntony_days(result):
-    assert result['owned_before_run'] == {result['day']: [result['ids']['a']]}
+def test_oktell_skips_every_verifier_day_since_the_transfer(result):
+    a, b = result['ids']['a'], result['ids']['b']
+    day = result['day']
+    owned = result['owned_before_run']
+    assert owned[day] == sorted([a, b])
+    assert len(owned) == 2 and all(people == sorted([a, b]) for people in owned.values())
 
 
 def test_later_button_presses_do_not_redraw_the_syntony_day_and_rerun_is_quiet(result):
     assert result['after_presses']['segments'] == result['segments_a']
     assert result['after_presses']['hours'] == result['after']['a']
+    assert result['after_presses']['button_events'] == 3
+    # Сегодня кнопка отрезков не даёт: часы за день — только по статусам Syntony. Опора «не в сети»
+    # конца вчерашних статусов или хвост вчерашнего ухода могут тянуться на сегодня — не работа.
+    assert {segment[2] for segment in result['after_presses']['today_segments']} <= {'не в сети', 'выключен'}
     assert result['run2'] == []
 
 
@@ -286,9 +330,15 @@ def test_schedule_timeline_shows_syntony_words_and_work_flags(result):
     assert timeline[2][3] is True
 
 
-def test_retracted_statuses_return_the_day_to_the_shift_button(result):
-    assert result['run3'] == [{'day': result['day'], 'replaced': 0, 'restored': 1}]
-    restored = result['restored']
-    assert restored['hours']['work'] == pytest.approx(9.0)
-    assert ['09:00', '20:00', 'готов', False] in restored['segments']
-    assert not any(segment[3] for segment in restored['segments'])
+def test_today_is_moved_up_to_the_collector_mark_and_rerun_is_quiet(result):
+    after = (date.fromisoformat(result['day']) + timedelta(days=1)).isoformat()
+    assert result['run_live'] == [{'day': after, 'replaced': 1, 'cleared': 0, 'live': True}]
+    assert result['live_written_a'] == [['00:00', '00:05', 'не в сети', True], ['00:05', '00:20', 'онлайн', True]]
+    assert result['run_live2'] == []
+
+
+def test_retracted_statuses_leave_the_day_empty_not_the_shift_button(result):
+    assert result['run3'] == [{'day': result['day'], 'replaced': 0, 'cleared': 1}]
+    retracted = result['retracted']
+    assert retracted['segments'] == [['00:00', '24:00', 'не в сети', True]]
+    assert _work(retracted['hours']) == 0

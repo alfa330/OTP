@@ -2,9 +2,11 @@
 """Часы верификаторов ОП по статусам Syntony (syntony_chats/verifier_hours.py, 09.12.2026).
 
 Владелец 09.12.2026: «сделать чтобы у верификаторов подтягивались часы из синтони по их статусам в
-учете часов и графике работы»; с 08.12, в часы — только «Онлайн». Правила — без базы; запись,
-пересборка и пересчёт часов на настоящем Postgres — tests/test_syntony_verifier_hours_postgres.py.
-Люди и времена выдуманы.
+учете часов и графике работы»; с 08.12, в часы — только «Онлайн». Владелец 17.12.2026: «сделай так,
+чтобы часы считались только по смене статуса в синтони, архивные чаты не нужны» — сутки без статусов
+Syntony пустые, кнопка смены в часы не идёт (с 08.12, прошлые пересчитать). Правила — без базы;
+запись, пересборка и пересчёт часов на настоящем Postgres —
+tests/test_syntony_verifier_hours_postgres.py. Люди и времена выдуманы.
 """
 
 import ast
@@ -197,16 +199,125 @@ def test_import_rows_events_only_for_statuses_and_anchor_after_last_status():
         (502, wall(DAY, 0), 'онлайн', None), (502, wall(DAY, 21), 'онлайн', None)]
 
 
-def test_day_changes_replace_even_with_shift_button_and_restore_retracted():
+def test_open_day_pieces_stop_at_the_mark_and_open_status_reaches_it():
+    """Незакрытые сутки (владелец 17.12.2026: «чтобы прогресс подтягивался не в конце смены»): куски —
+    до отметки сторожа, открытый статус тянется до неё, промежутки — тоже только до неё."""
+    items = [interval(1, 'available', local(DAY, 9), local(DAY, 12)),
+             interval(2, 'break', local(DAY, 12), local(DAY, 12, 30)),
+             interval(3, 'available', local(DAY, 12, 40), None)]
+    assert verifier_hours.day_pieces(items, DAY, until=local(DAY, 15, 57)) == [
+        (wall(DAY, 0), wall(DAY, 9), 'не в сети'),
+        (wall(DAY, 9), wall(DAY, 12), 'онлайн'),
+        (wall(DAY, 12), wall(DAY, 12, 30), 'перерыв'),
+        (wall(DAY, 12, 30), wall(DAY, 12, 40), 'не в сети'),
+        (wall(DAY, 12, 40), wall(DAY, 15, 57), 'онлайн'),
+    ]
+    # Статус кончился до отметки — после него «не в сети» до отметки, не до полуночи.
+    assert verifier_hours.day_pieces(items[:1], DAY, until=local(DAY, 15))[-1] == \
+        (wall(DAY, 12), wall(DAY, 15), 'не в сети')
+    # Статусов до отметки ещё нет — сутки не по Syntony.
+    assert verifier_hours.day_pieces(items, DAY, until=local(DAY, 8)) == []
+
+
+def test_open_day_status_open_at_the_mark_gets_no_anchor():
+    """Человек ещё в статусе — опоры «не в сети» нет: пересборка тянет статус дальше, как нажатие
+    кнопки раньше. Статус кончился до отметки — опора на его конце."""
+    until = local(DAY, 15, 57)
+    online = [(wall(DAY, 0), wall(DAY, 9), 'не в сети'), (wall(DAY, 9), wall(DAY, 15, 57), 'онлайн')]
+    left = [(wall(DAY, 0), wall(DAY, 9), 'не в сети'), (wall(DAY, 9), wall(DAY, 14), 'онлайн'),
+            (wall(DAY, 14), wall(DAY, 15, 57), 'не в сети')]
+    events, segments = verifier_hours.import_rows(DAY, {501: online, 502: left}, until)
+    assert [(e['operator_id'], e['event_at'], e['status_key']) for e in events] == [
+        (501, wall(DAY, 9), 'онлайн'),
+        (502, wall(DAY, 9), 'онлайн'), (502, wall(DAY, 14), 'не в сети')]
+    assert segments[-1]['end_at'] == wall(DAY, 15, 57)
+
+
+def test_open_day_only_replaces_and_compares_written_pieces():
+    target = {501: [(wall(DAY, 0), wall(DAY, 9), 'не в сети'), (wall(DAY, 9), wall(DAY, 15), 'онлайн')]}
+    until = local(DAY, 15)
+    # Кнопка сегодня у 502 и прежние отрезки Syntony у 503 — незакрытые сутки не обнуляют.
+    actual = {502: [(wall(DAY, 9), wall(DAY, 15), 'готов')], 503: [(wall(DAY, 9), wall(DAY, 12), 'онлайн')]}
+    assert verifier_hours.day_changes(target, actual, DAY, until) == ([501], [])
+    assert verifier_hours.day_changes(target, {501: target[501]}, DAY, until) == ([], [])
+
+
+def test_live_days_are_today_and_yesterday_until_closed_up_to_the_collector_mark():
+    state = {'since': (datetime(2026, 12, 8, 10, 57, tzinfo=UTC), None),         # 08.12 15:57 Алматы
+             'from': datetime(2026, 11, 19, 5, 35, tzinfo=UTC)}
+    now = datetime(2026, 12, 8, 11, 0, tzinfo=UTC)                               # 08.12 16:00
+    assert verifier_hours.live_days(state, first_day=DAY, now=now) == [(DAY, local(DAY, 15, 57))]
+    # Отметка свежее «сейчас» — граница «сейчас».
+    fresh = dict(state, since=(datetime(2026, 12, 8, 11, 5, tzinfo=UTC), None))
+    assert verifier_hours.live_days(fresh, first_day=DAY, now=now) == [(DAY, local(DAY, 16))]
+    # 09.12 00:10: вчерашние сутки ещё не закрыты (отсрочка 30 мин) — обе, вчера целиком до полуночи.
+    late = {'since': (datetime(2026, 12, 8, 19, 12, tzinfo=UTC), None), 'from': state['from']}
+    night = datetime(2026, 12, 8, 19, 10, tzinfo=UTC)
+    nxt = DAY + timedelta(days=1)
+    assert verifier_hours.live_days(late, first_day=DAY, now=night) == [
+        (DAY, local(nxt, 0)), (nxt, local(nxt, 0, 10))]
+    # После отсрочки вчерашние — закрытые (closed_days), незакрытые — только сегодня.
+    after = datetime(2026, 12, 8, 19, 40, tzinfo=UTC)
+    late_after = dict(late, since=(datetime(2026, 12, 8, 19, 38, tzinfo=UTC), None))
+    assert verifier_hours.live_days(late_after, first_day=DAY, now=after) == [(nxt, local(nxt, 0, 38))]
+    # До дня перехода и без первого забора — ничего.
+    assert verifier_hours.live_days(state, first_day=nxt, now=now) == []
+    assert verifier_hours.live_days(dict(state, since=None), first_day=DAY, now=now) == []
+
+
+def test_refresh_moves_today_up_to_the_mark_and_is_quiet_while_it_stands(monkeypatch):
+    marks = {statuses.MARK_STATUSES: (datetime(2026, 12, 8, 10, 57, tzinfo=UTC), None),      # 15:57
+             statuses.MARK_STATUSES_FROM: (datetime(2026, 11, 19, 5, 35, tzinfo=UTC), None)}
+    windows = {DAY: [interval(1, 'available', local(DAY, 9), None)]}                          # 501 в сети
+    monkeypatch.setattr(statuses, 'load_window',
+                        lambda cursor, start, end: windows.get(start.astimezone(ALMATY).date(), []))
+    written = {502: []}
+    monkeypatch.setattr(verifier_hours, '_day_written',
+                        lambda cursor, day, roster: {k: v for k, v in written.items() if k in roster and v})
+    db = RecordingDb(marks, None, actual={})
+
+    def roster_by_day(cursor, day_from, day_to):
+        return NAMES, {DAY: {501, 502}}
+
+    now = datetime(2026, 12, 8, 11, 0, tzinfo=UTC)
+    result = verifier_hours.refresh(db, roster_by_day=roster_by_day, name_matcher=name_matcher, first_day=DAY,
+                                    now=now)
+    assert result == [{'day': DAY.isoformat(), 'replaced': 1, 'cleared': 0, 'live': True}]
+    (saved,) = db.saved
+    pieces = [(item['start_at'], item['end_at'], item['status_key']) for item in saved['segments']]
+    assert pieces == [(wall(DAY, 0), wall(DAY, 9), 'не в сети'), (wall(DAY, 9), wall(DAY, 15, 57), 'онлайн')]
+    assert [(e['event_at'], e['status_key']) for e in saved['events']] == [(wall(DAY, 9), 'онлайн')]
+    assert saved['clear_operator_days'] == []
+    assert saved['summary']['meta']['until'] == local(DAY, 15, 57).astimezone(UTC).isoformat()
+    # Отметка стоит — тишина.
+    written[501] = pieces
+    assert verifier_hours.refresh(db, roster_by_day=roster_by_day, name_matcher=name_matcher, first_day=DAY,
+                                  now=now) == []
+
+
+def test_gap_pieces_are_the_whole_day_not_in_network():
+    assert verifier_hours.gap_pieces(DAY) == [(wall(DAY, 0), midnight(DAY), 'не в сети')]
+
+
+def test_day_changes_replace_by_syntony_and_clear_every_other_source():
+    """Владелец 17.12.2026: «часы считались только по смене статуса в синтони, архивные чаты не нужны»."""
     target = {501: [(wall(DAY, 0), midnight(DAY), 'онлайн')],
-              502: [(wall(DAY, 0), midnight(DAY), 'не в сети')]}
-    actual = {501: [(wall(DAY, 0), midnight(DAY), 'онлайн')],     # уже как в Syntony
-              502: [(wall(DAY, 9), wall(DAY, 18), 'готов')],       # кнопка смены
-              503: [(wall(DAY, 0), midnight(DAY), 'онлайн')]}      # Syntony писала, теперь пусто
-    replace, restore = verifier_hours.day_changes(target, actual, written={501, 503})
+              502: [(wall(DAY, 0), wall(DAY, 9), 'не в сети'), (wall(DAY, 9), midnight(DAY), 'онлайн')]}
+    actual = {501: [(wall(DAY, 0), midnight(DAY), 'онлайн')],          # уже как в Syntony
+              502: [(wall(DAY, 9), wall(DAY, 18), 'готов')],            # кнопка смены, а статусы есть
+              503: [(wall(DAY, 0), midnight(DAY), 'онлайн')],          # Syntony писала, теперь пусто
+              504: [(wall(DAY, 9), wall(DAY, 18), 'готов')],            # только кнопка смены
+              505: [(wall(DAY, 21), midnight(DAY), 'занят')],           # выгрузка Oktell
+              506: verifier_hours.gap_pieces(DAY),                      # уже обнулены
+              507: []}
+    replace, clear = verifier_hours.day_changes(target, actual, DAY)
     assert replace == [502]
-    assert restore == [503]
-    assert verifier_hours.day_changes(target, {501: target[501], 502: target[502]}, {501, 502}) == ([], [])
+    assert clear == [503, 504, 505]
+    # Всё на месте — тишина: обнулённые и пустые сутки повторно не пишутся.
+    settled = {501: target[501], 502: target[502], 503: verifier_hours.gap_pieces(DAY)}
+    assert verifier_hours.day_changes(target, settled, DAY) == ([], [])
+    # Никого со статусами — обнуляются все, у кого что-то лежит.
+    assert verifier_hours.day_changes({}, {504: actual[504]}, DAY) == ([], [504])
 
 
 def test_first_day_is_yesterday_of_the_request_and_env_overrides():
@@ -243,29 +354,78 @@ class FakeDb:
         yield self.cursor
 
 
-def test_owned_days_are_people_with_statuses_on_covered_days_since_first_day(monkeypatch):
-    marks = {statuses.MARK_STATUSES: (datetime(2026, 12, 9, 19, 5, tzinfo=UTC), None),
-             statuses.MARK_STATUSES_FROM: (datetime(2026, 11, 19, 5, 35, tzinfo=UTC), None)}
-    windows = {DAY: [interval(1, 'available', local(DAY, 9), local(DAY, 18)),
-                     interval(2, 'available', local(DAY, 9), local(DAY, 18), partner=('777',),
-                              name='Петров Пётр')]}
-    monkeypatch.setattr(statuses, 'load_window',
-                        lambda cursor, start, end: windows.get(start.astimezone(ALMATY).date(), []))
+def test_owned_days_are_all_verifiers_since_first_day_with_or_without_statuses(monkeypatch):
+    """С дня перехода выгрузка Oktell не пишет верификатора ни в какие сутки (владелец 17.12.2026):
+    ни статусы Syntony, ни их покрытие сторожем для этого не нужны."""
+    monkeypatch.setattr(statuses, 'load_window', lambda *args: (_ for _ in ()).throw(AssertionError('без статусов')))
     calls = []
 
     def roster_by_day(cursor, day_from, day_to):
         calls.append((day_from, day_to))
         return NAMES, {DAY: {501, 502}, DAY - timedelta(days=1): {501, 502}, DAY + timedelta(days=1): {501}}
 
-    db = FakeDb(marks, None)
+    db = FakeDb({}, None)
     owned = verifier_hours.owned_days(db, [DAY - timedelta(days=1), DAY, DAY + timedelta(days=1),
                                            DAY + timedelta(days=2)],
                                       roster_by_day=roster_by_day, name_matcher=name_matcher, first_day=DAY)
-    # 07.12 — до дня перехода; 09.12 — у 501 статусов нет; 10.12 — не покрыты.
-    assert owned == {DAY: {501}}
-    assert calls == [(DAY, DAY + timedelta(days=1))]
+    # 07.12 — до дня перехода; 10.12 — в составе никого.
+    assert owned == {DAY: {501, 502}, DAY + timedelta(days=1): {501}}
+    assert calls == [(DAY, DAY + timedelta(days=2))]
     assert verifier_hours.owned_days(db, [DAY - timedelta(days=1)], roster_by_day=roster_by_day,
                                      name_matcher=name_matcher, first_day=DAY) == {}
+
+
+def test_live_events_stop_counting_from_first_day_only_when_syntony_statuses_flow():
+    on = {'SYNTONY_CHATS_WEBHOOK_SECRET': 'secret'}
+    assert verifier_hours.syntony_only_from(on) == date(2026, 12, 8)
+    assert verifier_hours.syntony_only_from(dict(on, OP_VERIFIER_HOURS_SYNTONY_FROM='2026-12-10')) == \
+        date(2026, 12, 10)
+    # Статусы Syntony в базу не идут — прогон переноса не работает, часы по-прежнему из событий.
+    assert verifier_hours.syntony_only_from({}) is None
+
+
+class RecordingDb(FakeDb):
+    """FakeDb + отрезки в базе и запись импорта — как их видит _status_day."""
+
+    def __init__(self, state_marks, intervals, actual):
+        super().__init__(state_marks, intervals)
+        self.actual = actual
+
+    def save_operator_status_import(self, **kwargs):
+        self.saved.append(kwargs)
+
+
+def test_refresh_writes_syntony_days_and_clears_days_of_other_sources(monkeypatch):
+    marks = {statuses.MARK_STATUSES: (datetime(2026, 12, 8, 19, 5, tzinfo=UTC), None),      # 09.12 00:05
+             statuses.MARK_STATUSES_FROM: (datetime(2026, 11, 19, 5, 35, tzinfo=UTC), None)}
+    windows = {DAY: [interval(1, 'available', local(DAY, 9), local(DAY, 18))]}               # 501
+    monkeypatch.setattr(statuses, 'load_window',
+                        lambda cursor, start, end: windows.get(start.astimezone(ALMATY).date(), []))
+    db = RecordingDb(marks, None, actual={
+        502: [(wall(DAY, 9), wall(DAY, 18), 'готов')],        # кнопка смены «Архивных чатов»
+        503: verifier_hours.gap_pieces(DAY)})                 # уже обнулены прошлым прогоном
+    monkeypatch.setattr(verifier_hours.employees, '_day_actual',
+                        lambda cursor, day, roster: ({k: v for k, v in db.actual.items() if k in roster}, set()))
+
+    def roster_by_day(cursor, day_from, day_to):
+        return {**NAMES, 503: 'Третьяков Тест'}, {DAY: {501, 502, 503}}
+
+    result = verifier_hours.refresh(db, roster_by_day=roster_by_day, name_matcher=name_matcher, first_day=DAY,
+                                    now=datetime(2026, 12, 8, 19, 40, tzinfo=UTC))
+    assert result == [{'day': DAY.isoformat(), 'replaced': 1, 'cleared': 1}]
+    (saved,) = db.saved
+    by_person = {}
+    for item in saved['segments']:
+        by_person.setdefault(item['operator_id'], []).append((item['start_at'], item['end_at'], item['status_key']))
+    assert by_person == {501: [(wall(DAY, 0), wall(DAY, 9), 'не в сети'), (wall(DAY, 9), wall(DAY, 18), 'онлайн'),
+                               (wall(DAY, 18), midnight(DAY), 'не в сети')],
+                         502: verifier_hours.gap_pieces(DAY)}
+    # События — только у того, у кого статусы; у обнулённого прежние события выгрузки снимаются
+    # списком суток, а события кнопки остаются (keep_live_events).
+    assert {item['operator_id'] for item in saved['events']} == {501}
+    assert saved['clear_operator_days'] == [(502, DAY)]
+    assert saved['keep_live_events'] is True
+    assert saved['summary']['meta']['segments_authoritative'] is True
 
 
 def test_refresh_does_nothing_until_statuses_are_fetched():
@@ -294,6 +454,9 @@ def test_job_runs_every_ten_minutes_with_verifier_roster_and_name_matcher():
     assert 'syntony_verifier_hours.first_day()' in args
     job = _function('syntony_verifier_hours_job')
     assert 'syntony_verifier_hours.refresh(' in job and 'syntony_chats_szov.data_enabled()' in job
+    assert "item.get('cleared', 0)" in job and "'restored'" not in job
+    # Сегодняшний перенос идёт каждым прогоном — в лог не пишется.
+    assert "if not item.get('live')" in job
     assert 'syntony_verifier_hours_job' in _function('run_syntony_verifier_hours_async')
     assert re.search(r"run_syntony_verifier_hours_async,\s*CronTrigger\(minute='5-59/10'", SOURCE)
     assert "id='syntony_verifier_hours'" in SOURCE
