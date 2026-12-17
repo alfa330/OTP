@@ -4,11 +4,11 @@ import IosDatePicker from '../ui/DatePicker';
 import { IosHint, IosMenu, IosModal, iosBtnPrimary, iosBtnSecondary } from '../ui/ios';
 import {
     ACCOUNT_DELETE_HOLD, addDays, attendanceLine, attestationCounts, attestationLabel, attestationLine, attestationOf, canDeleteAccountRow,
-    canRenameRow, canTransferRow, cellMarkable, codeOf, errorOf, groupWhen, journalAttestationReady, journalDayCounts, journalDayHead,
-    journalDayLine, journalDefaultDay, journalElsewhereLine, journalPhonesReady, journalRowNote, journalSearch, journalSearchElsewhere,
-    markLabel, markOf, withAttestation, withMark,
+    canChangeVacancyRow, canRenameRow, canTransferRow, cellMarkable, codeOf, errorOf, groupWhen, journalAttestationReady,
+    journalDayCounts, journalDayHead, journalDayLine, journalDefaultDay, journalElsewhereLine, journalPhonesReady, journalRowNote,
+    journalSearch, journalSearchElsewhere, journalVacancyNote, markLabel, markOf, withAttestation, withMark,
 } from './hiringMeta';
-import { ConfirmDialog, Empty, Loading, TOOLBAR_BTN, TraineeNameDialog } from './hiringUi';
+import { ConfirmDialog, Empty, Loading, TOOLBAR_BTN, TraineeNameDialog, TraineeVacancyDialog } from './hiringUi';
 import { GROUP_MODAL_WIDTH, GroupChoice, usePickGroups } from './CardSheet';
 
 /*
@@ -158,6 +158,8 @@ const GroupJournal = ({ open, group, onClose, api, toast, onOpenCard, onSettings
     const [pulling, setPulling] = useState(null);
     // Стажёр, которому меняют ФИО.
     const [renaming, setRenaming] = useState(null);
+    // Стажёр, которому меняют вакансию (владелец 17.12.2026: пришёл по одной, а устроился в другой отдел).
+    const [rehiring, setRehiring] = useState(null);
     // Стажёр, чью учётку удаляют (окно подтверждения с ожиданием).
     const [deleting, setDeleting] = useState(null);
     // Что отмечают: дни обучения или аттестацию (плашка «Аттестация» на полосе дней).
@@ -191,6 +193,7 @@ const GroupJournal = ({ open, group, onClose, api, toast, onOpenCard, onSettings
         setElsewhere(null);
         setPulling(null);
         setRenaming(null);
+        setRehiring(null);
         setDeleting(null);
         setAttesting(false);
     }, [open, groupId]);
@@ -349,6 +352,18 @@ const GroupJournal = ({ open, group, onClose, api, toast, onOpenCard, onSettings
             throw requestError;
         }
     };
+    const changeVacancy = async (vacancyId) => {
+        const row = rehiring;
+        try {
+            const { data } = await api.put(`/cards/${row.card_id}/vacancy`, { vacancy_id: vacancyId });
+            toast(`${traineeName(row)} — «${data.card?.vacancy_name || 'вакансия изменена'}»`, 'success');
+            await load();
+            onChanged?.();
+        } catch (requestError) {
+            toast(errorOf(requestError, 'Вакансия не изменена'), 'error');
+            throw requestError;
+        }
+    };
     const removeDay = async (value, force) => {
         setBusy('days');
         try {
@@ -472,6 +487,8 @@ const GroupJournal = ({ open, group, onClose, api, toast, onOpenCard, onSettings
                                     const name = row.full_name || `Кандидат №${row.candidate_no || row.card_id}`;
                                     const value = markOf(row, current);
                                     const note = journalRowNote(row);
+                                    // Учится не по своей вакансии — янтарём, пока вакансию не выбрали осознанно.
+                                    const other = journalVacancyNote(row, journal);
                                     const line = attendanceLine(row.marks);
                                     const phone = byDigits ? row.phone_pretty || row.phone || '' : '';
                                     return (
@@ -480,11 +497,14 @@ const GroupJournal = ({ open, group, onClose, api, toast, onOpenCard, onSettings
                                                     className="min-w-0 grow basis-0 rounded-lg text-left transition hover:text-blue-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500/70">
                                                 <span className={`block truncate text-[13.5px] font-medium ${row.markable ? 'text-slate-900' : 'text-slate-500'}`}>{name}</span>
                                                 {/* На телефоне точек-дней нет — итог «был 3 из 4» строкой под именем. */}
-                                                {(note || line || phone) && (
+                                                {(note || line || phone || other) && (
                                                     <span className="block truncate text-[12px] text-slate-500">
                                                         {phone && <span className="tabular-nums">{phone}</span>}
                                                         {note && `${phone ? ' · ' : ''}${note}`}
-                                                        {line && <span className="sm:hidden">{note || phone ? ' · ' : ''}был {line}</span>}
+                                                        {other && (
+                                                            <span className={other.chosen ? '' : 'text-amber-700'}>{note || phone ? ' · ' : ''}{other.text}</span>
+                                                        )}
+                                                        {line && <span className="sm:hidden">{note || phone || other ? ' · ' : ''}был {line}</span>}
                                                     </span>
                                                 )}
                                             </button>
@@ -507,10 +527,12 @@ const GroupJournal = ({ open, group, onClose, api, toast, onOpenCard, onSettings
                                                     {value === null ? '—' : markLabel(value)}
                                                 </span>
                                             )}
-                                            {canTransferRow(row, journal) || canRenameRow(row, journal) || canDeleteAccountRow(row, journal) ? (
+                                            {canTransferRow(row, journal) || canRenameRow(row, journal) || canChangeVacancyRow(row, journal)
+                                                || canDeleteAccountRow(row, journal) ? (
                                                 <IosMenu label={`Действия: ${name}`} disabled={Boolean(busy)}
                                                          items={[
                                                              canTransferRow(row, journal) && { key: 'transfer', label: 'Перевести в другую группу', onSelect: () => setTransferring(row) },
+                                                             canChangeVacancyRow(row, journal) && { key: 'vacancy', label: 'Сменить вакансию', onSelect: () => setRehiring(row) },
                                                              canRenameRow(row, journal) && { key: 'rename', label: 'Изменить ФИО', onSelect: () => setRenaming(row) },
                                                              canDeleteAccountRow(row, journal) && { key: 'account', label: 'Удалить учётку', danger: true, onSelect: () => setDeleting(row) },
                                                          ]} />
@@ -555,6 +577,9 @@ const GroupJournal = ({ open, group, onClose, api, toast, onOpenCard, onSettings
                                pulling.marks_total ? `Отметки журнала (${pulling.marks_total}) переедут вместе со стажёром.` : 'Отметок журнала пока нет.'}` : ''}
                            confirmLabel="Перевести" onConfirm={pull} />
             <TraineeNameDialog open={Boolean(renaming)} onClose={() => setRenaming(null)} initial={renaming?.full_name || ''} onSubmit={rename} />
+            <TraineeVacancyDialog open={Boolean(rehiring)} onClose={() => setRehiring(null)} name={rehiring ? traineeName(rehiring) : ''}
+                                  vacancies={boot?.dictionaries?.vacancies} current={rehiring?.vacancy_id || null}
+                                  groupVacancy={journal?.group?.vacancy_id || null} onSubmit={changeVacancy} />
             <TransferDialog open={Boolean(transferring)} row={transferring} group={group} api={api} boot={boot} busy={busy === 'transfer'}
                             onClose={() => setTransferring(null)} onConfirm={transfer} />
             <ConfirmDialog open={Boolean(deleting)} onClose={() => setDeleting(null)} danger busy={busy === 'account'}

@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { ChevronLeft, ChevronRight, CircleAlert, Loader2, SlidersHorizontal } from 'lucide-react';
+import { Check, ChevronLeft, ChevronRight, CircleAlert, Loader2, SlidersHorizontal } from 'lucide-react';
 import { IosHint, IosModal, iosBtnGhost, iosBtnPrimary, iosBtnSecondary, iosGroupLabel } from '../ui/ios';
-import { holdLeft, monthLabel, shiftMonth, sourceTone, traineeName } from './hiringMeta';
+import { holdLeft, monthLabel, shiftMonth, sourceTone, traineeName, vacancyChoices } from './hiringMeta';
 
 /*
  * Общие детали интерфейса раздела «Воронка найма» — одни на все вкладки.
@@ -284,6 +284,58 @@ export const TraineeNameDialog = ({ open, onClose, initial = '', onSubmit }) => 
                    aria-label="ФИО стажёра" onChange={(event) => setValue(event.target.value)}
                    onKeyDown={(event) => { if (event.key === 'Enter') submit(); }} />
             {value.trim() && !name && <div className="mt-1 text-[12px] text-rose-600">Нужны фамилия и имя</div>}
+        </IosModal>
+    );
+};
+
+/* Вакансия стажёра — окно для тренера в журнале и в карточке (владелец 17.12.2026: «поменять вакансию на отдел в который
+   стажер устроился»): действующие вакансии с их отделами. Вакансия группы, если стажёр учится не по своей, выбрана сразу.
+   onSubmit(id) — асинхронный: окно закрывается после успешного ответа, ошибку показывает вызывающий. */
+export const TraineeVacancyDialog = ({ open, onClose, name = '', vacancies, current = null, groupVacancy = null, onSubmit }) => {
+    const choices = vacancyChoices(vacancies, current, groupVacancy);
+    const suggested = choices.find((item) => item.byGroup)?.value || '';
+    const [value, setValue] = useState('');
+    const [busy, setBusy] = useState(false);
+    useEffect(() => { if (open) setValue(suggested); }, [open, suggested]);
+    const submit = async () => {
+        if (!value || busy) return;
+        setBusy(true);
+        try {
+            await onSubmit(Number(value));
+            onClose();
+        } catch (error) {
+            // Причину показал вызывающий; выбор остаётся.
+        } finally {
+            setBusy(false);
+        }
+    };
+    return (
+        <IosModal open={open} onClose={onClose} title="Вакансия стажёра" subtitle={name} maxWidth="max-w-md"
+                  footer={(
+                      <div className="flex justify-end gap-2">
+                          <button type="button" className={iosBtnSecondary} onClick={onClose} disabled={busy}>Отмена</button>
+                          <button type="button" className={iosBtnPrimary} onClick={submit} disabled={busy || !value}>Сменить</button>
+                      </div>
+                  )}>
+            {choices.length === 0 ? <Empty>Вакансий нет — их заводит руководитель рекрутинга</Empty> : (
+                <ul role="radiogroup" aria-label="Вакансия" className="divide-y divide-slate-200/60 overflow-hidden rounded-2xl bg-slate-50 ring-1 ring-slate-200/60">
+                    {choices.map((item) => {
+                        const selected = item.value === value;
+                        return (
+                            <li key={item.value} role="presentation">
+                                <button type="button" role="radio" aria-checked={selected} disabled={busy || item.here} onClick={() => setValue(item.value)}
+                                        className={`flex w-full items-center gap-3 px-4 py-3 text-left transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500/70 ${selected ? 'bg-blue-50' : 'hover:bg-white'} disabled:cursor-default disabled:opacity-55 disabled:hover:bg-transparent`}>
+                                    <span className="min-w-0 grow basis-0">
+                                        <span className={`block truncate text-[14px] font-medium ${selected ? 'text-blue-700' : 'text-slate-900'}`}>{item.label}</span>
+                                        {item.note && <span className="block truncate text-[12.5px] text-slate-500">{item.note}</span>}
+                                    </span>
+                                    <Check size={16} strokeWidth={2.5} className={`shrink-0 text-blue-600 ${selected ? '' : 'invisible'}`} />
+                                </button>
+                            </li>
+                        );
+                    })}
+                </ul>
+            )}
         </IosModal>
     );
 };

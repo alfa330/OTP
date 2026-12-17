@@ -1174,6 +1174,8 @@ export const SYSTEM_TOUCH_LABELS = {
     thinking: 'Решение', thinking_undone: 'Решение',
     // Перевод в другую группу из журнала (07.12.2026); ФИО стажёра поменяли отдельно — и тренер (07.12.2026).
     group_moved: 'Группа', renamed: 'ФИО',
+    // Вакансию стажёра поменяли — и тренер (17.12.2026).
+    vacancy_changed: 'Вакансия',
     // Отметка аттестации в журнале группы (10.12.2026).
     attestation: 'Аттестация',
 };
@@ -1600,6 +1602,35 @@ export const journalElsewhereLine = (item, { phone = false } = {}) => [
 export const TRAINEE_STAGES = ['invited_training', 'on_training', 'on_line', 'hired'];
 export const canRenameRow = (row, journal) => Boolean(journal?.rename) && TRAINEE_STAGES.includes(row?.stage) && !row?.moved_to;
 export const traineeRenameReady = (boot) => Boolean(boot?.meta?.trainee_rename);
+
+/*
+ * Вакансия стажёра (владелец 17.12.2026: «бывают моменты когда стажер пришел по вакансии тех поддержки но ушел в отдел
+ * продаж, тренеру нужно добавить возможность поменять вакансию на отдел в который стажер устроился»). Меняют с приглашения
+ * на обучение до «Отработал 7 дней» (rules.VACANCY_STAGES); отдел стажёрской учётки сервер ведёт за вакансией. Умеет ли
+ * это сервер, говорят отметки journal.vacancy и meta.trainee_vacancy.
+ */
+export const VACANCY_STAGES = ['invited_training', 'on_training', 'on_line'];
+export const traineeVacancyReady = (boot) => Boolean(boot?.meta?.trainee_vacancy);
+export const canChangeVacancyRow = (row, journal) => Boolean(journal?.vacancy) && VACANCY_STAGES.includes(row?.stage) && !row?.moved_to;
+
+/** Стажёр учится не по своей вакансии: { text, chosen } для подписи строки журнала; по своей — null. chosen — вакансию
+ *  выбрали осознанно, внимания она уже не просит. */
+export const journalVacancyNote = (row, journal) => {
+    if (!canChangeVacancyRow(row, journal) || !otherDirection(journal?.group, row) || !row.vacancy_name) return null;
+    return { text: `вакансия — ${row.vacancy_name}`, chosen: Boolean(row.vacancy_chosen) };
+};
+
+/** Варианты окна «Вакансия стажёра»: действующие вакансии, нынешняя отмечена и не выбирается. Вакансия группы, если она
+ *  другая, — первой: чаще всего стажёр ушёл именно туда. */
+export const vacancyChoices = (vacancies, current = null, groupVacancy = null) => (vacancies || [])
+    .filter((item) => item.is_active !== false)
+    .map((item) => {
+        const here = current != null && String(item.id) === String(current);
+        const byGroup = groupVacancy != null && String(item.id) === String(groupVacancy);
+        return { value: String(item.id), label: item.name, here, byGroup: byGroup && !here,
+            note: [item.department_name, here ? 'сейчас' : byGroup ? 'по ней учится группа' : ''].filter(Boolean).join(' · ') };
+    })
+    .sort((a, b) => Number(b.byGroup) - Number(a.byGroup));
 
 /** Журнал после отметки, пока сервер не ответил: та же строка с новой отметкой (null — снята). */
 export const withMark = (journal, cardId, day, mark) => (journal ? {

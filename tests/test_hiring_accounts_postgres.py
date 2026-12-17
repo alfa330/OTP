@@ -27,7 +27,8 @@ pytestmark = pytest.mark.skipif(not PORT, reason='needs local PostgreSQL (HIRING
 
 PORTAL_DDL = '''
     ALTER TABLE users ADD COLUMN login text UNIQUE, ADD COLUMN password text, ADD COLUMN birth_date date,
-                      ADD COLUMN hire_date date, ADD COLUMN rate double precision;
+                      ADD COLUMN hire_date date, ADD COLUMN rate double precision, ADD COLUMN supervisor_id integer;
+    CREATE TABLE group_operator_memberships (id serial PRIMARY KEY, group_id integer, operator_id integer, start_date date, end_date date);
     ALTER TABLE users ADD CONSTRAINT unique_name_role UNIQUE (name, role);
     CREATE SEQUENCE portal_user_id START 1000;
     CREATE TABLE user_history (id serial PRIMARY KEY, user_id integer, changed_by integer, field_changed text,
@@ -65,7 +66,7 @@ class PortalDb:
                 return cur.fetchone()[0]
 
     def update_user(self, user_id, field, value, changed_by=None):
-        assert field in ('status', 'name', 'birth_date', 'phone'), field
+        assert field in ('status', 'name', 'birth_date', 'phone', 'department_id'), field
         with self._get_cursor() as cur:
             cur.execute("SELECT %s FROM users WHERE id = %%s" % field, (user_id,))
             old = cur.fetchone()[0]
@@ -413,6 +414,157 @@ def test_trainer_deletes_trainee_account(portal):
         service.delete_trainee_account(lead, bare['id'])
     assert caught.value.code == 'HIRING_NO_ACCOUNT'
     clock.now = datetime(2026, 10, 15, 12, 0)
+
+
+def vacancy_notes(world, card_id):
+    with world['db']._get_cursor() as cur:
+        return [touch['body'] for touch in queries.card_touches(cur, card_id) if touch['result'] == rules.TOUCH_VACANCY]
+
+
+def test_trainer_changes_vacancy_and_the_account_follows_to_the_department(portal):
+    """Владелец 17.12.2026: «стажер пришел по вакансии тех поддержки но ушел в отдел продаж, тренеру нужно добавить
+    возможность поменять вакансию на отдел в который стажер устроился». Меняет тренер группы (и рекрутер, и руководитель);
+    отдел стажёрской учётки идёт за вакансией, группа обучения остаётся, в ленте — строка. Чужой тренер и чужой рекрутер —
+    нет; вакансия — только действующая из справочника."""
+    service = portal['service']
+    me, lead, trainer, other = ctx_of(portal, REC1), ctx_of(portal, LEAD_GRANT), ctx_of(portal, TRAINER), ctx_of(portal, REC2)
+    now = datetime(2026, 10, 15, 12, 0)
+    with portal['db']._get_cursor() as cur:
+        support = queries.create_vacancy(cur, 'Оператор тех. поддержки', 1, False, LEAD_GRANT, now)
+        closed = queries.create_vacancy(cur, 'Закрытая', 1, False, LEAD_GRANT, now)
+        queries.update_vacancy(cur, closed, now, is_active=False)
+        cur.execute("INSERT INTO users (id, name, role, status, department_id) VALUES (21, 'Новый Тренер', 'trainer', 'working', 1)")
+        queries.create_group(cur, 'Чужая', date(2026, 10, 22), 21, 367, portal['vacancy_id'], LEAD_GRANT, now, capacity=5)
+    stranger = ctx_of(portal, 21)
+    # Пришёл по тех. поддержке, учится в группе отдела продаж: учётка — в СЗоВ, и СВ продаж его не видит.
+    card = ready_for_training(portal, REC1, '8 705 555 91 01', vacancy_id=support)
+    card = service.move(me, card['id'], 'invited_training', trainee(portal['group_id'], 'Касымов Тимур'))
+    account_id = card['employee_user_id']
+    assert (card['vacancy_id'], user(portal, account_id)['department_id']) == (support, 1)
+    row = {item['card_id']: item for item in service.group_journal(trainer, portal['group_id'])['rows']}[card['id']]
+    journal = service.group_journal(trainer, portal['group_id'])
+    assert journal['vacancy'] is True and journal['group']['vacancy_id'] == portal['vacancy_id']
+    assert (row['vacancy_id'], row['vacancy_name'], row['vacancy_chosen']) == (support, 'Оператор тех. поддержки', False)
+    for ctx, code in ((stranger, 'HIRING_FORBIDDEN'), (other, 'HIRING_NOT_FOUND')):
+        with pytest.raises(HiringError) as caught:
+            service.change_vacancy(ctx, card['id'], {'vacancy_id': portal['vacancy_id']})
+        assert caught.value.code == code
+    for wrong in (None, '', 'x', 9999, closed):
+        with pytest.raises(HiringError) as caught:
+            service.change_vacancy(trainer, card['id'], {'vacancy_id': wrong})
+        assert (caught.value.code, caught.value.status) == ('HIRING_BAD_VACANCY', 400), wrong
+    assert vacancy_notes(portal, card['id']) == [] and user(portal, account_id)['department_id'] == 1
+
+    changed = service.change_vacancy(trainer, card['id'], {'vacancy_id': portal['vacancy_id']})
+    assert (changed['vacancy_id'], changed['department_id'], changed['group_id']) == (portal['vacancy_id'], 367, portal['group_id'])
+    assert user(portal, account_id)['department_id'] == 367
+    assert vacancy_notes(portal, card['id']) == ['Вакансия: «Оператор тех. поддержки» → «Оператор продаж», отдел — «Отдел продаж»']
+    row = {item['card_id']: item for item in service.group_journal(trainer, portal['group_id'])['rows']}[card['id']]
+    assert (row['vacancy_name'], row['vacancy_chosen']) == ('Оператор продаж', True)
+    with portal['db']._get_cursor() as cur:
+        cur.execute("SELECT changed_by, old_value, new_value FROM user_history WHERE user_id = %s AND field_changed = 'department_id'", (account_id,))
+        assert cur.fetchall() == [(TRAINER, '1', '367')]
+    # Та же вакансия — ничего не пишет; рекрутер в «Изменить» и руководитель — тем же путём, учётка идёт следом.
+    service.change_vacancy(trainer, card['id'], {'vacancy_id': portal['vacancy_id']})
+    assert len(vacancy_notes(portal, card['id'])) == 1
+    service.edit_card(me, card['id'], {'vacancy_id': support, 'city': 'Алматы'})
+    assert user(portal, account_id)['department_id'] == 1 and len(vacancy_notes(portal, card['id'])) == 2
+    service.edit_card(me, card['id'], {'vacancy_id': support, 'city': 'Астана'})          # форма прислала ту же вакансию
+    assert len(vacancy_notes(portal, card['id'])) == 2
+    service.change_vacancy(lead, card['id'], {'vacancy_id': portal['vacancy_id']})
+    assert user(portal, account_id)['department_id'] == 367
+
+
+def test_vacancy_moves_the_account_only_until_the_supervisor_sets_it_up(portal):
+    """Вышел на линию — учётка уже операторская, но СВ её ещё не оформил (ни группы, ни супервайзера): отдел по-прежнему
+    идёт за вакансией. Оформил — сотрудника между отделами переводят в «Учёте сотрудников», вакансия его не трогает.
+    После «Отработал 7 дней» и до приглашения на обучение вакансию здесь не меняют."""
+    service, clock = portal['service'], portal['clock']
+    me, trainer = ctx_of(portal, REC1), ctx_of(portal, TRAINER)
+    with portal['db']._get_cursor() as cur:
+        support = queries.create_vacancy(cur, 'Оператор тех. поддержки', 1, False, LEAD_GRANT, datetime(2026, 10, 15, 12, 0))
+    card = ready_for_training(portal, REC1, '8 705 555 91 02')
+    with pytest.raises(HiringError) as caught:
+        service.change_vacancy(me, card['id'], {'vacancy_id': support})
+    assert (caught.value.code, caught.value.status) == ('HIRING_NOT_TRAINEE', 409)
+    card = service.move(me, card['id'], 'invited_training', trainee(portal['group_id'], 'Тлеубаева Дина'))
+    account_id = card['employee_user_id']
+    clock.now = datetime(2026, 10, 28, 12, 0)
+    service.move(trainer, card['id'], 'on_training', {})
+    service.move(trainer, card['id'], 'on_line', {'line_started_at': '2026-10-28'})
+    assert (user(portal, account_id)['role'], user(portal, account_id)['department_id']) == ('operator', 367)
+    service.change_vacancy(trainer, card['id'], {'vacancy_id': support})
+    assert user(portal, account_id)['department_id'] == 1
+    service.change_vacancy(trainer, card['id'], {'vacancy_id': portal['vacancy_id']})
+    assert user(portal, account_id)['department_id'] == 367
+    with portal['db']._get_cursor() as cur:                        # СВ оформил: группа и супервайзер
+        cur.execute("INSERT INTO group_operator_memberships (group_id, operator_id, start_date) VALUES (1, %s, '2026-10-28')", (account_id,))
+    service.change_vacancy(trainer, card['id'], {'vacancy_id': support})
+    assert user(portal, account_id)['department_id'] == 367
+    with portal['db']._get_cursor() as cur:                        # из группы вывели, супервайзер остался — тоже сотрудник
+        cur.execute("DELETE FROM group_operator_memberships")
+        cur.execute("UPDATE users SET supervisor_id = 30 WHERE id = %s", (account_id,))
+    assert portal['accounts'].move_department(account_id, 1, TRAINER) is False
+    assert portal['accounts'].move_department(EMPLOYEE, 1, TRAINER) is True      # без группы и супервайзера — можно
+    for nobody in (None, 0, 987654):
+        assert portal['accounts'].move_department(nobody, 1, TRAINER) is False
+    assert portal['accounts'].move_department(account_id, None, TRAINER) is False
+    with portal['db']._get_cursor() as cur:
+        queries.update_card(cur, card['id'], stage='hired', is_closed=True)
+    with pytest.raises(HiringError) as caught:
+        service.change_vacancy(trainer, card['id'], {'vacancy_id': portal['vacancy_id']})
+    assert caught.value.code == 'HIRING_NOT_TRAINEE'
+
+
+def test_group_vacancy_and_second_invitation_move_the_account_too(portal):
+    """Карточку без вакансии группа относит к своей — и при переводе в другую группу учётка идёт в отдел той. Пригласили
+    снова уже по другой вакансии — прежняя учётка открывается в новом отделе."""
+    service = portal['service']
+    me, lead, trainer = ctx_of(portal, REC1), ctx_of(portal, LEAD_GRANT), ctx_of(portal, TRAINER)
+    now = datetime(2026, 10, 15, 12, 0)
+    with portal['db']._get_cursor() as cur:
+        support = queries.create_vacancy(cur, 'Оператор тех. поддержки', 1, False, LEAD_GRANT, now)
+        plain = queries.create_group(cur, 'Без вакансии', date(2026, 10, 21), TRAINER, None, None, LEAD_GRANT, now, capacity=5)
+        szok = queries.create_group(cur, 'СЗоК 15:00', date(2026, 10, 22), TRAINER, None, support, LEAD_GRANT, now, capacity=5)
+        reasons = {row['kind']: row['id'] for row in queries.list_reasons(cur) if not row['requires_comment']}
+    card = ready_for_training(portal, REC1, '8 705 555 91 03', vacancy_id=None)
+    card = service.move(me, card['id'], 'invited_training', trainee(plain, 'Рахимов Аслан'))
+    account_id = card['employee_user_id']
+    assert (card['vacancy_id'], user(portal, account_id)['department_id']) == (None, None)
+    service.transfer_trainee(ctx_of(portal, TRAINER), plain, {'card_id': card['id'], 'to_group_id': szok})
+    assert user(portal, account_id)['department_id'] == 1
+    # Отказ, снова в работу, новая вакансия и второе приглашение — та же учётка в отделе продаж.
+    service.move(me, card['id'], 'refused', {'initiator': 'candidate', 'reason_id': reasons['refusal_candidate']})
+    service.move(lead, card['id'], 'in_work', {'reactivate': True, 'recruiter_id': REC1})
+    service.edit_card(me, card['id'], {'vacancy_id': portal['vacancy_id']})
+    assert user(portal, account_id)['department_id'] == 1 and vacancy_notes(portal, card['id']) == []   # ещё не стажёр — учётка закрыта
+    service.touch(me, card['id'], {'kind': 'call', 'result': 'dial'})
+    service.move(me, card['id'], 'online_interview', {})
+    service.interview_result(me, card['id'], {'result': 'Идёт в продажи'})
+    again = service.move(me, card['id'], 'invited_training', trainee(portal['group_id'], 'Рахимов Аслан'))
+    assert again['employee_user_id'] == account_id
+    assert (user(portal, account_id)['department_id'], user(portal, account_id)['status']) == (367, 'working')
+    # Перенос обучения в другую группу — тем же правилом: у карточки вакансия есть, её не меняем.
+    service.reschedule(me, card['id'], {'group_id': szok, 'reason': 'plans'})
+    assert user(portal, account_id)['department_id'] == 367
+
+
+def test_broken_account_does_not_undo_the_vacancy(portal):
+    """Учётка не ответила — вакансия карточки всё равно сменилась, причина — строкой ленты."""
+    service = portal['service']
+    me, trainer = ctx_of(portal, REC1), ctx_of(portal, TRAINER)
+    with portal['db']._get_cursor() as cur:
+        support = queries.create_vacancy(cur, 'Оператор тех. поддержки', 1, False, LEAD_GRANT, datetime(2026, 10, 15, 12, 0))
+    card = ready_for_training(portal, REC1, '8 705 555 91 04')
+    card = service.move(me, card['id'], 'invited_training', trainee(portal['group_id'], 'Омарова Алина'))
+
+    def broken(*_args):
+        raise RuntimeError('база занята')
+
+    portal['accounts'].move_department = broken
+    changed = service.change_vacancy(trainer, card['id'], {'vacancy_id': support})
+    assert changed['vacancy_id'] == support
+    assert account_notes(portal, card['id'])[-1] == 'Отдел учётки не сменился — поправьте его в «Учёте сотрудников»'
 
 
 def test_without_accounts_the_funnel_works_as_before(world):

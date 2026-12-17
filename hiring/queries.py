@@ -595,20 +595,24 @@ def group_trainees(cursor, group_id, seat_stages):
     """Стажёры журнала группы: кто занимает в ней место (seat_stages), и те, у кого в ней остались отметки, — отпавшие и
     перенесённые в другую группу (владелец 05.12.2026): их строки остаются в журнале. group_id и group_name — нынешняя
     группа карточки. Телефон и WhatsApp — для поиска в журнале (владелец 07.12.2026). Отметка аттестации и роль со статусом
-    прикреплённой учётки (10.12.2026: «Сдал / Не сдал» и «Удалить учётку» в журнале) — тем же запросом. По фамилии."""
+    прикреплённой учётки (10.12.2026: «Сдал / Не сдал» и «Удалить учётку» в журнале) — тем же запросом; вакансия и то,
+    выбрали ли её осознанно (17.12.2026, rules.TOUCH_VACANCY), — тоже. По фамилии."""
     cursor.execute("""
         SELECT c.id, c.candidate_no, c.full_name, c.stage, c.is_closed, c.close_reason_text, c.recruiter_id,
                c.training_date, c.training_started_at, c.group_id, g.name AS group_name, c.phone, c.whatsapp, c.vacancy_id,
+               v.name AS vacancy_name,
+               EXISTS (SELECT 1 FROM hiring_touches ct WHERE ct.card_id = c.id AND ct.result = %(vacancy_changed)s) AS vacancy_chosen,
                c.attestation, c.employee_user_id,
                lower(COALESCE(eu.role, '')) AS account_role, lower(COALESCE(eu.status, 'working')) AS account_status
           FROM hiring_cards c
           LEFT JOIN hiring_groups g ON g.id = c.group_id
+          LEFT JOIN hiring_vacancies v ON v.id = c.vacancy_id
           LEFT JOIN users eu ON eu.id = c.employee_user_id
          WHERE c.group_id IS NOT NULL
            AND c.id IN (SELECT seat.id FROM hiring_cards seat WHERE seat.group_id = %(group)s AND seat.stage = ANY(%(seats)s)
                         UNION SELECT a.card_id FROM hiring_attendance a WHERE a.group_id = %(group)s)
          ORDER BY c.is_closed, lower(c.full_name), c.id
-    """, {'group': int(group_id), 'seats': list(seat_stages)})
+    """, {'group': int(group_id), 'seats': list(seat_stages), 'vacancy_changed': rules.TOUCH_VACANCY})
     return _all(cursor)
 
 

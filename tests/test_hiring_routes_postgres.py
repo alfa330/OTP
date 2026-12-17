@@ -611,7 +611,8 @@ def test_group_journal_through_routes(client):
     opened = client.get(base + '/journal', headers=trainer)
     assert opened.status_code == 200
     journal = opened.get_json()['journal']
-    assert journal['today'] == iso(0) and journal['group'] == {'id': group_id, 'name': 'Учится', 'start_date': iso(-1), 'status': 'active'}
+    assert journal['today'] == iso(0) and journal['group'] == {'id': group_id, 'name': 'Учится', 'start_date': iso(-1), 'status': 'active',
+                                                               'vacancy_id': client.world['vacancy_id']}
     assert [(item['day'], item['start']) for item in journal['days']] == [(iso(-1), True)]
     assert [(row['card_id'], row['full_name'], row['stage'], row['markable'], row['marks']) for row in journal['rows']] == [
         (asel, 'Ахметова Асель', 'invited_training', True, {}), (baur, 'Беков Бауыржан', 'invited_training', True, {})]
@@ -1209,6 +1210,37 @@ def test_whatsapp_bridge_is_signed_and_buttons_are_lead_only(client, monkeypatch
     assert resent.status_code == 200 and resent.get_json() == {'stored': True}
     shown = client.get('/api/hiring/cards/%s/whatsapp' % card['id'], headers=lead).get_json()['messages']
     assert [m['media']['state'] for m in shown if m['wa_id'] == 'w4'] == ['stored']
+
+
+def test_trainee_vacancy_is_changed_by_the_trainer_of_the_group(client):
+    """Вакансия стажёра (владелец 17.12.2026): PUT /cards/<id>/vacancy — тренеру группы, закреплённому рекрутеру и
+    руководителю; чужому тренеру карточка открыта только для чтения. Журнал отдаёт вакансию строки и группы — по ним экран
+    видит, кто учится не по своей; мета говорит, что сервер это умеет."""
+    world = client.world
+    now = rules.now_almaty()
+    with world['db']._get_cursor() as cur:
+        cur.execute("INSERT INTO users (id, name, role, status, department_id) VALUES (21, 'Другой Тренер', 'trainer', 'working', 1)")
+        support = queries.create_vacancy(cur, 'Оператор тех. поддержки', 1, False, HR_HEAD, now)
+        group_id = queries.create_group(cur, 'ОАК 11:00', now.date(), TRAINER, None, world['vacancy_id'], HR_HEAD, now, capacity=5)
+        card_id = queries.insert_card(cur, {'kind': 'response', 'full_name': 'Касымов Тимур', 'phone': '+77055559101', 'vacancy_id': support,
+                                            'source_id': queries.source_by_code(cur, 'manual')['id'], 'received_at': now, 'stage': 'responses',
+                                            'created_at': now, 'updated_at': now})
+        queries.update_card(cur, card_id, stage='on_training', group_id=group_id, recruiter_id=REC1)
+    path, trainer = '/api/hiring/cards/%d/vacancy' % card_id, as_user(TRAINER)
+    assert client.get('/api/hiring', headers=trainer).get_json()['meta']['trainee_vacancy'] is True
+    journal = client.get('/api/hiring/groups/%d/journal' % group_id, headers=trainer).get_json()['journal']
+    assert journal['vacancy'] is True and journal['group']['vacancy_id'] == world['vacancy_id']
+    assert [(row['vacancy_id'], row['vacancy_name'], row['vacancy_chosen']) for row in journal['rows']] == [(support, 'Оператор тех. поддержки', False)]
+    assert client.put(path, json={'vacancy_id': world['vacancy_id']}, headers=as_user(21)).status_code == 403
+    assert client.put(path, json={'vacancy_id': world['vacancy_id']}, headers=as_user(STRANGER)).status_code == 403
+    assert client.put(path, json={}, headers=trainer).get_json()['code'] == 'HIRING_BAD_VACANCY'
+    changed = client.put(path, json={'vacancy_id': world['vacancy_id']}, headers=trainer)
+    assert changed.status_code == 200 and changed.get_json()['card']['vacancy_id'] == world['vacancy_id']
+    row = client.get('/api/hiring/groups/%d/journal' % group_id, headers=trainer).get_json()['journal']['rows'][0]
+    assert (row['vacancy_id'], row['vacancy_chosen']) == (world['vacancy_id'], True)
+    assert client.put(path, json={'vacancy_id': support}, headers=as_user(REC1)).status_code == 200
+    touches = client.get('/api/hiring/cards/%d' % card_id, headers=as_user(HR_HEAD)).get_json()['touches']
+    assert [t['result'] for t in touches if t['kind'] == 'system'] == ['vacancy_changed', 'vacancy_changed']
 
 
 def test_hh_bridge_is_signed_and_vacancies_are_lead_only(client, monkeypatch):

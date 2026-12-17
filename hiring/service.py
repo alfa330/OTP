@@ -2423,6 +2423,9 @@ class HiringService:
                 if vacancy_id and not queries.get_vacancy(cursor, vacancy_id):
                     raise HiringError('HIRING_BAD_VACANCY', 'Такой вакансии нет')
                 fields['vacancy_id'] = vacancy_id
+                if card['stage'] in rules.TRAINEE_STAGES and vacancy_id and vacancy_id != _int(card.get('vacancy_id')):
+                    # У стажёра смена вакансии — строка ленты и отдел учётки (владелец 17.12.2026), как у тренера.
+                    self._vacancy_note(cursor, ctx, card, queries.get_vacancy(cursor, vacancy_id), now)
             if 'referred_by' in payload:
                 fields['referred_by'] = _text(payload.get('referred_by'), 200)
             if 'comment' in payload:
@@ -2468,7 +2471,9 @@ class HiringService:
                 except accounts.AccountError as exc:
                     raise HiringError(exc.code, exc.message, 409)
             queries.update_card(cursor, card_id, **fields)
-            return queries.get_card(cursor, card_id)
+            edited = queries.get_card(cursor, card_id)
+        self._account_department_after(ctx, card, edited, now)
+        return edited
 
     def reschedule(self, ctx, card_id, payload):
         """Перенести дату приглашения (владелец 24.11.2026: «в колонках Приглашен в офис и Приглашен в обучение возможность
@@ -2549,7 +2554,9 @@ class HiringService:
             queries.add_touch(cursor, card_id, rules.TOUCH_SYSTEM, rules.TOUCH_RESCHEDULED,
                               rules.reschedule_text(card['stage'], before, after, reason or None, comment, groups=moved_groups),
                               ctx['user_id'], ctx['name'], now, meta=meta)
-            return queries.get_card(cursor, card_id)
+            moved = queries.get_card(cursor, card_id)
+        self._account_department_after(ctx, card, moved, now)
+        return moved
 
     @staticmethod
     def _card_source(cursor, card, raw):
@@ -2763,7 +2770,7 @@ class HiringService:
         for card_id, day, present in marks:
             by_card.setdefault(card_id, {})[day.isoformat()] = present
         return {
-            'group': {key: group[key] for key in ('id', 'name', 'start_date', 'status')},
+            'group': {key: group[key] for key in ('id', 'name', 'start_date', 'status', 'vacancy_id')},
             'today': today,
             # Сервер переводит стажёров между группами из журнала (07.12.2026): страница без этой отметки кнопки не рисует.
             'transfer': True,
@@ -2775,6 +2782,8 @@ class HiringService:
             'attestation': True,
             # «Удалить учётку» стажёра в строке (10.12.2026) — тренер группы и руководитель.
             'account_delete': True,
+            # «Сменить вакансию» в строке (17.12.2026) — и вакансия группы: кто учится не по своей, виден сразу.
+            'vacancy': True,
             'days': [{'day': day, 'start': day == group['start_date'],
                       'present': sum(1 for _c, at, present in marks if at == day and present),
                       'absent': sum(1 for _c, at, present in marks if at == day and not present)} for day in days],
@@ -2786,7 +2795,8 @@ class HiringService:
                       'markable': card['stage'] in rules.SEAT_STAGES and card['group_id'] == group['id'],
                       'moved_to': card['group_name'] if card['group_id'] != group['id'] else None,
                       'marks': by_card.get(card['id'], {}),
-                      'vacancy_id': card.get('vacancy_id'),
+                      'vacancy_id': card.get('vacancy_id'), 'vacancy_name': card.get('vacancy_name'),
+                      'vacancy_chosen': bool(card.get('vacancy_chosen')),
                       # Аттестацию отмечают в группе, где стажёр сейчас, и только вышедшему на обучение.
                       'attestation': card.get('attestation'),
                       'attestable': card['stage'] in rules.ATTESTATION_STAGES and card['group_id'] == group['id'],
@@ -2943,6 +2953,54 @@ class HiringService:
                               ctx['user_id'], ctx['name'], now, meta={'from': before, 'to': name})
             return queries.get_card(cursor, card_id)
 
+    def change_vacancy(self, ctx, card_id, payload):
+        """Вакансия стажёра — и тренеру его группы (владелец 17.12.2026: «бывают моменты когда стажер пришел по вакансии тех
+        поддержки но ушел в отдел продаж, тренеру нужно добавить возможность поменять вакансию на отдел в который стажер
+        устроился»). Меняют тренер группы карточки, закреплённый рекрутер и руководитель — приглашённому на обучение,
+        учащемуся и вышедшему на линию, на действующую вакансию. Учётка, которую СВ ещё не оформил, идёт в отдел вакансии;
+        группа обучения остаётся. Возвращает карточку."""
+        vacancy_id = _int((payload or {}).get('vacancy_id'))
+        now = self._now()
+        with self._cursor() as cursor:
+            card = self._load_visible(cursor, ctx, card_id, lock=True)
+            kinds = rules.actor_kinds(self._caps(ctx), card, ctx['user_id'], ctx.get('trainer_group_ids') or ())
+            if not kinds & {'owner', 'lead', 'trainer'}:
+                raise _forbidden('Вакансию стажёра меняют тренер его группы, закреплённый рекрутер и руководитель')
+            if card['stage'] not in rules.VACANCY_STAGES or card['is_closed']:
+                raise HiringError('HIRING_NOT_TRAINEE', 'Вакансию здесь меняют стажёрам — с приглашения на обучение до «Отработал 7 дней»',
+                                  409)
+            vacancy = queries.get_vacancy(cursor, vacancy_id or 0)
+            if not vacancy or not vacancy['is_active']:
+                raise HiringError('HIRING_BAD_VACANCY', 'Выберите вакансию из списка')
+            if vacancy['id'] == _int(card.get('vacancy_id')):
+                return card
+            queries.update_card(cursor, card_id, vacancy_id=vacancy['id'], updated_at=now)
+            self._vacancy_note(cursor, ctx, card, vacancy, now)
+            changed = queries.get_card(cursor, card_id)
+        self._account_department_after(ctx, card, changed, now)
+        return changed
+
+    @staticmethod
+    def _vacancy_note(cursor, ctx, card, vacancy, now):
+        """Строка ленты о смене вакансии стажёра: с какой на какую и чей это отдел."""
+        department = next((row['name'] for row in queries.departments(cursor) if row['id'] == vacancy.get('department_id')), None)
+        queries.add_touch(cursor, card['id'], rules.TOUCH_SYSTEM, rules.TOUCH_VACANCY,
+                          rules.vacancy_changed_text(card.get('vacancy_name'), vacancy['name'], department),
+                          ctx['user_id'], ctx['name'], now, meta={'from': card.get('vacancy_id'), 'to': vacancy['id']})
+
+    def _account_department_after(self, ctx, before, after, now):
+        """Отдел карточки сменился вместе с вакансией — учётка стажёра идёт следом (accounts.move_department). После
+        записанной правки: сбой учётки её не отменяет, причина остаётся строкой ленты."""
+        if self._accounts is None or not after.get('employee_user_id') or after['stage'] not in rules.TRAINEE_STAGES:
+            return
+        if not after.get('department_id') or after['department_id'] == before.get('department_id'):
+            return
+        try:
+            self._accounts.move_department(after['employee_user_id'], after['department_id'], ctx['user_id'])
+        except Exception:  # noqa: BLE001
+            log.exception('hiring: отдел учётки карточки %s за вакансией не сменился', after['id'])
+            self._account_note(after['id'], ctx, 'Отдел учётки не сменился — поправьте его в «Учёте сотрудников»', now)
+
     def journal_search(self, ctx, group_id, query):
         """Поиск стажёра из журнала группы — по другим группам (владелец 07.12.2026: «если стажера поиск нашел в другой
         группе то будет кнопка перевести его в эту»): кто приглашён на обучение или учится в другой группе и подходит под
@@ -2999,7 +3057,10 @@ class HiringService:
                               rules.group_moved_text(source['name'] if source else None, target['name'], marks),
                               ctx['user_id'], ctx['name'], now,
                               meta={'group_from': from_id, 'group_to': target['id'], 'marks': marks})
-            return self._journal(cursor, journal_group, now.date(), ctx)
+            moved = queries.get_card(cursor, card['id'])
+            journal = self._journal(cursor, journal_group, now.date(), ctx)
+        self._account_department_after(ctx, card, moved, now)
+        return journal
 
     @staticmethod
     def _check_mark_day(day, journal, now):

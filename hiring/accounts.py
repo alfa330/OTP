@@ -10,7 +10,9 @@
   (hiring_cards.employee_user_id);
 - отказ, отсев и возврат карточки в пул закрывают вход, повторное приглашение открывает его снова;
 - «Вышел на линию» переводит её в операторскую — учётка та же, поэтому смены на линии («Отработал 7 / 10 дней»)
-  считаются по ней, без поиска сотрудника по телефону.
+  считаются по ней, без поиска сотрудника по телефону;
+- группу, супервайзера, направление и SIP ей даёт СВ — в «Учёте сотрудников», «Добавить оператора» → выбрать стажёра
+  (владелец 17.12.2026, employees/trainees.py). Пока он этого не сделал, отдел учётки — отдел вакансии карточки.
 
 Здесь — работа с учётками портала поверх Database монолита (db.create_user, db.update_user, …): воронка сама таблицу
 users не заполняет. Телефон стажёрской учётке не ставится — до выхода на линию человек не сотрудник, и правило приёма
@@ -170,6 +172,8 @@ class TraineeAccounts:
         if current is None:
             return dict(self._create(full_name, birth_date, department_id, hire_date), adopted=False)
         self.sync(current['id'], full_name=full_name, birth_date=birth_date, by=by)
+        # Пригласили снова, а вакансия уже другая — учётка идёт в отдел нынешней.
+        self.move_department(current['id'], department_id, by)
         reopened = current['status'] in CLOSED_STATUSES
         if reopened:
             self._db.update_user(current['id'], 'status', STATUS_WORKING, changed_by=by)
@@ -202,6 +206,31 @@ class TraineeAccounts:
                 raise
         if birth_date and _iso(current['birth_date']) != _iso(birth_date):
             self._db.update_user(current['id'], 'birth_date', _iso(birth_date), changed_by=by)
+        return True
+
+    def move_department(self, user_id, department_id, by):
+        """Отдел учётки — отдел вакансии карточки (владелец 17.12.2026: «поменять вакансию на отдел в который стажер
+        устроился»): СВ этого отдела находит стажёра, когда заводит оператора, а сам стажёр — разделы своего отдела.
+        Только пока учётку не оформили: стажёрская, или операторская, которой СВ ещё не дал ни группы, ни супервайзера.
+        Сотрудника между отделами переводят в «Учёте сотрудников». True — отдел сменился."""
+        if not user_id or not department_id:
+            return False
+        with self._db._get_cursor() as cursor:
+            cursor.execute("""
+                SELECT lower(COALESCE(u.role, '')), u.department_id,
+                       u.supervisor_id IS NOT NULL
+                       OR EXISTS (SELECT 1 FROM group_operator_memberships m WHERE m.operator_id = u.id)
+                  FROM users u WHERE u.id = %s
+            """, (int(user_id),))
+            row = cursor.fetchone()
+        if not row:
+            return False
+        role, current, settled = row
+        if role not in (ROLE_TRAINEE, ROLE_OPERATOR) or (role == ROLE_OPERATOR and settled):
+            return False
+        if current is not None and int(current) == int(department_id):
+            return False
+        self._db.update_user(int(user_id), 'department_id', int(department_id), changed_by=by)
         return True
 
     def close(self, user_id, by):

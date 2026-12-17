@@ -21,6 +21,7 @@ import {
     journalRowNote, markLabel, markOf, withMark, JOURNAL_PHONE_MIN_DIGITS, journalPhonesReady, journalRowMatches, journalSearch,
     TRANSFER_STAGES, canTransferRow, journalTransferReady, TRAINEE_STAGES, canRenameRow, traineeRenameReady, JOURNAL_SEARCH_MIN_CHARS, journalElsewhereLine, journalSearchElsewhere,
     ACCOUNT_STATE_LABELS, accountLine, credentialsText,
+    canChangeVacancyRow, journalVacancyNote, traineeVacancyReady, vacancyChoices,
     cardsCount, hhClearedText, hhIcoreOptions, hhIcoreValue, hhSettingsBody, hhVacancyMeta, hhVacancyState, hhWithChange,
     hhHiddenNote, hhBaseBridgeNotice,
     hhMoney, hhPeriod, hhResumeSummary, hhSpan,
@@ -696,6 +697,36 @@ test('hh.kz vacancies: responses flow only when the vacancy is on and an iCORE v
     assert.equal(hhClearedText({ removed: 3, kept: 2 }),
         'Убрано из «Откликов»: 3 карточки. Осталось 2: с ними уже работали, или кандидат откликался ещё куда-то');
     assert.equal(hhClearedText({ removed: 0, kept: 0 }), 'Убирать нечего');
+});
+
+test('trainee vacancy: the trainer sees who learns not by their own vacancy and can change it', () => {
+    // Владелец 17.12.2026: «стажер пришел по вакансии тех поддержки но ушел в отдел продаж, тренеру нужно добавить
+    // возможность поменять вакансию на отдел в который стажер устроился».
+    const journal = { vacancy: true, group: { id: 1, vacancy_id: 2 } };
+    const row = { card_id: 7, stage: 'on_training', vacancy_id: 1, vacancy_name: 'Оператор тех. поддержки', vacancy_chosen: false };
+    assert.equal(canChangeVacancyRow(row, journal), true);
+    for (const stage of ['invited_training', 'on_line']) assert.equal(canChangeVacancyRow({ ...row, stage }, journal), true, stage);
+    for (const stage of ['hired', 'dropped', 'refused', 'in_work']) assert.equal(canChangeVacancyRow({ ...row, stage }, journal), false, stage);
+    assert.equal(canChangeVacancyRow({ ...row, moved_to: 'ОАК 15:00' }, journal), false);
+    assert.equal(canChangeVacancyRow(row, { group: journal.group }), false);              // прежний сервер ручки не знает
+    assert.deepEqual(journalVacancyNote(row, journal), { text: 'вакансия — Оператор тех. поддержки', chosen: false });
+    assert.deepEqual(journalVacancyNote({ ...row, vacancy_chosen: true }, journal), { text: 'вакансия — Оператор тех. поддержки', chosen: true });
+    assert.equal(journalVacancyNote({ ...row, vacancy_id: 2 }, journal), null);             // учится по своей
+    assert.equal(journalVacancyNote(row, { vacancy: true, group: { id: 1, vacancy_id: null } }), null);
+    assert.equal(journalVacancyNote({ ...row, stage: 'dropped' }, journal), null);
+    assert.equal(traineeVacancyReady({ meta: { trainee_vacancy: true } }), true);
+    assert.equal(traineeVacancyReady({ meta: {} }), false);
+    assert.equal(SYSTEM_TOUCH_LABELS.vacancy_changed, 'Вакансия');
+
+    const vacancies = [{ id: 1, name: 'Оператор тех. поддержки', department_name: 'СЗоВ', is_active: true },
+        { id: 2, name: 'Отдел активации клиентов', department_name: 'Отдел продаж', is_active: true },
+        { id: 3, name: 'Менеджер', department_name: null, is_active: true }, { id: 4, name: 'Закрытая', is_active: false }];
+    // Вакансия группы — первой, нынешняя отмечена; выключенной нет.
+    assert.deepEqual(vacancyChoices(vacancies, 1, 2).map((item) => [item.value, item.here, item.byGroup, item.note]), [
+        ['2', false, true, 'Отдел продаж · по ней учится группа'], ['1', true, false, 'СЗоВ · сейчас'], ['3', false, false, '']]);
+    assert.deepEqual(vacancyChoices(vacancies, 2, 2).map((item) => [item.value, item.here, item.byGroup]),
+        [['1', false, false], ['2', true, false], ['3', false, false]]);
+    assert.deepEqual(vacancyChoices(null), []);
 });
 
 test('hh integration: how many open vacancies the bridge does not see (мост hh/1.8.0)', () => {

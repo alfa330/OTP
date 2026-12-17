@@ -328,7 +328,7 @@ class StageTests(unittest.TestCase):
         # Цепочка кнопок (схема владельца 04.12.2026): у отметок статуса связи, «Пришел», «Не пришел», итога и «Думает»
         # после собеседования (07.12.2026) в ленте — свои подписи; коды — те же, что пишет сервер.
         labelled = set(re.findall(r'(\w+): \'', block))
-        self.assertEqual(labelled, {rules.TOUCH_RESCHEDULED, *rules.TOUCH_MARKS.values(), rules.TOUCH_CAME,
+        self.assertEqual(labelled, {rules.TOUCH_RESCHEDULED, rules.TOUCH_VACANCY, *rules.TOUCH_MARKS.values(), rules.TOUCH_CAME,
                                     rules.TOUCH_CAME_UNDONE, rules.TOUCH_NO_SHOW, rules.TOUCH_RESULT, rules.TOUCH_ACCOUNT,
                                     rules.TOUCH_THINKING, rules.TOUCH_THINKING_UNDONE, rules.TOUCH_GROUP_MOVED,
                                     rules.TOUCH_RENAMED, rules.TOUCH_ATTESTATION})
@@ -405,6 +405,26 @@ class GroupsAndBoardInterfaceTests(unittest.TestCase):
                       self.hh_integration)
         self.assertIn("save(v, { on: true, vacancy_id: v.vacancy_id || null, auto_responses: value === 'on' });", self.hh_integration)
         self.assertIn('<IosHint text={HH_AUTO_RESPONSES_HINT} label="Что такое автоотклик" />', self.hh_integration)
+
+    def test_trainee_vacancy_wiring(self):
+        """Владелец 17.12.2026: тренер меняет вакансию стажёра — в журнале группы и в карточке, одной ручкой; этапы и код
+        строки ленты — одни с сервером."""
+        ui = ROOT / 'src' / 'components' / 'hiring'
+        journal = (ui / 'GroupJournal.jsx').read_text(encoding='utf-8')
+        routes = (ROOT / 'hiring' / 'routes.py').read_text(encoding='utf-8')
+        self.assertIn("export const VACANCY_STAGES = [%s];" % ', '.join("'%s'" % stage for stage in rules.VACANCY_STAGES), self.meta)
+        self.assertIn("%s: 'Вакансия'," % rules.TOUCH_VACANCY, self.meta)
+        self.assertIn("canChangeVacancyRow(row, journal) && { key: 'vacancy', label: 'Сменить вакансию', onSelect: () => setRehiring(row) },", journal)
+        self.assertIn('await api.put(`/cards/${row.card_id}/vacancy`, { vacancy_id: vacancyId });', journal)
+        self.assertIn('await api.put(`/cards/${card.id}/vacancy`, { vacancy_id: vacancyId });', self.sheet)
+        self.assertIn("(isOwnerOrLead || actor.includes('trainer'));", self.sheet)
+        self.assertIn("@hiring_route('/cards/<int:card_id>/vacancy', methods=('PUT',))", routes)
+        self.assertIn("'trainee_vacancy': True,", routes)
+
+    def test_vacancy_changed_text(self):
+        self.assertEqual(rules.vacancy_changed_text('Тех. поддержка', 'Продажи', 'Отдел продаж'),
+                         'Вакансия: «Тех. поддержка» → «Продажи», отдел — «Отдел продаж»')
+        self.assertEqual(rules.vacancy_changed_text(None, 'Продажи'), 'Вакансия: не указана → «Продажи»')
 
     def test_hh_vacancy_waits_for_choice_and_pool_is_cleared_with_confirmation(self):
         """Владелец 17.12.2026: новая вакансия hh — «только после включения и выбора вакансии»: у включённой без вакансии
@@ -1607,12 +1627,14 @@ class HHTests(unittest.TestCase):
         self.assertEqual([(v['active'], v['configured'], v['pool'], v['previous']) for v in view['vacancies']],
                          [(False, False, 0, None), (False, True, 638, None), (False, True, 0, None), (False, True, 0, None)])
         linked = {'settings': {'vacancies': {'3': {'on': True, 'vacancy_id': 7, 'since': '2026-11-23T12:30:00'},
-                                             '4': {'on': True, 'since': '2026-11-23T12:30:00'}, '2': {'on': False}}},
+                                             '4': {'on': True, 'vacancy_id': 7, 'since': '2026-11-23T12:30:00'}, '2': {'on': False},
+                                             '1': {'on': True, 'since': '2026-11-23T12:30:00'}}},
                   'cursor': row['cursor']}
-        shown = {v['id']: v for v in hh.view(linked, now, nl_links={'4': {'id': 5, 'title': 'Юрист'},
+        shown = {v['id']: v for v in hh.view(linked, now, nl_links={'1': {'id': 4, 'title': 'Оператор'}, '4': {'id': 5, 'title': 'Юрист'},
                                                                     '2': {'id': 6, 'title': 'Маркетолог'}})['vacancies']}
+        # Закреплённая за нелинейной идёт и без вакансии iCORE, а о прежних откликах там свой вопрос.
         self.assertEqual({key: (v['active'], v['previous']) for key, v in shown.items()},
-                         {'1': (False, None), '2': (False, None), '3': (True, 'offer'), '4': (True, None)})   # у нелинейной свой вопрос
+                         {'1': (True, None), '2': (False, None), '3': (True, 'offer'), '4': (True, None)})
         self.assertTrue(hh.view(row, datetime(2026, 11, 23, 13, 30))['silent'])
         self.assertEqual(hh.view(None, now)['vacancies'], [])
 

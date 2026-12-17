@@ -19,11 +19,11 @@ import {
     joinDateTime, longTime, markGroupFull, maskBirthDate, openICorePhoneCall, otherDirection, poolReturnWhy, reasonKindFor, rescheduleBody,
     rescheduleGroupReady, rescheduleKind, rescheduleLabel, rescheduleProblem,
     shortTime, sourceChoices, sourceTone, splitDateTime, thinkingAfterInterview, todayIso, traineeName, traineeProblem, traineeRenameReady,
-    traineeStepReady, trainingDay, TRAINEE_STAGES,
+    traineeStepReady, traineeVacancyReady, trainingDay, TRAINEE_STAGES, VACANCY_STAGES,
 } from './hiringMeta';
 import {
     ConfirmDialog, DATE_TRIGGER, FIELD, ICON_BTN, Label, Loading, Pill, ReasonDialog, SourcePill, TIME_INPUT, TOOLBAR_BTN,
-    TOOLBAR_BTN_PRIMARY, TraineeNameDialog,
+    TOOLBAR_BTN_PRIMARY, TraineeNameDialog, TraineeVacancyDialog,
 } from './hiringUi';
 import { HhResume } from './HhResume';
 import { WhatsAppThread } from './WhatsAppPanel';
@@ -1096,8 +1096,9 @@ const CardSheet = ({
     const [move, setMove] = useState(null);
     const [rescheduling, setRescheduling] = useState(false);
     const [editing, setEditing] = useState(false);
-    // Тренер меняет ФИО стажёра своей группы (владелец 07.12.2026).
+    // Тренер меняет ФИО стажёра своей группы (владелец 07.12.2026) и его вакансию (17.12.2026).
     const [renaming, setRenaming] = useState(false);
+    const [rehiring, setRehiring] = useState(false);
     const [reassigning, setReassigning] = useState(false);
     const [cancelling, setCancelling] = useState(false);
     const [comment, setComment] = useState('');
@@ -1130,6 +1131,7 @@ const CardSheet = ({
         setRescheduling(false);
         setComment('');
         setEditing(false);
+        setRehiring(false);
         setReassigning(false);
         setCancelling(false);
         setActiveCallId(null);
@@ -1155,6 +1157,19 @@ const CardSheet = ({
             changed();
         } catch (requestError) {
             toast(errorOf(requestError, 'ФИО не сохранено'), 'error');
+            throw requestError;
+        }
+    };
+    // Вакансия стажёра — прямо у строки «Вакансия»: тренеру группы, закреплённому рекрутеру и руководителю.
+    const vacancyEditable = Boolean(card) && traineeVacancyReady(boot) && VACANCY_STAGES.includes(card.stage) && !card.is_closed
+        && (isOwnerOrLead || actor.includes('trainer'));
+    const changeVacancy = async (vacancyId) => {
+        try {
+            await api.put(`/cards/${card.id}/vacancy`, { vacancy_id: vacancyId });
+            toast('Вакансия изменена', 'success');
+            changed();
+        } catch (requestError) {
+            toast(errorOf(requestError, 'Вакансия не изменена'), 'error');
             throw requestError;
         }
     };
@@ -1510,7 +1525,12 @@ const CardSheet = ({
                                             </InfoRow>
                                         ))}
                                         <InfoRow label="Город">{card.city}</InfoRow>
-                                        <InfoRow label="Вакансия">{card.vacancy_name || card.vacancy_text}</InfoRow>
+                                        <InfoRow label="Вакансия">
+                                            {card.vacancy_name || card.vacancy_text || '—'}
+                                            {vacancyEditable && (
+                                                <button type="button" onClick={() => setRehiring(true)} className="ml-2 text-blue-700 hover:underline">Сменить</button>
+                                            )}
+                                        </InfoRow>
                                         <InfoRow label="Тип">{card.kind === 'contact' ? 'Контакт' : 'Отклик'}</InfoRow>
                                         {/* Источник — плашкой над вкладками (там же его меняют); здесь — только файл базы контакта. */}
                                         {card.batch_file && <InfoRow label="Файл базы">{card.batch_file}</InfoRow>}
@@ -1700,6 +1720,12 @@ const CardSheet = ({
             {card && <EditDialog open={editing} onClose={() => setEditing(false)} api={api} toast={toast} card={card} boot={boot} onDone={changed} />}
             {card && trainerRenames && (
                 <TraineeNameDialog open={renaming} onClose={() => setRenaming(false)} initial={card.full_name || ''} onSubmit={renameTrainee} />
+            )}
+            {card && vacancyEditable && (
+                <TraineeVacancyDialog open={rehiring} onClose={() => setRehiring(false)} name={card.full_name || ''}
+                                      vacancies={boot.dictionaries?.vacancies} current={card.vacancy_id || null}
+                                      groupVacancy={(boot.dictionaries?.groups || []).find((g) => g.id === card.group_id)?.vacancy_id || null}
+                                      onSubmit={changeVacancy} />
             )}
             {card && <ReassignDialog open={reassigning} onClose={() => setReassigning(false)} api={api} toast={toast} card={card} boot={boot} onDone={changed} />}
             {card && (

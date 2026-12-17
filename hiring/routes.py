@@ -66,6 +66,7 @@ Blueprint собирается фабрикой и получает зависи
     GET    /groups/<id>/journal/search?q=    поиск стажёра из журнала по другим группам (ФИО, телефон, № кандидата)
     PUT    /groups/<id>/attestation          аттестация стажёра «Сдал / Не сдал» или снять (тренер группы и руководитель)
     PUT    /cards/<id>/name                  ФИО стажёра: тренер его группы, закреплённый рекрутер, руководитель
+    PUT    /cards/<id>/vacancy               вакансия стажёра — они же; отдел стажёрской учётки идёт за вакансией
     POST   /cards/<id>/account/delete        удалить (деактивировать) стажёрскую учётку: тренер группы и руководитель
     GET    /whatsapp, POST /whatsapp/command номер WhatsApp найма: состояние, QR, «Подключить / Возобновить / Отвязать»
     PUT    /whatsapp/settings                кто отвечает с телефона (его первый ответ берёт карточку в работу)
@@ -381,6 +382,8 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
                     'birth_date_optional': True,
                     # ФИО стажёра меняет и тренер его группы (07.12.2026): в карточке у тренера — «Изменить ФИО».
                     'trainee_rename': True,
+                    # Вакансию стажёра меняет и тренер его группы (17.12.2026): в карточке — «Сменить» у вакансии.
+                    'trainee_vacancy': True,
                     # «Перенести обучение» переводит и в другую группу (владелец 05.12.2026): портал без этой отметки
                     # переносит только дату в прежней группе, как раньше.
                     'reschedule_group': True,
@@ -1204,6 +1207,11 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
     @hiring_route('/cards/<int:card_id>/name', methods=('PUT',))
     def hiring_card_name(card_id, ctx):
         return jsonify({'card': public_card(service.rename_trainee(ctx, card_id, _body()), ctx)})
+
+    # Вакансия стажёра — и тренеру его группы (17.12.2026): {vacancy_id}; отдел учётки идёт за ней.
+    @hiring_route('/cards/<int:card_id>/vacancy', methods=('PUT',))
+    def hiring_card_vacancy(card_id, ctx):
+        return jsonify({'card': public_card(service.change_vacancy(ctx, card_id, _body()), ctx)})
 
     # Поиск стажёра из журнала — по другим группам (07.12.2026): ?q= ФИО, телефон или № кандидата.
     @hiring_route('/groups/<int:group_id>/journal/search')
