@@ -2262,23 +2262,75 @@ class ReportsMixin:
             build_generic_sheet('calls', 'Звонки', 'calls', is_hour=False, extra_cols=[('КВЗ', kvz_fn)])
 
         def build_efficiency_sheet():
-            def otn_fn(op, totals):
+            """Эффективность в процентах, как в «Учёте часов» на экране.
+
+            День — доля эффективности от рабочего времени этого дня (0–100 %);
+            без рабочего времени — пусто, как прочерк на экране. «Итого (%)» —
+            эффективность месяца от рабочего времени месяца, «Итого (ч)» —
+            сами часы эффективности. Дни в другой группе — «др.» и в итог не идут.
+            В ячейке доля (0,85) с форматом процента: Excel считает её числом.
+            """
+            ws = wb.create_sheet(title='Эффективность')
+            headers = ["Оператор"]
+            if include_supervisor:
+                headers.append("Супервайзер")
+            headers += ["Ставка", "Норма часов (ч)"] + [f"{d:02d}.{mon:02d}" for d in days] + ["Итого (%)", "Итого (ч)"]
+            _make_header(ws, headers)
+
+            rate_col = 2 + (1 if include_supervisor else 0)
+            norm_col = rate_col + 1
+            day_start_col = norm_col + 1
+            total_pct_col = day_start_col + len(days)
+
+            def _hours(value):
+                try:
+                    return float(value or 0)
+                except (TypeError, ValueError):
+                    return 0.0
+
+            def _share(eff, work):
+                return max(0.0, min(1.0, eff / work))
+
+            row = 2
+            for op in operators:
+                daily = op.get('daily') or {}
+                set_cell(ws, row, 1, op.get('name') or f"op_{op.get('operator_id')}", align_center=False)
+                if include_supervisor:
+                    set_cell(ws, row, 2, op.get('supervisor_name') or "", align_center=False)
+                set_cell(ws, row, rate_col, float(op.get('rate') or 0), align_center=False)
+                set_cell(ws, row, norm_col, _op_norm(op), align_center=False)
+
                 seg = _op_seg(op)
                 sum_work = 0.0
-                sum_eff = totals.get('efficiency', 0.0)
-                for _dk, dnum in (op.get('daily', {}) or {}).items():
-                    if seg is not None:
-                        try:
-                            if not _seg_has_day(seg, int(_dk)):
-                                continue
-                        except Exception:
-                            pass
-                    sum_work += float(dnum.get('work_time') or 0.0)
-                if sum_work and sum_work != 0:
-                    return (sum_eff / sum_work) * 100
-                return None
+                sum_eff = 0.0
+                for c_idx, day in enumerate(days, start=day_start_col):
+                    if seg is not None and not _seg_has_day(seg, day):
+                        set_cell(ws, row, c_idx, "др.", fill=FILL_FOREIGN)
+                        continue
+                    d = daily.get(str(day))
+                    d = d if isinstance(d, dict) else {}
+                    work = _hours(d.get('work_time'))
+                    eff = _hours(d.get('efficiency'))
+                    sum_work += work
+                    sum_eff += eff
+                    if work <= 0:
+                        set_cell(ws, row, c_idx, "")
+                        continue
+                    share = _share(eff, work)
+                    cell = set_cell(ws, row, c_idx, share, fill=FILL_POS if share > 0 else None)
+                    cell.number_format = '0%'
 
-            build_generic_sheet('efficiency', 'Эффективность', 'efficiency', is_hour=True, extra_cols=[('Отн.', otn_fn)])
+                if sum_work > 0:
+                    cell = set_cell(ws, row, total_pct_col, _share(sum_eff, sum_work))
+                    cell.number_format = '0.0%'
+                else:
+                    set_cell(ws, row, total_pct_col, "")
+                set_cell(ws, row, total_pct_col + 1, fmt_total_value('efficiency', sum_eff))
+                row += 1
+
+            ws.column_dimensions['A'].width = 24
+            for i in range(2, len(headers) + 1):
+                ws.column_dimensions[ws.cell(1, i).column_letter].width = 12
 
         def build_fines_sheet():
             ws_f = wb.create_sheet(title='Штрафы'[:31])

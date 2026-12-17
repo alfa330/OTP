@@ -441,6 +441,67 @@ class MonthlyHoursExcelReportTests(unittest.TestCase):
             self.assertEqual(sheet.cell(row, headers["Итого"]).value, 0)
             self.assertTrue(sheet.cell(row, headers["Итого"]).border.left.style)
 
+    def test_efficiency_sheet_is_in_percent_of_work_time(self):
+        """Владелец 17.12: «в выгрузке эффективность нужно перевести в проценты».
+
+        Как на экране «Учёта часов»: день — доля эффективности от рабочего
+        времени дня (не больше 100 %), без рабочего времени — пусто.
+        """
+        operator = _operator(
+            401,
+            "Оператор",
+            daily={
+                "1": {"work_time": 8.0, "efficiency": 6.0},
+                "2": {"work_time": 0, "efficiency": 1.0},
+                "3": {"work_time": 4.0, "efficiency": 0},
+                "4": {"work_time": 2.0, "efficiency": 3.0},
+            },
+        )
+        sheet = self._workbook([operator])["Эффективность"]
+        headers = _headers(sheet, 1)
+        self.assertNotIn("Отн.", headers)
+
+        day1 = sheet.cell(2, headers["01.02"])
+        self.assertEqual(day1.value, 0.75)
+        self.assertEqual(day1.number_format, "0%")
+        self.assertEqual(sheet.cell(2, headers["02.02"]).value, None)
+        self.assertEqual(sheet.cell(2, headers["03.02"]).value, 0)
+        self.assertEqual(sheet.cell(2, headers["03.02"]).number_format, "0%")
+        self.assertEqual(sheet.cell(2, headers["04.02"]).value, 1)
+        self.assertEqual(sheet.cell(2, headers["05.02"]).value, None)
+
+        total = sheet.cell(2, headers["Итого (%)"])
+        self.assertAlmostEqual(total.value, 10.0 / 14.0)
+        self.assertEqual(total.number_format, "0.0%")
+        self.assertEqual(sheet.cell(2, headers["Итого (ч)"]).value, 10)
+
+    def test_efficiency_percent_skips_days_in_another_group(self):
+        operator = _operator(
+            402,
+            "Переведённый",
+            daily={
+                "1": {"work_time": 8.0, "efficiency": 4.0},
+                "2": {"work_time": 8.0, "efficiency": 8.0},
+            },
+            group_segments=[
+                {"group_id": 10, "start_day": 1, "end_day": 1},
+                {"group_id": 20, "start_day": 2, "end_day": 28},
+            ],
+        )
+        sheet = self._workbook([operator], report_group_id=10)["Эффективность"]
+        headers = _headers(sheet, 1)
+        self.assertEqual(sheet.cell(2, headers["02.02"]).value, "др.")
+        self.assertEqual(sheet.cell(2, headers["Итого (%)"]).value, 0.5)
+        self.assertEqual(sheet.cell(2, headers["Итого (ч)"]).value, 4)
+
+    def test_efficiency_without_work_time_leaves_month_percent_empty(self):
+        operator = _operator(403, "Без работы")
+        sheet = self._workbook([operator], include_supervisor=True)["Эффективность"]
+        headers = _headers(sheet, 1)
+        self.assertEqual(headers["Супервайзер"], 2)
+        self.assertEqual(sheet.cell(2, headers["Итого (%)"]).value, None)
+        self.assertEqual(sheet.cell(2, headers["Итого (ч)"]).value, 0)
+
 
 class _FakeDatabaseWithDismissalDates(_FakeDatabase):
     """Строки без ключа dismissal_date (старый ответ): дату ищем формулой экрана в БД."""
