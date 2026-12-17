@@ -44,6 +44,7 @@ import re
 from . import directory
 from . import offices as wiki_offices
 from . import parks as wiki_parks
+from . import promotions as wiki_promotions
 from . import registration
 from .ai import currency
 from .ai.answer import FOLLOWUP_TURNS
@@ -512,8 +513,12 @@ def card_text(park, *, offices=(), phones=None, promotions=(), on_date=None):
         period = _period(promo)
         if period:
             line += ', %s' % period
-        if promo.get('description'):
-            line += ': %s' % ' '.join(str(promo['description']).split()).rstrip('.')
+        # Условие и награда — полями справочника (wiki/promotions.py), «Важно» — следом.
+        said = [wiki_promotions.summary(promo),
+                ' '.join(str(promo.get('description') or '').split()).rstrip('.')]
+        said = [part for part in said if part]
+        if said:
+            line += ': %s' % '. '.join(said)
         lines.append(line + '.')
     description = _lines(park.get('description'))
     if description:
@@ -664,18 +669,18 @@ def build_ai_rows(analysis, catalog, *, space_id, answered=(), on_date=None, par
 # Вход из роутов
 # ─────────────────────────────────────────────────────────────────────────────
 
-def load_details(cursor, park_ids, *, space_id):
+def load_details(cursor, park_ids, *, space_id, promotions=True):
     """Офисы, номера и действующие акции парков — через читающие функции под стражей."""
     return {
         'offices': wiki_offices.offices_by_park(cursor, park_ids, space_id=space_id),
         'phones': wiki_offices.phones_by_park(cursor, park_ids, space_id=space_id),
         'promotions': [promo for promo in wiki_parks.list_promotions(cursor, space_id=space_id)
-                       if promo.get('is_running')],
+                       if promo.get('is_running')] if promotions else [],
     }
 
 
 def ai_rows(cursor, ctx, question, *, space_id, search_query=None, answered=(), history=None,
-            park=None):
+            park=None, promotions=True):
     """Фрагменты «Парков» к вопросу помощника — или [].
 
     Сначала только список парков (узнать парк в вопросе), офисы, номера и акции —
@@ -683,7 +688,9 @@ def ai_rows(cursor, ctx, question, *, space_id, search_query=None, answered=(), 
     history — прошлые реплики разговора, для продолжений (analyze).
     park — {'id', 'name'} парка, известного заранее: ручка знаний для
     партнёрского ИИ получает только его карточку и только когда о парке
-    спросили (pinned_plan). Парка нет среди действующих — карточки нет."""
+    спросили (pinned_plan). Парка нет среди действующих — карточки нет.
+    promotions=False — карточка без акций: ручка знаний отдаёт их отдельными
+    фрагментами, запись — фрагмент (knowledge_api/promotions.py)."""
     space = directory.directory_space(cursor, ctx, space_id, tabs=(SOURCE_TAB,))
     if space is None:
         return []
@@ -697,5 +704,5 @@ def ai_rows(cursor, ctx, question, *, space_id, search_query=None, answered=(), 
     if not shown:
         return []
     catalog = dict(load_details(cursor, sorted({park['id'] for park in shown}),
-                                space_id=space['id']), parks=parks)
+                                space_id=space['id'], promotions=promotions), parks=parks)
     return rows_for(decision, catalog, space_id=space['id'], on_date=currency.today())

@@ -26,6 +26,9 @@
   оператора отдела ключа, без черновиков, строгих статей и статей с рубильником
   ai_opt_out. Второго периметра не заводится.
 
+* Статей с паролями и списками людей нет, даже если оператору они открыты
+  (private.py): вычитает их сам периметр ключа, поэтому нет их и в поиске.
+
 * Архива в ручке нет ни в одной двери (владелец 16.12.2026: «вытесним с данной
   ручки архивные, так как это же не актуальные данные»; «проверить всю ручку,
   чтобы в ней не было архивных»). В списке — только опубликованные статьи без
@@ -78,14 +81,16 @@ from wiki import markdown_export as wiki_markdown
 from wiki.ai import chunker as ai_chunker
 from wiki.ai import currency as ai_currency
 
-from . import perimeter
-from .search import PRIVATE_URL
+from . import perimeter, private
 
 log = logging.getLogger(__name__)
 
 FEED = 'knowledge.articles'
 EVENT_CHANGED = 'articles.changed'
-EVENTS = (EVENT_CHANGED,)
+# Что получает подписка без списка events. Событие акций (promotions.changed,
+# knowledge_api/promotions.py) сюда не входит намеренно: приёмники, подписанные до
+# его появления, ждут в теле список статей и приняли бы чужое тело за пустой.
+DEFAULT_EVENTS = (EVENT_CHANGED,)
 PUBLISHED = 'published'
 WITHDRAWN = ('archived', 'expired')
 ALMATY = ZoneInfo('Asia/Almaty')
@@ -201,6 +206,24 @@ def version_of(articles):
     return hashlib.sha256(_canonical(articles).encode('utf-8')).hexdigest()[:32]
 
 
+_BASE_VERSION_SQL = """
+SELECT md5(concat_ws('|',
+       (SELECT concat(count(*), '/', max(indexed_at)) FROM wiki_ai_article_index),
+       (SELECT concat(count(*), '/', max(updated_at)) FROM wiki_taxi_parks WHERE space_id = %(space)s),
+       (SELECT concat(count(*), '/', max(updated_at)) FROM wiki_offices WHERE space_id = %(space)s),
+       (SELECT concat(count(*), '/', max(updated_at)) FROM wiki_promotions WHERE space_id = %(space)s)))
+"""
+
+
+def base_version(cursor, space_id):
+    """Отпечаток всей базы знаний (kb_version поиска): другой — значит, между двумя
+    ответами её правили. Только число строк и дата правки: содержимое справочников
+    ручка берёт у помощника, своего чтения офисов у неё нет."""
+    cursor.execute(_BASE_VERSION_SQL, {'space': int(space_id)})
+    row = cursor.fetchone()
+    return str(row[0])[:16] if row and row[0] else None
+
+
 def digests(articles):
     """{id статьи (строкой): отпечаток её элемента} — что партнёр получил."""
     return {str(entry['id']): hashlib.sha256(_canonical(entry).encode('utf-8')).hexdigest()[:16]
@@ -227,7 +250,7 @@ def _places(cursor, article_ids, section_ids):
     return result
 
 
-def _generated_at(cursor):
+def generated_at(cursor):
     """Момент сборки по часам базы — одним на все процессы. clock_timestamp, а не
     начало транзакции: сверка ждёт замок ключа, и позже собранный список не
     должен оказаться «старше» собранного раньше."""
@@ -258,7 +281,7 @@ def build(cursor, *, key, portal_url):
     articles = [item(row, places.get(int(row['id']), []), portal_url) for row in rows]
     return {
         'version': version_of(articles),
-        'generated_at': _generated_at(cursor),
+        'generated_at': generated_at(cursor),
         'count': len(articles),
         'articles': articles,
     }
@@ -285,8 +308,9 @@ def read_article(cursor, article_id, *, key, portal_url):
         return None
     row['content'], _dropped = ai_chunker.drop_sections(row['content'], ai_currency.historical_label)
     places = _places(cursor, [article_id], sections).get(article_id, [])
-    return dict(item(row, places, portal_url), text=wiki_markdown.article_markdown(
-        row, article_url=lambda slug: article_url(portal_url, slug), private_url=PRIVATE_URL))
+    text = wiki_markdown.article_markdown(
+        row, article_url=lambda slug: article_url(portal_url, slug), private_url=private.PRIVATE_URL)
+    return dict(item(row, places, portal_url), text=private.mask(text))
 
 
 # ── Что партнёр уже получил и событие об изменении ───────────────────────────
@@ -306,17 +330,22 @@ def changes(known, current):
     }
 
 
-def forget(cursor, key_id):
+def forget(cursor, key_id, feed=FEED):
     """Забыть, что ключ получал: следующая сверка пришлёт весь список.
 
     Зовётся при подписке (PUT /webhook) — у нового или переписанного приёмника
     прежнего списка нет."""
     cursor.execute('DELETE FROM partner_feed_state WHERE key_id = %s AND feed = %s',
-                   (int(key_id), FEED))
+                   (int(key_id), feed))
 
 
-def sync(cursor, key, *, portal_url, build_list=None):
+def sync(cursor, key, *, portal_url, build_list=None, feed=FEED, event=EVENT_CHANGED,
+         entries='articles'):
     """Сверить список ключа с последним отправленным; изменился — событие.
+
+    feed, event, entries — какой список: статьи (по умолчанию) или акции
+    (knowledge_api/promotions.py): имя в partner_feed_state, событие и ключ
+    документа, под которым лежат строки.
 
     Возвращает число доставок, поставленных в очередь (0 — список прежний или
     слать некому). Под замком ключа: сторож (каждую минуту) и подписка
@@ -325,18 +354,18 @@ def sync(cursor, key, *, portal_url, build_list=None):
     key_id = int(key['id'])
     cursor.execute('SELECT pg_advisory_xact_lock(hashtext(%s), %s)', (_LOCK, key_id))
     cursor.execute('SELECT version, items FROM partner_feed_state WHERE key_id = %s AND feed = %s',
-                   (key_id, FEED))
+                   (key_id, feed))
     row = cursor.fetchone()
     known_version = row[0] if row else None
     known = dict(row[1] or {}) if row and row[0] else None
     document = (build_list or build)(cursor, key=key, portal_url=portal_url)
-    current = digests(document['articles'])
+    current = digests(document[entries])
     if known_version == document['version']:
         cursor.execute('UPDATE partner_feed_state SET checked_at = ' + _NOW
-                       + ' WHERE key_id = %s AND feed = %s', (key_id, FEED))
+                       + ' WHERE key_id = %s AND feed = %s', (key_id, feed))
         return 0
     payload = dict(document, changes=changes(known, current))
-    queued = partner_webhooks.publish_with_cursor(cursor, partner_scopes.KNOWLEDGE, EVENT_CHANGED,
+    queued = partner_webhooks.publish_with_cursor(cursor, partner_scopes.KNOWLEDGE, event,
                                                   payload, key_id=key_id)
     if not queued:
         return 0
@@ -348,11 +377,11 @@ def sync(cursor, key, *, portal_url, build_list=None):
            SET version = EXCLUDED.version, items = EXCLUDED.items,
                checked_at = EXCLUDED.checked_at, changed_at = EXCLUDED.changed_at
         """,
-        {'key': key_id, 'feed': FEED, 'version': document['version'],
+        {'key': key_id, 'feed': feed, 'version': document['version'],
          'items': json.dumps(current)},
     )
-    log.info('knowledge_api: список статей ключа %s изменился (%s) — событие в очереди',
-             key.get('mark') or key_id, payload['changes'])
+    log.info('knowledge_api: %s ключа %s изменился (%s) — событие в очереди',
+             feed, key.get('mark') or key_id, payload['changes'])
     return queued
 
 
@@ -364,31 +393,35 @@ SELECT k.id, k.name, k.key_mark, k.otp_role, k.department_id
    AND w.enabled
    AND k.revoked_at IS NULL
    AND %(scope)s = ANY(k.scopes)
-   AND (cardinality(w.events) = 0 OR %(event)s = ANY(w.events))
+   AND ((%(default)s AND cardinality(w.events) = 0) OR %(event)s = ANY(w.events))
  ORDER BY k.id
 """
 
 
-def subscribed_keys(cursor):
-    """Ключи с включённой подпиской на articles.changed — кому сверять список."""
-    cursor.execute(_SUBSCRIBED_SQL, {'scope': partner_scopes.KNOWLEDGE, 'event': EVENT_CHANGED})
+def subscribed_keys(cursor, event=EVENT_CHANGED):
+    """Ключи с включённой подпиской на событие — кому сверять список. Подписка без
+    списка событий — это DEFAULT_EVENTS, а не «всё, что появится»."""
+    cursor.execute(_SUBSCRIBED_SQL, {'scope': partner_scopes.KNOWLEDGE, 'event': event,
+                                     'default': event in DEFAULT_EVENTS})
     return [{'id': int(row[0]), 'name': row[1], 'mark': row[2], 'otp_role': row[3],
              'department_id': row[4]} for row in cursor.fetchall()]
 
 
-def watch(db, *, portal_url, build_list=None):
+def watch(db, *, portal_url, build_list=None, feed=FEED, event=EVENT_CHANGED,
+          entries='articles'):
     """Сторож (каждую минуту, планировщик роли worker): подписанным ключам —
     событие, если их список изменился. Каждый ключ — своей транзакцией: сбой
     одного не держит остальных. Возвращает число поставленных доставок."""
     with db._get_cursor() as cursor:
-        keys = subscribed_keys(cursor)
+        keys = subscribed_keys(cursor, event)
     queued = 0
     for key in keys:
         try:
             with db._get_cursor() as cursor:
-                queued += sync(cursor, key, portal_url=portal_url, build_list=build_list)
+                queued += sync(cursor, key, portal_url=portal_url, build_list=build_list,
+                               feed=feed, event=event, entries=entries)
         except Exception:                                # noqa: BLE001
-            log.exception('knowledge_api: список статей ключа %s не сверен', key.get('mark'))
+            log.exception('knowledge_api: %s ключа %s не сверен', feed, key.get('mark'))
     if queued:
         partner_webhooks.wake()
     return queued

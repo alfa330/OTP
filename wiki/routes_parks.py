@@ -17,6 +17,7 @@ from . import articles as wiki_articles
 from . import file_urls as wiki_file_urls
 from . import offices as wiki_offices
 from . import parks as wiki_parks
+from . import promotions as wiki_promotions
 from . import queries
 from . import storage as wiki_storage
 from .routes_structure import _clean, _int_or_none, _slugify, request_space
@@ -492,8 +493,34 @@ def register(bp, wiki_route, db, log_ip, gcs):
                         "url": preview.get(str(file_id).lower()) or url}), 201
 
     # ── Акции ────────────────────────────────────────────────────────────
+    #
+    # Справочник, из которого акции берут карточка парка, помощник и партнёрский
+    # ИИ (GET /api/knowledge/promotions): разбор и проверка полей — одна на создание
+    # и правку (wiki/promotions.py), иначе правкой записывалось бы то, что создание
+    # отвергает.
+    def _promotion_lists(data):
+        """Выбранные парки и города из тела запроса. None — ключа не было."""
+        def ids(key):
+            if key not in data:
+                return None
+            values = data.get(key)
+            return sorted({value for value in map(_int_or_none, values) if value}
+                          ) if isinstance(values, list) else []
+        # park_ids — прежнее имя поля; выбранное в форме приходит picked_park_ids.
+        picked = ids('picked_park_ids')
+        return (picked if picked is not None else ids('park_ids')), ids('city_ids')
+
+    def _promotion_refusal(cursor, merged, *, space_id, promotion_id=None):
+        """Чего записи не хватает — ответ 400, или None, если её можно сохранять."""
+        problem = wiki_promotions.issue(merged)
+        if not problem and merged.get('status') != wiki_promotions.ARCHIVED \
+                and wiki_parks.promotion_title_taken(cursor, merged['title'], space_id=space_id,
+                                                     exclude_id=promotion_id):
+            problem = 'Акция с таким названием уже есть — исправьте её или уберите в архив'
+        return (jsonify({"error": problem}), 400) if problem else None
+
     @wiki_route('/promotions', methods=('GET', 'POST'))
-    def wiki_promotions(cursor, ctx):
+    def wiki_promotions_list(cursor, ctx):
         space_id, error = request_space(cursor, ctx)
         if error:
             return error
@@ -507,29 +534,29 @@ def register(bp, wiki_route, db, log_ip, gcs):
                                                space_id=space_id),
                     'banner_file_id', 'banner_url'),
                 'can_manage': can_manage,
+                # Подписи «Кому» — отсюда: второго перечня кодов во фронте нет.
+                'vocabulary': wiki_promotions.vocabulary(),
             })
 
         if not _may_edit(ctx):
             return _forbidden()
 
         data = _body()
-        title = _clean(data.get('title'))
-        if not title:
-            return jsonify({"error": "Укажите название акции"}), 400
-
+        fields, problem = wiki_promotions.clean(data)
+        if problem:
+            return jsonify({"error": problem}), 400
+        park_ids, city_ids = _promotion_lists(data)
+        refusal = _promotion_refusal(
+            cursor, {'parks_mode': wiki_promotions.ONLY, **fields, 'picked_park_ids': park_ids or []},
+            space_id=space_id)
+        if refusal:
+            return refusal
         promotion_id = wiki_parks.create_promotion(
-            cursor, title=title, created_by=ctx['user_id'], space_id=space_id,
-            park_ids=[_int_or_none(p) for p in (data.get('park_ids') or [])],
-            fields={
-                'description': _clean(data.get('description'), 2000),
-                'content': data.get('content') or '',
-                'banner_file_id': data.get('banner_file_id') or None,
-                'starts_at': data.get('starts_at') or None,
-                'ends_at': data.get('ends_at') or None,
-            })
+            cursor, fields=fields, created_by=ctx['user_id'], space_id=space_id,
+            park_ids=park_ids or [], city_ids=city_ids or [])
         queries.log_action(cursor, actor_id=ctx['user_id'], action='promotion.create',
                            entity_type='promotion', entity_id=promotion_id,
-                           details={'title': title}, ip_address=log_ip())
+                           details={'title': fields['title']}, ip_address=log_ip())
         return jsonify({"id": promotion_id}), 201
 
     @wiki_route('/promotions/<int:promotion_id>', methods=('PATCH', 'DELETE'))
@@ -539,50 +566,42 @@ def register(bp, wiki_route, db, log_ip, gcs):
         space_id, error = request_space(cursor, ctx)
         if error:
             return error
+        found = wiki_parks.list_promotions(cursor, space_id=space_id, promotion_id=promotion_id)
+        if not found:
+            return jsonify({"error": "Акция не найдена"}), 404
+        current = found[0]
 
         if request.method == 'DELETE':
-            if not wiki_parks.update_promotion(cursor, promotion_id, {'status': 'archived'},
-                                               space_id=space_id):
-                return jsonify({"error": "Акция не найдена"}), 404
+            # Не удаляется, а уходит в архив: по ней ещё спросят «а была ли акция».
+            wiki_parks.update_promotion(cursor, promotion_id, {'status': wiki_promotions.ARCHIVED},
+                                        space_id=space_id, updated_by=ctx['user_id'])
             queries.log_action(cursor, actor_id=ctx['user_id'], action='promotion.archive',
                                entity_type='promotion', entity_id=promotion_id,
-                               ip_address=log_ip())
+                               details={'title': current['title']}, ip_address=log_ip())
             return jsonify({"status": "archived"})
 
         data = _body()
-        fields = {}
-        for key, limit in (('title', 255), ('description', 2000)):
-            if key in data:
-                fields[key] = _clean(data[key], limit)
-        if 'content' in data:
-            # Содержимое акции проходит тот же санитайзер, что и статьи.
-            from .sanitize import sanitize_html
-            fields['content'] = sanitize_html(data['content'])
-        for key in ('starts_at', 'ends_at'):
-            if key in data:
-                fields[key] = data[key] or None
-        if 'banner_file_id' in data:
-            fields['banner_file_id'] = data['banner_file_id'] or None
-        if data.get('status') in ('active', 'archived'):
-            fields['status'] = data['status']
-
-        cursor.execute('SELECT 1 FROM wiki_promotions WHERE id = %s AND space_id = %s',
-                       (promotion_id, space_id))
-        if not cursor.fetchone():
-            return jsonify({"error": "Акция не найдена"}), 404
-
-        changed = wiki_parks.update_promotion(cursor, promotion_id, fields,
-                                              space_id=space_id)
-        if 'park_ids' in data:
-            wiki_parks.set_promotion_parks(
-                cursor, promotion_id,
-                [_int_or_none(p) for p in (data.get('park_ids') or [])],
-                space_id=space_id)
-            changed = True
-
-        if not changed:
+        fields, problem = wiki_promotions.clean(data)
+        if problem:
+            return jsonify({"error": problem}), 400
+        park_ids, city_ids = _promotion_lists(data)
+        if not fields and park_ids is None and city_ids is None:
             return jsonify({"error": "Нечего обновлять"}), 400
+        merged = dict(current, **fields)
+        if park_ids is not None:
+            merged['picked_park_ids'] = park_ids
+        refusal = _promotion_refusal(cursor, merged, space_id=space_id, promotion_id=promotion_id)
+        if refusal:
+            return refusal
+        wiki_parks.update_promotion(cursor, promotion_id, fields, space_id=space_id,
+                                    updated_by=ctx['user_id'])
+        if park_ids is not None:
+            wiki_parks.set_promotion_parks(cursor, promotion_id, park_ids, space_id=space_id)
+        if city_ids is not None:
+            wiki_parks.set_promotion_cities(cursor, promotion_id, city_ids, space_id=space_id)
+        changed = sorted(fields) + [name for name, value in (('parks', park_ids), ('cities', city_ids))
+                                    if value is not None]
         queries.log_action(cursor, actor_id=ctx['user_id'], action='promotion.update',
                            entity_type='promotion', entity_id=promotion_id,
-                           details={'fields': sorted(fields.keys())}, ip_address=log_ip())
+                           details={'title': merged['title'], 'fields': changed}, ip_address=log_ip())
         return jsonify({"status": "ok"})

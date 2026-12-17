@@ -25,9 +25,10 @@ SCOPES = (
           'Материал помощника вики в правах оператора СЗоВ: партнёр присылает парк и вопрос, '
           'получает куски статей, куда регистрировать водителя, карточку парка с акциями, '
           'офисы и комиссии; список статей со ссылками — весь, и вебхуком при каждом его '
-          'изменении; текст статьи целиком. Для ИИ Syntony.',
+          'изменении; текст статьи целиком; действующие акции парка одним списком. Для ИИ Syntony.',
           ('POST /api/knowledge/search', 'GET /api/knowledge/parks', 'GET /api/knowledge/ping',
            'GET /api/knowledge/articles', 'GET /api/knowledge/articles/{id}',
+           'GET /api/knowledge/promotions',
            'GET|PUT|DELETE /api/knowledge/webhook'),
           'X-Api-Key'),
     Scope(SIGN_LINKS, 'Ссылки на подписание',

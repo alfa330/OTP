@@ -4,9 +4,12 @@
     GET    /api/knowledge/ping                 ключ принят? чьи права, какие пределы
     GET    /api/knowledge/parks                парки, по которым можно спрашивать
     POST   /api/knowledge/search               {"park_id": 5, "question": "…", "limit": 8}
+    GET    /api/knowledge/promotions           действующие акции: park_id, city, audience,
+                                               profile, date (ETag; If-None-Match → 304)
     GET    /api/knowledge/articles             список статей (ETag; If-None-Match → 304)
     GET    /api/knowledge/articles/{id}        статья целиком: то же + text в Markdown
-    GET    /api/knowledge/webhook              подписка на событие articles.changed
+    GET    /api/knowledge/webhook              подписка на события articles.changed и
+                                               promotions.changed
     PUT    /api/knowledge/webhook              {"url", "secret"?, "events"?}
     DELETE /api/knowledge/webhook              снять подписку
     GET    /api/knowledge/webhook/deliveries   последние доставки
@@ -14,7 +17,9 @@
 
 Список статей и событие о его изменении — knowledge_api/catalog.py: партнёр не
 опрашивает список по расписанию, а получает его целиком вебхуком, когда он
-изменился (запрос Syntony и решение владельца 09.12.2026).
+изменился (запрос Syntony и решение владельца 09.12.2026). Так же устроен список
+акций (knowledge_api/promotions.py, 17.12.2026), но его событие получает только
+тот, кто назвал promotions.changed в подписке сам.
 
 Сотрудником партнёрский сервис не является: нет ни учётки, ни сессии, ни QR —
 вместо них ключ партнёра в заголовке X-Api-Key (partner_keys) с областью
@@ -52,6 +57,7 @@ import os
 import threading
 import time
 import uuid
+from datetime import date
 
 from flask import Blueprint, current_app, jsonify, request
 
@@ -61,9 +67,11 @@ from partner_keys import scopes as partner_scopes
 from partner_keys import webhooks as partner_webhooks
 from partner_keys.limits import RateLimiter  # noqa: F401 — общий ограничитель ключей партнёров
 from wiki import questions as wiki_questions
+from wiki.ai import currency as ai_currency
 
 from . import catalog as knowledge_catalog
 from . import perimeter
+from . import promotions as knowledge_promotions
 from . import search as knowledge_search
 
 DEFAULT_PER_MINUTE = 60
@@ -81,6 +89,9 @@ LIGHT_PER_MINUTE = 30
 TEXT_PER_MINUTE = 120
 
 STATUSES = ('ok', 'no_data')
+
+# На что можно подписаться. Без списка events приходит только DEFAULT_EVENTS.
+EVENTS = (knowledge_catalog.EVENT_CHANGED, knowledge_promotions.EVENT_CHANGED)
 
 
 def _setting(environ, name, default, ceiling):
@@ -115,15 +126,18 @@ def etag_matches(header, version):
 
 def build_knowledge_blueprint(*, db, client_ip=None, search=None, environ=None,
                               per_minute=None, lanes=None, escalate=None, portal_url=None,
-                              catalog=None, light_per_minute=None, text_per_minute=None):
+                              catalog=None, promotions=None, light_per_minute=None,
+                              text_per_minute=None):
     """Фабрика: зависимости аргументами, bot_schedule2 не импортируется.
 
-    search(cursor, key=, question=, park_id=, park=, limit=) — подменяется в тестах;
+    search(cursor, key=, question=, park_id=, park=, limit=, max_chars=) — подменяется в тестах;
     escalate(cursor, **fields) — запись «Вопроса операторов», по умолчанию
     wiki.questions.escalate_external;
     portal_url — адрес портала для ссылок на статьи (TASK_WEB_APP_BASE_URL);
     catalog — модуль списка статей (knowledge_api.catalog) или двойник с build,
-    read_article, forget и sync.
+    read_article, forget и sync;
+    promotions — модуль акций (knowledge_api.promotions) или двойник с load, document
+    и sync.
     """
     bp = Blueprint('knowledge_api', __name__, url_prefix='/api/knowledge')
     environ = environ if environ is not None else os.environ
@@ -137,6 +151,7 @@ def build_knowledge_blueprint(*, db, client_ip=None, search=None, environ=None,
     run_search = search or knowledge_search.run
     run_escalate = escalate or wiki_questions.escalate_external
     catalog = catalog or knowledge_catalog
+    promotions = promotions or knowledge_promotions
 
     def _ip():
         try:
@@ -239,11 +254,17 @@ def build_knowledge_blueprint(*, db, client_ip=None, search=None, environ=None,
         limit = int(str(limit).strip())
         if not 1 <= limit <= knowledge_search.MAX_LIMIT:
             return None, 'limit должен быть целым числом от 1 до %d' % knowledge_search.MAX_LIMIT
+        max_chars = body.get('max_chars', knowledge_search.MAX_CHARS)
+        low, high = knowledge_search.MIN_CHARS, knowledge_search.MAX_CHARS
+        if isinstance(max_chars, bool) or not str(max_chars).strip().isdigit() \
+                or not low <= int(str(max_chars).strip()) <= high:
+            return None, 'max_chars должен быть целым числом от %d до %d' % (low, high)
         return {'question': question, 'park_id': park_id,
-                'park': str(park).strip() if park is not None else None, 'limit': limit}, None
+                'park': str(park).strip() if park is not None else None, 'limit': limit,
+                'max_chars': int(str(max_chars).strip())}, None
 
     def _journal(key, *, request_id, park, question, outcome, http_status, fragments=(),
-                 latency_ms=None, degraded=False, error_text=None, escalation=None):
+                 latency_ms=None, degraded=False, error_text=None, escalation=None, trace=None):
         """Запись о вызове + «Вопрос операторов», одной короткой транзакцией.
 
         Отказ записи не меняет ответ партнёру: ответ уже посчитан, а падение
@@ -268,6 +289,7 @@ def build_knowledge_blueprint(*, db, client_ip=None, search=None, environ=None,
                     'question_id': question_id,
                     'degraded': bool(degraded) or None,
                     'error_text': error_text,
+                    **(trace or {}),
                 }
                 partner_journal.insert(
                     cursor, key, scope=partner_scopes.KNOWLEDGE, endpoint=request.path,
@@ -326,7 +348,8 @@ def build_knowledge_blueprint(*, db, client_ip=None, search=None, environ=None,
         try:
             with db._get_cursor() as cursor:
                 result = run_search(cursor, key=key, question=question, park_id=fields['park_id'],
-                                    park=fields['park'], limit=fields['limit'])
+                                    park=fields['park'], limit=fields['limit'],
+                                    max_chars=fields['max_chars'])
         except Exception as error:                       # noqa: BLE001
             logging.exception('knowledge_api: поиск упал (ключ %s)', key.get('mark'))
             _journal(key, request_id=request_id, park=None, question=question, outcome='error',
@@ -362,7 +385,9 @@ def build_knowledge_blueprint(*, db, client_ip=None, search=None, environ=None,
         question_id = _journal(key, request_id=request_id, park=park, question=question,
                                outcome=result['status'], http_status=200,
                                fragments=result['fragments'], latency_ms=latency,
-                               degraded=result['degraded'], escalation=escalation)
+                               degraded=result['degraded'], escalation=escalation,
+                               trace={'filtered': result.get('filtered') or None,
+                                      'kb_version': result.get('kb_version')})
         payload = {
             'status': result['status'],
             'request_id': request_id,
@@ -375,6 +400,10 @@ def build_knowledge_blueprint(*, db, client_ip=None, search=None, environ=None,
             # «Сегодня» по Алматы, на которое посчитаны пометки outdated: помощник
             # даёт эту дату своей модели, без неё сроки во фрагментах не сравнить.
             'today': result.get('today'),
+            # Чем разбирать спорный ответ: на какой версии базы он собран и сколько
+            # кандидатов отсеяно (другой парк, архив, отстал от лучшего, повтор, объём).
+            'kb_version': result.get('kb_version'),
+            'filtered': result.get('filtered') or {},
         }
         if result['status'] == 'no_data':
             payload['message'] = 'Данных нет'
@@ -473,13 +502,93 @@ def build_knowledge_blueprint(*, db, client_ip=None, search=None, environ=None,
                           details={'article_id': document['id'], 'chars': len(document['text'])},
                           summary=title, unchanged='%s: без изменений' % title)
 
+    # ── Акции ────────────────────────────────────────────────────────────────
+    def _promotion_query(args):
+        """Отбор из адреса → (поля, ошибка)."""
+        day = ai_currency.today()
+        raw = (args.get('date') or '').strip()
+        if raw:
+            try:
+                wanted = date.fromisoformat(raw)
+            except ValueError:
+                return None, 'date — дата в виде ГГГГ-ММ-ДД'
+            if wanted < day:
+                return None, 'date не раньше сегодняшнего дня (%s): прошедших акций ручка не отдаёт' % day
+            day = wanted
+        park_id = (args.get('park_id') or '').strip()
+        if park_id and not park_id.isdigit():
+            return None, 'park_id должен быть целым числом'
+        audience, problem = knowledge_promotions.codes(args.get('audience'),
+                                                       knowledge_promotions.AUDIENCE)
+        if problem:
+            return None, 'audience: %s' % problem
+        profiles, problem = knowledge_promotions.codes(args.get('profile'),
+                                                       knowledge_promotions.PROFILES)
+        if problem:
+            return None, 'profile: %s' % problem
+        return {'day': day, 'park_id': int(park_id) if park_id else None,
+                'city': ' '.join((args.get('city') or '').split()) or None,
+                'audience': audience, 'profiles': profiles}, None
+
+    @bp.route('/promotions', methods=['GET'])
+    def knowledge_promotions_route():
+        key, refusal = _authenticate()
+        if refusal is not None:
+            return refusal
+        started = time.monotonic()
+        # Предел — как у текстов статей: ИИ спрашивает акции парка на каждого
+        # водителя, и редкий предел списка закрыл бы ему ответы.
+        refusal = _light(key, started, text_limiter)
+        if refusal is not None:
+            return refusal
+        query, problem = _promotion_query(request.args)
+        if problem:
+            _record(key, outcome='bad_request', status=400, summary='акции: %s' % problem,
+                    started=started)
+            return _refuse(400, 'KNOWLEDGE_API_BAD_REQUEST', problem)
+        park = None
+        try:
+            with db._get_cursor() as cursor:
+                ctx = perimeter.service_context(cursor, otp_role=key['otp_role'],
+                                                department_id=key['department_id'])
+                spaces = perimeter.spaces(cursor, ctx)
+                if query['park_id'] is not None:
+                    park = knowledge_search.resolve_park(cursor, spaces=spaces, park_id=query['park_id'])
+                if query['park_id'] is None or (park and park['status'] == 'active'):
+                    found = [promo for promo in promotions.load(
+                                 cursor, space_ids=[park['space_id']] if park else spaces)
+                             if knowledge_promotions.runs_on(promo, query['day'])
+                             and knowledge_promotions.fits(
+                                 promo, park_id=query['park_id'], city=query['city'],
+                                 audience=query['audience'], profiles=query['profiles'])]
+                    document = promotions.document(cursor, found, day=query['day'])
+        except Exception:                                # noqa: BLE001
+            return _failure(key, started, 'акции не собраны')
+        if query['park_id'] is not None and (park is None or park['status'] != 'active'):
+            missing = park is None
+            _record(key, outcome='bad_request' if missing else 'park_unavailable',
+                    status=404 if missing else 403, started=started,
+                    summary='акции: парк %s не найден или в архиве' % query['park_id'])
+            return _refuse(404, 'KNOWLEDGE_API_PARK_NOT_FOUND',
+                           'Таксопарк не найден среди открытых ключу — список в GET /api/knowledge/parks') \
+                if missing else _refuse(403, 'KNOWLEDGE_API_PARK_UNAVAILABLE',
+                                        'Этот таксопарк в архиве — по нему не спрашивают')
+        payload = dict({'status': 'ok', 'park': knowledge_search.park_public(park) if park else None},
+                       **document)
+        whose = ' парка «%s»' % park['name'] if park else ''
+        return _versioned(key, started, payload, document['version'],
+                          details={'park_id': query['park_id'], 'count': document['count'],
+                                   'version': document['version']},
+                          summary='акции%s: %d' % (whose, document['count']),
+                          unchanged='акции%s: без изменений' % whose)
+
     def _subscription_public(item, stats=None):
         if not item:
             return None
         public = {field: item.get(field) for field in (
             'url', 'events', 'enabled', 'created_at', 'updated_at', 'last_delivered_at',
             'last_error', 'last_error_at', 'failures_in_row')}
-        public['events'] = item.get('events') or list(catalog.EVENTS)
+        public['events'] = item.get('events') or list(knowledge_catalog.DEFAULT_EVENTS)
         if stats is not None:
             public['deliveries'] = stats
         return public
@@ -516,7 +625,7 @@ def build_knowledge_blueprint(*, db, client_ip=None, search=None, environ=None,
             return refusal
         item, stats = _subscription(key['id'])
         return jsonify({'subscription': _subscription_public(item, stats),
-                        'events': list(catalog.EVENTS), 'signature': _signature_help()})
+                        'events': list(EVENTS), 'signature': _signature_help()})
 
     @bp.route('/webhook', methods=['PUT'])
     def knowledge_webhook_put():
@@ -536,7 +645,7 @@ def build_knowledge_blueprint(*, db, client_ip=None, search=None, environ=None,
         secret, problem = partner_webhooks.normalize_secret(body.get('secret'))
         if problem:
             return _refuse(400, 'KNOWLEDGE_API_BAD_REQUEST', problem)
-        events, problem = partner_webhooks.normalize_events(body.get('events'), catalog.EVENTS)
+        events, problem = partner_webhooks.normalize_events(body.get('events'), EVENTS)
         if problem:
             return _refuse(400, 'KNOWLEDGE_API_BAD_REQUEST', problem)
         generated = secret is None
@@ -549,23 +658,29 @@ def build_knowledge_blueprint(*, db, client_ip=None, search=None, environ=None,
                 # У нового или переписанного приёмника прежнего списка нет: забываем,
                 # что ключ получал, — первым событием придёт весь список.
                 catalog.forget(cursor, key['id'])
+                catalog.forget(cursor, key['id'], knowledge_promotions.FEED)
         except Exception:                                # noqa: BLE001
             return _failure(key, started, 'подписка не сохранена')
         # Весь список — сразу, не дожидаясь сторожа: отдельной транзакцией после
         # записи подписки. Не вышло — подписка уже сохранена, и сторож пришлёт
         # список в течение минуты (отметка «что получал» уже стёрта).
+        chosen = events or list(knowledge_catalog.DEFAULT_EVENTS)
         queued = 0
-        try:
-            with db._get_cursor() as cursor:
-                queued = catalog.sync(cursor, key, portal_url=portal_url)
-        except Exception:                                # noqa: BLE001
-            logging.exception('knowledge_api: список статей ключа %s не отправлен при подписке — '
-                              'пришлёт сторож', key.get('mark'))
+        for event, source in ((knowledge_catalog.EVENT_CHANGED, catalog),
+                              (knowledge_promotions.EVENT_CHANGED, promotions)):
+            if event not in chosen:
+                continue
+            try:
+                with db._get_cursor() as cursor:
+                    queued += source.sync(cursor, key, portal_url=portal_url)
+            except Exception:                            # noqa: BLE001
+                logging.exception('knowledge_api: список ключа %s (%s) не отправлен при подписке — '
+                                  'пришлёт сторож', key.get('mark'), event)
         if queued:
             partner_webhooks.wake()
         _record(key, outcome='ok', status=200, started=started,
                 summary='подписка на события: %s' % url,
-                details={'url': url, 'events': events or list(catalog.EVENTS),
+                details={'url': url, 'events': chosen,
                          'first_list_queued': bool(queued)})
         payload = {'status': 'saved', 'subscription': _subscription_public(item),
                    'signature': _signature_help()}

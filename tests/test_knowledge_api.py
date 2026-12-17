@@ -36,7 +36,8 @@ except ImportError:  # pragma: no cover
     Flask = None
 
 from knowledge_api import catalog as knowledge_catalog  # noqa: E402
-from knowledge_api import parks as park_match, routes  # noqa: E402
+from knowledge_api import parks as park_match, ranking, routes  # noqa: E402
+from knowledge_api import promotions as knowledge_promotions  # noqa: E402
 from knowledge_api import search as knowledge_search  # noqa: E402
 from knowledge_api.routes import build_knowledge_blueprint  # noqa: E402
 from partner_keys import keys  # noqa: E402
@@ -89,6 +90,8 @@ def result(status='ok', fragments=None):
         'notes': [], 'degraded': False, 'vector_error': None, 'branches': {},
         'perimeter': {'articles': 50, 'hash': 'x', 'space_id': 11} if status in ('ok', 'no_data') else None,
         'today': '2026-11-19' if status in ('ok', 'no_data') else None,
+        'filtered': {'other_park': 3, 'relevance': 2} if status == 'ok' else {},
+        'kb_version': 'a1b2c3d4e5f60718' if status in ('ok', 'no_data') else None,
     }
 
 
@@ -269,9 +272,11 @@ class _RunPatches:
     Сборка справочников (routes_ai.directory_rows) остаётся настоящей, если
     не подменить её отдельно (directory=…)."""
 
-    def __init__(self, test, *, articles=(), directory=None, classifier=(), park=GLOBAL):
+    def __init__(self, test, *, articles=(), directory=None, classifier=(), park=GLOBAL,
+                 promotions=(), words=None):
         self.test = test
         self.calls = {}
+        self.words = words or {}
         self.patches = [
             patch.object(knowledge_search.perimeter, 'service_context', side_effect=self.context),
             patch.object(knowledge_search.perimeter, 'spaces', return_value=[11]),
@@ -281,6 +286,10 @@ class _RunPatches:
                          return_value=[dict(item, status='active', space_id=11) for item in PARKS]),
             patch.object(knowledge_search.ai_retrieve, 'search_hybrid', side_effect=self.search),
             patch.object(knowledge_search.assistant, 'classifier_rows', side_effect=self.classifier),
+            patch.object(knowledge_search.park_promotions, 'load',
+                         return_value=[dict(item) for item in promotions]),
+            patch.object(knowledge_search.catalog, 'base_version', return_value='a1b2c3d4e5f60718'),
+            patch.object(knowledge_search, 'stamp_dates'),
         ]
         if directory is not None:
             self.patches.append(patch.object(knowledge_search.assistant, 'directory_rows',
@@ -292,11 +301,13 @@ class _RunPatches:
         self.calls['context'] = (otp_role, department_id)
         return {'user_id': 0, 'otp_role': otp_role, 'department_id': department_id}
 
-    def search(self, cursor, *, article_ids, query, query_vector, limit, per_article, candidates):
+    def search(self, cursor, *, article_ids, query, query_vector, limit, per_article, candidates,
+               min_similarity):
         self.calls['search'] = {'article_ids': article_ids, 'query': query, 'limit': limit,
-                                'per_article': per_article, 'candidates': candidates}
+                                'per_article': per_article, 'candidates': candidates,
+                                'min_similarity': min_similarity}
         return {'rows': [dict(row) for row in self.articles], 'branches': {'lexical': 1},
-                'degraded': False}
+                'word_scores': dict(self.words), 'degraded': False}
 
     def directory(self, cursor, ctx, question, space_id, **kwargs):
         self.calls['directory'] = dict(kwargs, question=question, space_id=space_id)
@@ -358,9 +369,10 @@ class RunTests(unittest.TestCase):
         self.assertEqual(patches.calls['classifier'], PERIMETER['article_ids'])
         # Пул — без потолка на статью: потолок встаёт после сита и свежести.
         self.assertEqual((patches.calls['search']['limit'], patches.calls['search']['per_article'],
-                          patches.calls['search']['candidates']),
+                          patches.calls['search']['candidates'],
+                          patches.calls['search']['min_similarity']),
                          (knowledge_search.POOL, knowledge_search.POOL,
-                          knowledge_search.CANDIDATES))
+                          knowledge_search.CANDIDATES, ranking.CANDIDATE_FLOOR))
 
     def test_perimeter_is_the_assistant_one_without_master_key(self):
         source = (ROOT / 'knowledge_api' / 'perimeter.py').read_text(encoding='utf-8')
@@ -453,7 +465,7 @@ class RunTests(unittest.TestCase):
     def test_article_places_are_counted_after_the_sieve_and_freshness(self):
         """Впереди действующих кусков статьи — три архивных куска чужих парков и три
         общих архивных: первые выбрасывает сито, вторые — свежесть, и места статьи
-        достаются действующим. Потолок — три."""
+        достаются действующим. Потолок — четыре (ranking.PER_ARTICLE)."""
         foreign = [article_row(chunk_id=index, heading_path=self.ARCHIVE, similarity=0.82,
                                text='№: %d; Парк: Jana Taxi; Название: 300 поездок' % index)
                    for index in (1, 2, 3)]
@@ -463,12 +475,13 @@ class RunTests(unittest.TestCase):
         current = [article_row(chunk_id=index, heading_path=self.CURRENT, similarity=0.76,
                                text='№: %d; Парк: Все парки, кроме Tenge; Название: Быстрый старт'
                                     % index)
-                   for index in (7, 8, 9, 10)]
+                   for index in (7, 8, 9, 10, 11)]
         result = _RunPatches(self, articles=foreign + shared_archive + current,
                              directory=[]).run('20 поездок 5000')
-        self.assertEqual([item['chunk_id'] for item in result['fragments']], [7, 8, 9])
+        self.assertEqual([item['chunk_id'] for item in result['fragments']], [7, 8, 9, 10])
         self.assertEqual((result['branches']['dropped_other_park'],
                           result['branches']['dropped_outdated']), (3, 3))
+        self.assertEqual(result['filtered'], {'other_park': 3, 'outdated': 3, 'per_article': 1})
 
     def test_expired_lines_of_the_park_card_are_not_handed_over(self):
         """Строку описания с прошедшим сроком карточка помечает «(срок истёк …)»
@@ -722,8 +735,6 @@ ARTICLE = dict(catalog_item(), text='# Акции\n\n- ✕ Не действуе
 class FakeCatalog:
     """Двойник knowledge_api.catalog для ручек: что собрали, что забыли, что сверили."""
 
-    EVENTS = knowledge_catalog.EVENTS
-
     def __init__(self, document=DOCUMENT, build_error=None, queued=1, sync_error=None,
                  article=ARTICLE, article_error=None):
         self.document = document
@@ -746,8 +757,8 @@ class FakeCatalog:
             raise self.article_error
         return self.article if self.article and article_id == self.article['id'] else None
 
-    def forget(self, cursor, key_id):
-        self.calls.append(('forget', key_id))
+    def forget(self, cursor, key_id, feed=knowledge_catalog.FEED):
+        self.calls.append(('forget', key_id, feed))
 
     def sync(self, cursor, key, *, portal_url):
         self.calls.append(('sync', key['id'], portal_url))
@@ -756,20 +767,44 @@ class FakeCatalog:
         return self.queued
 
 
+class FakePromotions:
+    """Двойник knowledge_api.promotions для ручек: записи и что сверили."""
+
+    def __init__(self, promos=()):
+        self.promos = [dict(promo) for promo in promos]
+        self.spaces = None
+        self.calls = []
+
+    def load(self, cursor, *, space_ids):
+        self.spaces = list(space_ids)
+        return self.promos
+
+    def document(self, cursor, promos, *, day):
+        items = [knowledge_promotions.item(promo, day) for promo in promos]
+        return {'version': knowledge_catalog.version_of(items), 'date': day.isoformat(),
+                'generated_at': '2026-12-17T15:00:00.000+05:00', 'count': len(items),
+                'promotions': items}
+
+    def sync(self, cursor, key, *, portal_url):
+        self.calls.append(('sync', key['id'], portal_url))
+        return 1
+
+
 @unittest.skipIf(Flask is None, 'flask не установлен')
 class Harness(unittest.TestCase):
     def build(self, *, ready=True, key_row=KEY_ROW, park_row=PARK_ROW, result_=None,
               raise_=None, per_minute=None, lanes=None, catalog_=None, light=None, texts=None,
-              compress=False):
+              compress=False, promotions_=None):
         self.cursor = _Cursor(ready=ready, key_row=key_row, park_row=park_row)
         self.catalog = catalog_ or FakeCatalog()
+        self.promotions = promotions_ or FakePromotions()
         self.searches = []
         self.escalations = []
         outcome = result() if result_ is None else result_
 
-        def fake_search(cursor, *, key, question, park_id, park, limit):
+        def fake_search(cursor, *, key, question, park_id, park, limit, max_chars):
             self.searches.append({'key': key['id'], 'park_id': park_id, 'park': park,
-                                  'question': question, 'limit': limit})
+                                  'question': question, 'limit': limit, 'max_chars': max_chars})
             if raise_:
                 raise raise_
             return outcome
@@ -794,8 +829,8 @@ class Harness(unittest.TestCase):
         self.app.register_blueprint(build_knowledge_blueprint(
             db=db, client_ip=lambda: '203.0.113.7', search=fake_search, environ={},
             per_minute=per_minute, lanes=lanes, escalate=fake_escalate,
-            portal_url='https://icorehub.kz', catalog=self.catalog, light_per_minute=light,
-            text_per_minute=texts))
+            portal_url='https://icorehub.kz', catalog=self.catalog, promotions=self.promotions,
+            light_per_minute=light, text_per_minute=texts))
         return self.app.test_client()
 
     def post(self, client, body, key=KEY):
@@ -845,6 +880,8 @@ class RequestShapeTests(Harness):
             ({'park_id': 'five', 'question': 'акции'}, 'park_id'),
             ({'park_id': 5, 'question': 'акции', 'limit': 0}, 'limit'),
             ({'park_id': 5, 'question': 'x' * 1001}, '1000'),
+            ({'park_id': 5, 'question': 'акции', 'max_chars': 6001}, 'max_chars'),
+            ({'park_id': 5, 'question': 'акции', 'max_chars': 'много'}, 'max_chars'),
         ]
         for body, word in cases:
             response = client.post(SEARCH_URL, data='not json' if body is None else json.dumps(body),
@@ -890,7 +927,11 @@ class AnswerTests(Harness):
         self.assertEqual((payload['fragments'][0]['outdated'], payload['fragments'][0]['outdated_note']),
                          (False, None))
         self.assertEqual(self.searches, [{'key': 7, 'park_id': 5, 'park': None,
-                                          'question': 'Какие акции?', 'limit': 3}])
+                                          'question': 'Какие акции?', 'limit': 3,
+                                          'max_chars': knowledge_search.MAX_CHARS}])
+        # Чем разбирать спорный ответ — и партнёру, и нашему журналу.
+        self.assertEqual((payload['kb_version'], payload['filtered']),
+                         ('a1b2c3d4e5f60718', {'other_park': 3, 'relevance': 2}))
         entry = self.cursor.journal()[0]
         self.assertEqual((entry['key'], entry['scope'], entry['endpoint'], entry['outcome'],
                           entry['status'], entry['summary'], entry['ip']),
@@ -900,6 +941,8 @@ class AnswerTests(Harness):
                          (5, 'Global', 1))
         self.assertEqual(details['fragments'][0]['article_id'], 33)
         self.assertNotIn('text', details['fragments'][0])
+        self.assertEqual((details['kb_version'], details['filtered']),
+                         ('a1b2c3d4e5f60718', {'other_park': 3, 'relevance': 2}))
         self.assertEqual(self.cursor.touched(), [(7,)])
         self.assertEqual(self.escalations, [])
 
@@ -1163,14 +1206,14 @@ class CatalogWatchTests(unittest.TestCase):
         keys_ = [{'id': 1, 'mark': 'a'}, {'id': 2, 'mark': 'b'}, {'id': 3, 'mark': 'c'}]
         synced = []
 
-        def fake_sync(cursor, key, *, portal_url, build_list=None):
+        def fake_sync(cursor, key, *, portal_url, build_list=None, **feed):
             synced.append((key['id'], portal_url))
             if key['id'] == 2:
                 raise RuntimeError('периметр не посчитан')
             return 1
 
         woken = []
-        with patch.object(knowledge_catalog, 'subscribed_keys', lambda cursor: keys_), \
+        with patch.object(knowledge_catalog, 'subscribed_keys', lambda cursor, event: keys_), \
                 patch.object(knowledge_catalog, 'sync', fake_sync), \
                 patch.object(knowledge_catalog.partner_webhooks, 'wake', lambda: woken.append(1)), \
                 self.assertLogs(knowledge_catalog.log, level='ERROR'):
@@ -1188,7 +1231,7 @@ class CatalogWatchTests(unittest.TestCase):
 
         db._get_cursor = _get_cursor
         woken = []
-        with patch.object(knowledge_catalog, 'subscribed_keys', lambda cursor: [{'id': 1}]), \
+        with patch.object(knowledge_catalog, 'subscribed_keys', lambda cursor, event: [{'id': 1}]), \
                 patch.object(knowledge_catalog, 'sync', lambda *a, **k: 0), \
                 patch.object(knowledge_catalog.partner_webhooks, 'wake', lambda: woken.append(1)):
             self.assertEqual(knowledge_catalog.watch(db, portal_url=PORTAL), 0)
@@ -1201,9 +1244,18 @@ class CatalogWatchTests(unittest.TestCase):
             {'id': 7, 'name': 'Syntony', 'mark': 'ab12cd34', 'otp_role': 'operator', 'department_id': 1}])
         text, params = cursor.calls[0]
         for clause in ('w.enabled', 'k.revoked_at IS NULL', '%(scope)s = ANY(k.scopes)',
-                       '(cardinality(w.events) = 0 OR %(event)s = ANY(w.events))'):
+                       '((%(default)s AND cardinality(w.events) = 0) OR %(event)s = ANY(w.events))'):
             self.assertIn(clause, text)
-        self.assertEqual(params, {'scope': 'knowledge', 'event': 'articles.changed'})
+        self.assertEqual(params, {'scope': 'knowledge', 'event': 'articles.changed', 'default': True})
+
+    def test_a_subscription_without_events_does_not_get_the_promotions(self):
+        """Приёмник Syntony подписан без списка событий и ждёт статьи: список акций
+        он принял бы за пустой список статей. Новое событие — только по имени."""
+        cursor = _SyncCursor()
+        cursor.fetchall = lambda: []
+        knowledge_catalog.subscribed_keys(cursor, knowledge_promotions.EVENT_CHANGED)
+        self.assertEqual(cursor.calls[0][1], {'scope': 'knowledge', 'event': 'promotions.changed',
+                                              'default': False})
 
 
 # ── Ручки списка и подписки ─────────────────────────────────────────────────────
@@ -1453,7 +1505,9 @@ class WebhookRouteTests(Harness):
         self.assertEqual(hooks.saved, [{'key_id': 7, 'scope': 'knowledge',
                                         'url': 'https://api.syntony.example/icore/articles',
                                         'secret': payload['secret'], 'events': []}])
-        self.assertEqual(self.catalog.calls, [('forget', 7), ('sync', 7, PORTAL)])
+        self.assertEqual(self.catalog.calls, [('forget', 7, 'knowledge.articles'),
+                                              ('forget', 7, 'knowledge.promotions'), ('sync', 7, PORTAL)])
+        self.assertEqual(self.promotions.calls, [])      # о нём не просили — не шлём
         self.assertEqual(hooks.woken, 1)
         entry = self.cursor.journal()[0]
         self.assertEqual((entry['endpoint'], entry['outcome'], entry['status']), (HOOK_URL, 'ok', 200))
@@ -1490,7 +1544,8 @@ class WebhookRouteTests(Harness):
             response = self.put(client, {'url': 'https://api.syntony.example/hook'})
         self.assertEqual(response.status_code, 200)
         # Отметка «что получал» уже стёрта — список пришлёт сторож.
-        self.assertEqual(self.catalog.calls, [('forget', 7), ('sync', 7, PORTAL)])
+        self.assertEqual(self.catalog.calls, [('forget', 7, 'knowledge.articles'),
+                                              ('forget', 7, 'knowledge.promotions'), ('sync', 7, PORTAL)])
         self.assertEqual(hooks.woken, 0)
         self.assertFalse(json.loads(self.cursor.journal()[0]['details'])['first_list_queued'])
 
@@ -1500,10 +1555,28 @@ class WebhookRouteTests(Harness):
         with hooks.patch():
             response = client.get(HOOK_URL, headers={keys.HEADER: KEY})
         payload = response.get_json()
-        self.assertEqual(payload['events'], ['articles.changed'])
+        # events — на что можно подписаться, subscription.events — на что подписан.
+        self.assertEqual(payload['events'], ['articles.changed', 'promotions.changed'])
         self.assertEqual(payload['subscription']['deliveries'], {'ready': 0, 'done': 2, 'failed': 0})
         self.assertEqual(payload['subscription']['events'], ['articles.changed'])
         self.assertNotIn('secret', payload['subscription'])
+
+    def test_named_events_bring_both_lists_at_once(self):
+        hooks = _Hooks()
+        client = self.build()
+        with hooks.patch():
+            response = self.put(client, {'url': 'https://api.syntony.example/hook',
+                                         'events': ['articles.changed', 'promotions.changed']})
+        self.assertEqual(response.get_json()['subscription']['events'],
+                         ['articles.changed', 'promotions.changed'])
+        self.assertIn(('sync', 7, PORTAL), self.catalog.calls)
+        self.assertEqual(self.promotions.calls, [('sync', 7, PORTAL)])
+        # Сбой одного списка не отнимает другой.
+        client = self.build(catalog_=FakeCatalog(sync_error=RuntimeError('база')))
+        with hooks.patch():
+            self.put(client, {'url': 'https://api.syntony.example/hook',
+                              'events': ['articles.changed', 'promotions.changed']})
+        self.assertEqual(self.promotions.calls, [('sync', 7, PORTAL)])
 
     def test_delete_without_subscription_is_404(self):
         hooks = _Hooks()
@@ -1570,7 +1643,8 @@ class WiringTests(unittest.TestCase):
     def test_the_list_watch_runs_every_minute_with_the_portal_address(self):
         start = self.bot.index('def _knowledge_catalog_watch(')
         body = self.bot[start:self.bot.index('async def run_knowledge_catalog_watch_async', start)]
-        self.assertIn('knowledge_catalog.watch(db, portal_url=TASK_WEB_APP_BASE_URL)', body)
+        self.assertIn('for source in (knowledge_catalog, knowledge_promotions):', body)
+        self.assertIn('source.watch(db, portal_url=TASK_WEB_APP_BASE_URL)', body)
         job = self.bot.index("id='knowledge_catalog_watch'")
         block = self.bot[self.bot.rindex('scheduler.add_job(', 0, job):job]
         self.assertIn('run_knowledge_catalog_watch_async', block)
@@ -1588,6 +1662,7 @@ class WiringTests(unittest.TestCase):
         endpoints = partner_scopes.BY_CODE['knowledge'].endpoints
         self.assertIn('GET /api/knowledge/articles', endpoints)
         self.assertIn('GET /api/knowledge/articles/{id}', endpoints)
+        self.assertIn('GET /api/knowledge/promotions', endpoints)
         self.assertIn('GET|PUT|DELETE /api/knowledge/webhook', endpoints)
 
     def test_the_partner_document_and_the_readme_name_the_contract(self):
@@ -1603,10 +1678,28 @@ class WiringTests(unittest.TestCase):
         for kind in ('article', 'park', 'office', 'offices', 'city', 'cities', 'classifier',
                      'registration'):
             self.assertIn('`%s`' % kind, doc, kind)
-        for token in ('outdated_note', '`today`', 'Версия 1.5'):
+        for token in ('outdated_note', '`today`', 'Версия 1.6', '`relevance`', '`kb_version`', '`filtered`',
+                      '`max_chars`', '`promotion`', '`brief`'):
             self.assertIn(token, doc, token)
         for name in knowledge_search.FOUND_BY.values():
             self.assertIn('`%s`' % name, doc, name)
+        # Причины отсева партнёр узнаёт только отсюда.
+        for name in ('other_park', 'outdated', 'relevance', 'duplicate', 'per_article', 'limit', 'size'):
+            self.assertIn('`%s`' % name, doc, name)
+
+    def test_the_partner_document_names_the_promotions_contract(self):
+        from tests.test_knowledge_promotions import promo
+        doc = DOC.read_text(encoding='utf-8')
+        section = doc[doc.index('## Акции'):doc.index('## Поиск')]
+        for field in knowledge_promotions.item(promo(), date(2026, 12, 17)):
+            self.assertIn('`%s`' % field, section, field)
+            self.assertIn('"%s":' % field, section, field)
+        for code in knowledge_promotions.AUDIENCE + knowledge_promotions.PROFILES \
+                + tuple(knowledge_promotions.ALIASES)[:1]:
+            self.assertIn('`%s`' % code, section, code)
+        for token in ('/api/knowledge/promotions?park_id=', 'promotions.changed', 'X-Partner-Event', '304'):
+            self.assertIn(token, section, token)
+        self.assertIn('/api/knowledge/promotions', README.read_text(encoding='utf-8'))
 
     def test_the_partner_document_names_the_list_contract(self):
         doc = DOC.read_text(encoding='utf-8')

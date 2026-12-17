@@ -15,7 +15,13 @@ classifier_rows; статьи — wiki/ai/retrieve.search_hybrid), в права
     park          карточка запрошенного парка: комиссия, офисы и номера, сайт,
                   действующие акции, описание — когда о парке спросили;
     classifier    «Классификатор авто» — какой тариф положен машине;
+    promotion     акция парка — запись справочника (promotions.py): про акции
+                  вообще спросили — все, про одну — она;
     article       фрагмент статьи из периметра оператора.
+
+Акций отдельными фрагментами у помощника нет: у него они строками в карточке
+парка. Партнёру запись — фрагмент, с полями сроков и id (просьба Syntony
+15.12.2026, вариант Б владельца 17.12.2026), а карточка приходит без них.
 
 Чего у помощника есть, а здесь нет, — и почему:
   * «Списки Байги»: в них ФИО, номер ВУ и доход водителей — наружу не отдаём;
@@ -24,19 +30,20 @@ classifier_rows; статьи — wiki/ai/retrieve.search_hybrid), в права
   * история разговора: вызов — один вопрос.
 
 Фрагменты статей проходят два сита. Парк (parks.py): строки про чужие парки
-выпадают, общие и «все парки, кроме…» остаются. Порог (wiki/ai/answer.py:
-usable_chunks) — тот же, что у помощника: ниже него — не источник. Свежесть —
-то же правило, что у помощника (wiki/ai/currency.py), но помощник недействующее
-лишь помечает, а ручка его не отдаёт вовсе (drop_outdated): владелец 16.12.2026 —
-«вытесним с данной ручки архивные, так как это же не актуальные данные».
-Потолок «три куска на статью» — после сит и свежести (cap_per_article). Если
-после сит ничего не осталось и справочники молчат — status no_data.
+выпадают, общие и «все парки, кроме…» остаются. Свежесть — то же правило, что у
+помощника (wiki/ai/currency.py), но помощник недействующее лишь помечает, а ручка
+его не отдаёт вовсе (drop_outdated): владелец 16.12.2026 — «вытесним с данной
+ручки архивные, так как это же не актуальные данные». Порог «есть ли ответ вообще»
+(wiki/ai/answer.py: usable_chunks) — тот же, что у помощника: ни один кусок его не
+прошёл — статей в ответе нет. Порядок, хвост и объём — ranking.py. Если статей не
+осталось и справочники молчат — status no_data.
 """
 
 import logging
 import re
 
 from wiki import offices as wiki_offices
+from wiki import park_cards as wiki_park_cards
 from wiki import routes_ai as assistant
 from wiki.ai import answer as ai_answer
 from wiki.ai import currency as ai_currency
@@ -44,11 +51,19 @@ from wiki.ai import embed as ai_embed
 from wiki.ai import retrieve as ai_retrieve
 
 from . import parks as park_match
-from . import perimeter
+from . import catalog, perimeter, private, ranking
+from . import promotions as park_promotions
 
 DEFAULT_LIMIT = 8
 MAX_LIMIT = 20
-PER_ARTICLE = 3
+# Знаков текста в ответе. Предел общий: справочники (карточка парка, акции) входят в
+# него, а статьям остаётся не меньше MIN_ARTICLE_CHARS — иначе список из десяти
+# акций вытеснил бы инструкцию, о которой тоже спросили. Не влезают — сокращаются
+# записи об акциях (promotions.shorten). Прежде в среднем уходило 7 700 знаков, и
+# Syntony просила не больше шести тысяч (15.12.2026).
+MAX_CHARS = 6000
+MIN_CHARS = 1000
+MIN_ARTICLE_CHARS = 2500
 # Сколько кандидатов приносит каждая ветка поиска (лексика и вектор) — вдвое
 # больше, чем у помощника: дальше идут сито парка и свежесть, и они отбрасывают
 # много. В статье «Все акции» 17 кусков из 24 — архив, и по вопросу про акцию
@@ -67,15 +82,11 @@ FOUND_BY = {0: 'words', 1: 'meaning', 2: 'typo', 3: 'title', 4: 'directory'}
 # диспетчерскую, карточка — его (wiki/registration.py, wiki/park_cards.py).
 PARK_OWN_KINDS = frozenset(('registration', 'park'))
 
-# Ссылки во внутреннюю сеть (старая вика, стенды) наружу не нужны и не откроются.
-# Этим же правилом чистится текст статьи целиком (catalog.read_article).
-PRIVATE_URL = re.compile(
-    r'\(?\bhttps?://(?:localhost|127\.|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)[^\s)]*\)?')
-
 
 def clean_text(text):
-    """Без внутренних ссылок и лишних пробелов; переводы строк остаются."""
-    value = PRIVATE_URL.sub('', str(text or ''))
+    """Без внутренних ссылок, личных номеров в образцах и лишних пробелов; переводы
+    строк остаются."""
+    value = private.mask(private.PRIVATE_URL.sub('', str(text or '')))
     lines = [' '.join(line.split()) for line in value.splitlines()]
     return '\n'.join(line for line in lines if line).strip()
 
@@ -221,11 +232,18 @@ def fragment(rank, row, on_date=None):
         'chunk_id': int(chunk_id) if isinstance(chunk_id, int) and chunk_id > 0 else None,
         'score': _rounded(row.get('score')),
         'similarity': _rounded(row.get('similarity')),
+        'relevance': _rounded(row.get('relevance')),
         'found_by': found_by,
         'park_match': row.get('park_match') or park_match.GENERAL,
         'outdated': bool(state['stale'] and not state.get('partial')),
         'outdated_note': state['note'] or None,
+        'updated_at': catalog.iso(row.get('updated_at')),
     }
+    if row.get('record_id') is not None:
+        item['record_id'] = int(row['record_id'])
+        item['brief'] = bool(row.get('brief'))
+        for name in ('valid_from', 'valid_to'):
+            item[name] = row[name].isoformat() if row.get(name) else None
     if row.get('office'):
         office = dict(row['office'])
         if office.get('kind') == 'partner':
@@ -246,18 +264,23 @@ def journal_fragments(fragments):
     return [{'rank': item['rank'], 'kind': item['kind'], 'article_id': item.get('article_id'),
              'title': item.get('title'), 'heading': item.get('heading'),
              'chunk_id': item.get('chunk_id'), 'score': item.get('score'),
-             'similarity': item.get('similarity'), 'park_match': item.get('park_match')}
+             'similarity': item.get('similarity'), 'relevance': item.get('relevance'),
+             'record_id': item.get('record_id'), 'park_match': item.get('park_match')}
             for item in fragments]
 
 
 def _empty(status, park=None):
-    return {'status': status, 'park': _park_public(park) if park else None, 'fragments': [],
+    return {'status': status, 'park': park_public(park) if park else None, 'fragments': [],
             'notes': [], 'degraded': False, 'vector_error': None, 'branches': {},
-            'perimeter': None, 'today': None}
+            'perimeter': None, 'today': None, 'filtered': {}, 'kb_version': None}
 
 
 def _count(rows, kinds):
     return sum(1 for row in rows if row.get('source_kind') in kinds)
+
+
+def _size(rows):
+    return sum(len(str(row.get('text') or '')) for row in rows)
 
 
 def outdated(row, on_date=None):
@@ -297,20 +320,65 @@ def drop_expired_lines(row):
     return dict(row, text='\n'.join(lines))
 
 
-def cap_per_article(rows, per_article=PER_ARTICLE):
-    """Не больше per_article кусков одной статьи — первые по порядку."""
-    out, seen = [], {}
+def with_scores(cursor, found, query_vector):
+    """Строки гибрида с обеими оценками у каждой: словесной и смысловой.
+
+    Слияние веток оставляет куску только ту, чью строку взяло первой, а порядок
+    здесь — по их сумме (ranking.rate)."""
+    words = found.get('word_scores') or {}
+    rows = [dict(row, score=words.get(row['chunk_id'], row.get('score'))) for row in found['rows']]
+    missing = [row['chunk_id'] for row in rows if row.get('similarity') is None]
+    if missing and query_vector:
+        # Под савпоинтом: это уточнение порядка, и его сбой не должен отнимать ответ.
+        cursor.execute('SAVEPOINT knowledge_similarity')
+        try:
+            near = ai_retrieve.similarities(cursor, chunk_ids=missing, query_vector=query_vector)
+        except Exception:                                # noqa: BLE001
+            cursor.execute('ROLLBACK TO SAVEPOINT knowledge_similarity')
+            logging.exception('knowledge_api: близость найденного словами не досчитана')
+            near = {}
+        else:
+            cursor.execute('RELEASE SAVEPOINT knowledge_similarity')
+        for row in rows:
+            if row.get('similarity') is None:
+                row['similarity'] = near.get(row['chunk_id'])
+    return rows
+
+
+_DATES_SQL = 'SELECT id, updated_at FROM wiki_articles WHERE id = ANY(%(ids)s)'
+
+
+def stamp_dates(cursor, rows):
+    """Дата последней правки — фрагментам статей."""
+    ids = sorted({int(row['article_id']) for row in rows if row.get('article_id')})
+    if not ids:
+        return
+    cursor.execute(_DATES_SQL, {'ids': ids})
+    dates = {int(row[0]): row[1] for row in cursor.fetchall()}
     for row in rows:
-        article_id = row.get('article_id')
-        if seen.get(article_id, 0) >= per_article:
-            continue
-        seen[article_id] = seen.get(article_id, 0) + 1
-        out.append(row)
-    return out
+        if row.get('article_id') and row.get('updated_at') is None:
+            row['updated_at'] = dates.get(int(row['article_id']))
+
+
+def promotion_rows(cursor, question, *, space_id, park, day):
+    """Акции парка к вопросу — или []. Под савпоинтом, как прочие справочники: их
+    сбой не должен отнимать у водителя ответ по статьям."""
+    cursor.execute('SAVEPOINT knowledge_promotions')
+    try:
+        promos = [promo for promo in park_promotions.load(cursor, space_ids=[space_id])
+                  if park_promotions.runs_on(promo, day)
+                  and park_promotions.fits(promo, park_id=park['id'])]
+        rows = park_promotions.rows(promos, question)
+    except Exception:                                    # noqa: BLE001
+        cursor.execute('ROLLBACK TO SAVEPOINT knowledge_promotions')
+        logging.exception('knowledge_api: справочник акций не прочитан — акции не отданы')
+        return []
+    cursor.execute('RELEASE SAVEPOINT knowledge_promotions')
+    return rows
 
 
 def run(cursor, *, key, question, park_id=None, park=None, limit=DEFAULT_LIMIT, embed=None,
-        on_date=None):
+        on_date=None, max_chars=MAX_CHARS):
     """Ответ на вопрос партнёра.
 
     status: ok | no_data | park_not_found (нет в пространствах ключа) |
@@ -341,31 +409,33 @@ def run(cursor, *, key, question, park_id=None, park=None, limit=DEFAULT_LIMIT, 
         vector_error = str(error).splitlines()[0][:200] if str(error) else type(error).__name__
         logging.warning('knowledge_api: вектор вопроса не посчитан, ищем словами: %s', vector_error)
 
-    # Порядок важен: сито парка, порог и свежесть — до потолка на статью и
-    # до limit, иначе места занимают куски, которые потом выпадут.
+    # Порядок важен: сито парка и свежесть — до оценки и отбора, иначе места и
+    # отрыв от лучшего считались бы по кускам, которые потом выпадут.
     found = ai_retrieve.search_hybrid(
         cursor, article_ids=article_ids, query=question, query_vector=query_vector,
-        limit=POOL, per_article=POOL, candidates=CANDIDATES)
+        limit=POOL, per_article=POOL, candidates=CANDIDATES,
+        min_similarity=ranking.CANDIDATE_FLOOR)
 
     matcher = park_match.ParkMatcher(load_parks(cursor, [space_id]))
     kept = []
     dropped = 0
-    for row in found['rows']:
+    for row in with_scores(cursor, found, query_vector):
         verdict = matcher.classify(park['id'], row.get('text'), title=row.get('title'),
-                                   heading=row.get('heading_path'))
+                                   heading=row.get('heading_path'), question=question)
         if verdict not in park_match.KEEP:
             dropped += 1
             continue
         row['park_match'] = verdict
         kept.append(row)
-    current, dropped_outdated = drop_outdated(ai_answer.usable_chunks(kept), day)
-    articles = cap_per_article(current)[:limit]
+    current, dropped_outdated = drop_outdated(kept, day)
+    if not ai_answer.usable_chunks(current):
+        current = []
 
     # Справочники — сборкой помощника, в том же порядке: регистрация, офисы и
     # города, карточка парка. Парк из запроса известен заранее.
     directory = [drop_expired_lines(row) for row in assistant.directory_rows(
         cursor, ctx, question, space_id, park={'id': park['id'], 'name': park['name']},
-        narrow=office_sieve(cursor, space_id, park))]
+        narrow=office_sieve(cursor, space_id, park), promotions=False)]
     # Карточка «Парков» встаёт ПОСЛЕ сита офисов и метки от него не получает:
     # она, как и регистрация, собрана за запрошенный парк.
     for row in directory:
@@ -375,28 +445,53 @@ def run(cursor, *, key, question, park_id=None, park=None, limit=DEFAULT_LIMIT, 
     for row in cars:
         row.setdefault('park_match', park_match.GENERAL)
 
+    # Акции — первыми: спросили про них, и запись обязана стоять на виду, а не за
+    # карточкой парка и офисами.
+    promos = promotion_rows(cursor, question, space_id=space_id, park=park, day=day)
+    if promos and wiki_park_cards.analyze(question)['park_facts'] == {'promo'}:
+        # Спросили только об акциях: записи уже ответили, а карточка парка заняла бы
+        # полторы тысячи знаков описанием.
+        directory = [row for row in directory if row.get('source_kind') != 'park']
+    floor = min(MIN_ARTICLE_CHARS, int(max_chars))
+    park_promotions.shorten(promos, int(max_chars) - floor - _size(directory + cars))
+    directory = promos + directory
+    articles, tail = ranking.select(
+        ranking.rate(current), limit=limit,
+        max_chars=max(int(max_chars) - _size(directory + cars), floor))
+
     rows = directory + cars + articles
+    stamp_dates(cursor, rows)
     fragments = [fragment(position, row, day) for position, row in enumerate(rows, start=1)]
     notes = []
     others = matcher.others_in(park['id'], question)
     if others:
         notes.append('В вопросе назван другой таксопарк (%s); ответ ограничен парком «%s».'
                      % (', '.join(others), park['name']))
+    strangers = matcher.strangers_in(question)
+    if strangers:
+        notes.append('%s — отдельный таксопарк не из вашего списка: фрагменты о нём отданы, '
+                     'потому что о нём спросили.' % ', '.join(strangers))
+    filtered = {'other_park': dropped, 'outdated': dropped_outdated, **tail}
     return {
         'status': 'ok' if fragments else 'no_data',
-        'park': _park_public(park),
+        'park': park_public(park),
         'fragments': fragments,
         'notes': notes,
         'degraded': found['degraded'],
         'vector_error': vector_error,
         'branches': dict(found['branches'], directory=len(directory),
                          registration=_count(directory, ('registration',)),
-                         park=_count(directory, ('park',)), classifier=len(cars),
-                         dropped_other_park=dropped, dropped_outdated=dropped_outdated),
+                         park=_count(directory, ('park',)), promotion=len(promos),
+                         classifier=len(cars), dropped_other_park=dropped,
+                         dropped_outdated=dropped_outdated),
+        # Сколько кандидатов не отдано и почему — чтобы спорный ответ разбирали по
+        # числам, а не догадками (просьба Syntony 15.12.2026).
+        'filtered': {name: count for name, count in filtered.items() if count},
+        'kb_version': catalog.base_version(cursor, space_id),
         'perimeter': {'articles': len(article_ids), 'hash': scope['hash'], 'space_id': space_id},
         'today': day.isoformat(),
     }
 
 
-def _park_public(park):
+def park_public(park):
     return {'id': park['id'], 'slug': park.get('slug'), 'name': park.get('name')}

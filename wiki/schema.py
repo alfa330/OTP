@@ -879,6 +879,27 @@ _PARK_STATEMENTS = [
     );
     """,
     "CREATE INDEX IF NOT EXISTS idx_wiki_promo_parks_park ON wiki_promotion_taxi_parks(park_id);",
+    # Акция полями, а не текстом (17.12.2026, вариант Б по разбору Syntony): на «какие
+    # акции действуют» отвечает справочник целиком, а поиск по кускам статьи «Все
+    # акции» отдавал в среднем пять действующих из девяти.
+    #
+    # parks_mode говорит, что значат строки wiki_promotion_taxi_parks: only — «только
+    # эти парки», except — «все, кроме этих», all — все, и строк нет. Так новый парк
+    # сам попадает под «Все, кроме Eki Dongelek» — перечислять его не надо.
+    "ALTER TABLE wiki_promotions ADD COLUMN IF NOT EXISTS parks_mode VARCHAR(16) NOT NULL DEFAULT 'only';",
+    "ALTER TABLE wiki_promotions ADD COLUMN IF NOT EXISTS audience TEXT[] NOT NULL DEFAULT '{}';",
+    "ALTER TABLE wiki_promotions ADD COLUMN IF NOT EXISTS profiles TEXT[] NOT NULL DEFAULT '{}';",
+    "ALTER TABLE wiki_promotions ADD COLUMN IF NOT EXISTS condition TEXT;",
+    "ALTER TABLE wiki_promotions ADD COLUMN IF NOT EXISTS reward_amount INTEGER;",
+    "ALTER TABLE wiki_promotions ADD COLUMN IF NOT EXISTS reward_text TEXT;",
+    "ALTER TABLE wiki_promotions ADD COLUMN IF NOT EXISTS how_to_join TEXT;",
+    "ALTER TABLE wiki_promotions ADD COLUMN IF NOT EXISTS combinable_group VARCHAR(64);",
+    "ALTER TABLE wiki_promotions ADD COLUMN IF NOT EXISTS driver_text_ru TEXT;",
+    "ALTER TABLE wiki_promotions ADD COLUMN IF NOT EXISTS driver_text_kk TEXT;",
+    "ALTER TABLE wiki_promotions ADD COLUMN IF NOT EXISTS operator_notes TEXT;",
+    # Без внешнего ключа на users намеренно: ADD COLUMN … REFERENCES берёт замок на
+    # users и на выкладке ждал бы каждую незакрытую запись в эту таблицу.
+    "ALTER TABLE wiki_promotions ADD COLUMN IF NOT EXISTS updated_by INTEGER;",
 ]
 
 
@@ -1234,6 +1255,15 @@ _CITY_STATEMENTS = [
     );
     """,
     "CREATE INDEX IF NOT EXISTS idx_wiki_city_offices_office ON wiki_city_offices(office_id);",
+    # Города акции. Пусто — акция во всех городах. Здесь, а не рядом с акциями:
+    # таблица ссылается на wiki_cities, а та заводится только сейчас.
+    """
+    CREATE TABLE IF NOT EXISTS wiki_promotion_cities (
+        promotion_id INTEGER NOT NULL REFERENCES wiki_promotions(id) ON DELETE CASCADE,
+        city_id      INTEGER NOT NULL REFERENCES wiki_cities(id) ON DELETE CASCADE,
+        PRIMARY KEY (promotion_id, city_id)
+    );
+    """,
     # Комиссия за доп. опции (задача #368): режимы «По делам», «Домой»,
     # «Мой район», работа без термокороба. Отдельно от тарифов, а не «своим
     # тарифом»: это не тариф, и в диапазон «Комиссия Яндекса» над списком

@@ -5,12 +5,13 @@ import {
     Phone, Plus, Search, Tag, Pencil,
 } from 'lucide-react';
 import {
-    iosCard, iosGroupLabel, iosInput, iosBtnPrimary, iosBtnSecondary, iosBtnGhost,
-    IosBadge, IosModal,
+    iosCard, iosInput, iosBtnPrimary, iosBtnSecondary,
+    IosBadge, IosModal, IosSegmented,
 } from '../ui/ios';
 import useStableCallback from './useStableCallback';
 import ParkEditor from './ParkEditor';
 import ParkLogoImage from './ParkLogoImage';
+import WikiPromotions from './WikiPromotions';
 import { numbersFromPark, numbersPayload, parkDraftIssue } from './parkPoints';
 import { logoIssue, shrinkLogo } from './parkLogo';
 import { absoluteFileUrl } from './fileUrls';
@@ -21,13 +22,14 @@ import { absoluteFileUrl } from './fileUrls';
  * из вики не переносились — там было 16 парков ровно захардкоженного сида и
  * ноль акций, то есть содержимым никто не пользовался. Переехала механика,
  * заполнять начинают заново.
+ *
+ * Две половины под одним переключателем: парки и акции ведут одни и те же люди, а
+ * список акций над карточками парков отодвигал бы их на второй экран.
  */
 
-const errText = (e, fallback) => e?.response?.data?.error || e?.message || fallback;
+const HALVES = [{ value: 'parks', label: 'Таксопарки' }, { value: 'promotions', label: 'Акции' }];
 
-const fmtDate = (iso) => (iso
-    ? new Date(iso).toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit', year: '2-digit' })
-    : null);
+const errText = (e, fallback) => e?.response?.data?.error || e?.message || fallback;
 
 const emptyPark = () => ({
     name: '', city: '', address: '', website: '', commission: '', description: '',
@@ -153,8 +155,13 @@ export default function WikiParks({ base, headers, showToast, spaceId = null }) 
         [headers, spaceId],
     );
 
+    const [half, setHalf] = useState('parks');
     const [parks, setParks] = useState([]);
-    const [promotions, setPromotions] = useState([]);
+    const [promotions, setPromotions] = useState({ items: [], vocabulary: null });
+    /* Все парки — для формы акции и подписей «Все, кроме …»: сам список парков
+       сужает строка поиска, и выбрать в форме можно было бы только найденное. */
+    const [allParks, setAllParks] = useState([]);
+    const [cities, setCities] = useState([]);
     const [offices, setOffices] = useState([]);
     const [canManage, setCanManage] = useState(false);
     const [loading, setLoading] = useState(true);
@@ -176,11 +183,14 @@ export default function WikiParks({ base, headers, showToast, spaceId = null }) 
                 /* Логотип приезжает относительным адресом (/api/wiki/file/<id>),
                    а страница отдаётся с другого домена, чем API, — без
                    раскрытия браузер искал бы картинку на Pages (fileUrls.js). */
-                setParks((parksResponse.data?.items || []).map((park) => ({
+                const found = (parksResponse.data?.items || []).map((park) => ({
                     ...park, logo_url: absoluteFileUrl(park.logo_url, base),
-                })));
+                }));
+                setParks(found);
+                if (!query.trim()) setAllParks(found);
                 setCanManage(!!parksResponse.data?.can_manage);
-                setPromotions(promoResponse.data?.items || []);
+                setPromotions({ items: promoResponse.data?.items || [],
+                                vocabulary: promoResponse.data?.vocabulary || null });
                 setOffices((officeResponse.data?.items || [])
                     .filter((office) => office.status === 'active'));
             })
@@ -192,6 +202,20 @@ export default function WikiParks({ base, headers, showToast, spaceId = null }) 
         const timer = setTimeout(load, query ? 250 : 0);
         return () => clearTimeout(timer);
     }, [load, query]);
+
+    /* Города нужны только форме акции — берём их, когда открыли «Акции» и есть кому
+       править. Не загрузились — поле останется пустым списком, остальное работает. */
+    const needCities = half === 'promotions' && canManage && cities.length === 0;
+    useEffect(() => {
+        if (!needCities) return undefined;
+        let alive = true;
+        axios.get(`${base}/cities`, req)
+            .then((response) => {
+                if (alive) setCities((response.data?.items || []).filter((city) => city.status !== 'archived'));
+            })
+            .catch((e) => { if (alive) toast(errText(e, 'Не удалось загрузить города'), 'error'); });
+        return () => { alive = false; };
+    }, [needCities, base, req, toast]);
 
     /* Логотип уходит на сервер сразу, отдельным запросом, а в парк ложится
        один id. Возврат null — отказ: форма оставляет прежнюю картинку, а
@@ -259,59 +283,43 @@ export default function WikiParks({ base, headers, showToast, spaceId = null }) 
             .finally(() => setBusy(false));
     };
 
-    const running = useMemo(() => promotions.filter((p) => p.is_running), [promotions]);
     const draftIssue = parkDraftIssue(draft);
+    const showParks = half === 'parks';
 
     return (
         <div className="space-y-5">
             <div className="flex flex-wrap items-center gap-2">
+                <IosSegmented ariaLabel="Что показать" options={HALVES} value={half} onChange={setHalf} slide />
                 <div className="relative min-w-[200px] flex-1">
                     <Search size={16} className="pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400" />
                     <input
                         className={`${iosInput} pl-10`}
                         value={query}
                         onChange={(e) => setQuery(e.target.value)}
-                        placeholder="Поиск по названию или городу"
+                        placeholder={showParks ? 'Поиск по названию или городу' : 'Поиск по акциям'}
                     />
                 </div>
-                {canManage && (
+                {showParks && canManage && (
                     <button type="button" className={iosBtnPrimary} onClick={() => setDraft(emptyPark())}>
                         <Plus size={15} /> Парк
                     </button>
                 )}
             </div>
 
-            {running.length > 0 && (
-                <section className="space-y-1.5">
-                    <div className={`${iosGroupLabel} flex items-center gap-1.5`}>
-                        <Tag size={12} /> Действующие акции
-                    </div>
-                    <div className={`${iosCard} divide-y divide-slate-100 overflow-hidden`}>
-                        {running.map((promo) => (
-                            <div key={promo.id} className="px-4 py-3">
-                                <div className="flex flex-wrap items-center gap-2">
-                                    <span className="text-[14px] font-medium text-slate-900">{promo.title}</span>
-                                    {promo.ends_at && (
-                                        <IosBadge tone="amber">до {fmtDate(promo.ends_at)}</IosBadge>
-                                    )}
-                                    {promo.park_ids?.length > 0 && (
-                                        <IosBadge tone="slate">парков: {promo.park_ids.length}</IosBadge>
-                                    )}
-                                </div>
-                                {promo.description && (
-                                    <p className="mt-0.5 text-[12.5px] leading-relaxed text-slate-500">
-                                        {promo.description}
-                                    </p>
-                                )}
-                            </div>
-                        ))}
-                    </div>
-                </section>
-            )}
+            {!showParks && (loading && promotions.vocabulary === null ? (
+                <div className={`${iosCard} flex items-center justify-center gap-2 py-12 text-slate-400`}>
+                    <Loader2 size={16} className="animate-spin" />
+                    <span className="text-[13px]">Загружаем…</span>
+                </div>
+            ) : (
+                <WikiPromotions base={base} req={req} toast={toast} items={promotions.items}
+                                parks={allParks} cities={cities} vocabulary={promotions.vocabulary}
+                                /* Словарь «Кому» приходит с сервера; без него форма записала бы не всё. */
+                                canManage={canManage && Boolean(promotions.vocabulary)}
+                                query={query} onChanged={load} />
+            ))}
 
-            <section className="space-y-1.5">
-                <div className={iosGroupLabel}>Таксопарки</div>
-
+            {showParks && <section className="space-y-1.5">
                 {loading && (
                     <div className={`${iosCard} flex items-center justify-center gap-2 py-12 text-slate-400`}>
                         <Loader2 size={16} className="animate-spin" />
@@ -366,7 +374,7 @@ export default function WikiParks({ base, headers, showToast, spaceId = null }) 
                         ))}
                     </div>
                 )}
-            </section>
+            </section>}
 
             <IosModal
                 open={!!draft}

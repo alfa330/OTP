@@ -122,7 +122,7 @@ def registration_rows(cursor, ctx, question, space_id, search_query=None, park=N
 
 
 def park_rows(cursor, ctx, question, space_id, search_query=None, answered=(), history=None,
-              park=None):
+              park=None, promotions=True):
     """Карточки «Парков» к вопросу (wiki/park_cards.py) — или [].
 
     answered — source_kind строк, уже собранных регистрацией и справочником:
@@ -138,7 +138,7 @@ def park_rows(cursor, ctx, question, space_id, search_query=None, answered=(), h
     try:
         rows = wiki_park_cards.ai_rows(cursor, ctx, question, space_id=space_id,
                                        search_query=search_query, answered=answered,
-                                       history=history, park=park)
+                                       history=history, park=park, promotions=promotions)
     except Exception:                                    # noqa: BLE001
         cursor.execute('ROLLBACK TO SAVEPOINT wiki_ai_parks')
         logging.exception('Помощник: справочник парков не ответил')
@@ -148,7 +148,7 @@ def park_rows(cursor, ctx, question, space_id, search_query=None, answered=(), h
 
 
 def directory_rows(cursor, ctx, question, space_id, search_query=None, history=None, *,
-                   park=None, narrow=None):
+                   park=None, narrow=None, promotions=True):
     """Записи «Офисов», «Городов» и «Парков» к вопросу — или [].
 
     Регистрация водителей — первой: на «куда зарегистрировать» отвечает она, а
@@ -164,7 +164,8 @@ def directory_rows(cursor, ctx, question, space_id, search_query=None, history=N
     диспетчерскую, офисы сужаются до него, карточка — его, а сводки всех парков
     нет. narrow(rows) — её сито офисов чужих парков: стоит ДО решения «на
     вопрос уже ответили офисы», иначе выброшенный чужой офис снимал бы карточку
-    парка и партнёр оставался бы ни с тем, ни с другим.
+    парка и партнёр оставался бы ни с тем, ни с другим. promotions=False — карточка
+    без акций: ей они приходят отдельными фрагментами.
     """
     registration = registration_rows(cursor, ctx, question, space_id, search_query, park=park)
     cursor.execute('SAVEPOINT wiki_ai_directory')
@@ -182,7 +183,7 @@ def directory_rows(cursor, ctx, question, space_id, search_query=None, history=N
         found = narrow(found)
     return found + park_rows(cursor, ctx, question, space_id, search_query,
                              answered={row.get('source_kind') for row in found},
-                             history=history, park=park)
+                             history=history, park=park, promotions=promotions)
 
 
 def classifier_rows(cursor, question, article_ids, search_query=None, *, history=None):
