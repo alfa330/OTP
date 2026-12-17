@@ -161,7 +161,7 @@ def _service(db=None, members=None, holders=None, section=(LINE_DEPARTMENT,), us
     svc._binotel_employees = lambda dep: [dict(e) for e in EMPLOYEES]
     svc.department_sip_server = lambda dep: "sip53.binotel.com"
     svc._department_provider = lambda dep: "binotel"
-    svc.line_member = lambda uid: members.get(int(uid))
+    svc.line_member = lambda uid, seat=False: members.get(int(uid))
     svc.list_departments = lambda ids=None: [{"department_id": d} for d in (ids or []) if d in section]
     svc.department_users = lambda dep: list(users or [])
     lock_cursor = object()
@@ -508,19 +508,23 @@ class BindingStorageTests(unittest.TestCase):
         self.assertLess(dial_schema.DDL.index(table), first_index)
 
     def test_line_member_row_mapping(self):
-        row = (77, LINE_DEPARTMENT, ' 906 ', 'lg906', 'pw906', 'binotel', ' sip53.binotel.com ', None, 4)
+        row = (77, LINE_DEPARTMENT, ' 906 ', 'lg906', 'pw906', 'binotel', ' sip53.binotel.com ', None, 4, False)
         cursor = _Cursor([('FROM dial_list_line_members m', {'one': row})])
         svc = dial_service.DialListService(_Db(cursor=cursor))
         self.assertEqual(svc.line_member(77), {
             "user_id": 77, "department_id": LINE_DEPARTMENT, "internal_number": "906",
             "sip_login": "lg906", "sip_password": "pw906", "provider": "binotel",
-            "sip_server": "sip53.binotel.com", "auto_answer": None, "auto_answer_delay": 4,
+            "sip_server": "sip53.binotel.com", "auto_answer": None, "auto_answer_delay": 4, "inbound": False,
         })
         sql, params = cursor.executed[0]
         self.assertIn("m.released_at IS NULL", sql)
         self.assertEqual(params, (77,))
         svc = dial_service.DialListService(_Db(cursor=_Cursor()))
         self.assertIsNone(svc.line_member(77))
+        # Режим «Вход» (18.12.2026): линия за человеком, но телефон и обзвон его на ней не видят.
+        svc = dial_service.DialListService(_Db(cursor=_Cursor([('FROM dial_list_line_members m', {'one': row[:-1] + (True,)})])))
+        self.assertIsNone(svc.line_member(77))
+        self.assertEqual(svc.line_member(77, seat=True)["internal_number"], "906")
 
 
 class CountsAsLineDepartmentEmployeeTests(unittest.TestCase):
@@ -532,7 +536,7 @@ class CountsAsLineDepartmentEmployeeTests(unittest.TestCase):
 
     def _svc(self, member):
         svc = dial_service.DialListService(_Db({77: GUEST, 10: OWN}))
-        svc.line_member = lambda uid: member
+        svc.line_member = lambda uid, seat=False: member
         svc.department_settings = lambda dep: {
             "configured": dep == LINE_DEPARTMENT, "enabled": dep == LINE_DEPARTMENT, "portion_size": 25,
             "department_id": dep}
@@ -551,7 +555,7 @@ class CountsAsLineDepartmentEmployeeTests(unittest.TestCase):
 
     def test_already_read_binding_is_not_read_again(self):
         svc = self._svc(None)
-        svc.line_member = lambda uid: self.fail('привязку читают второй раз')
+        svc.line_member = lambda uid, seat=False: self.fail('привязку читают второй раз')
         self.assertEqual(svc.dial_operator(77, member=dict(self.MEMBER))["sip_number"], "906")
         self.assertEqual(svc.dial_operator(77, member=None), GUEST)
         self.assertTrue(svc.phone_settings(77, member=dict(self.MEMBER))["enabled"])

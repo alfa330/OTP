@@ -353,7 +353,7 @@ def build_dial_list_blueprint(*, db, require_api_key, build_cors_preflight_respo
                               department_code_of=None, service=None, tez_leads_mirror=None,
                               is_global_admin=None, excel_text_warning=None, informer_service=None,
                               qr_locked=None, qr_granted=None, call_journal_client=None,
-                              activation_viewer=None, phone_relogin=None):
+                              activation_viewer=None, phone_relogin=None, phone_station=None):
     """resolve_requester() -> (requester_id, requester_row, error|None);
     is_admin_role(role) -> bool; headed_department_ids(requester_id) -> iterable[int];
     is_global_admin(requester_id, role) -> bool — администратор всей компании, а не глава отдела
@@ -369,6 +369,7 @@ def build_dial_list_blueprint(*, db, require_api_key, build_cors_preflight_respo
     загрузка на обе); не передан — только в раздел;
     phone_relogin(user_id, requester_id) -> 'logout' | 'busy' | 'session' | '' — телефон сотрудника
     входит заново, когда посадка или снятие меняют ему АТС (не передан — как раньше, сам);
+    phone_station(user_id, requester_id, wait) -> то же или 'station' — режим «Вход» включили или выключили;
     excel_text_warning(stream, sqref, sheet_path) — гасит в детализации звонков и выгрузке
     автоинформатора зелёный уголок «Число сохранено как текст» (функция монолита; не передана —
     файл с уголком);
@@ -1055,12 +1056,17 @@ def build_dial_list_blueprint(*, db, require_api_key, build_cors_preflight_respo
                 # вкладке обзвона: оператор в другом обзвоне.
                 unit = (modes.get("unit_modes") or {}).get(str(holder["id"]))
                 line["mode_unit"] = unit
-                if str(holder["id"]) in modes["modes"]:
+                # «Вход» (18.12.2026): можно ли включить — номер на АТС своего отдела; inbound — человек сейчас в нём.
+                inbound = modes.get("inbound") or {}
+                line["inbound_ready"] = str(holder["id"]) in (inbound.get("ready") or {})
+                if holder["id"] in (inbound.get("users") or []):
+                    line["mode"] = "inbound"
+                elif str(holder["id"]) in modes["modes"]:
                     line["mode"] = "activation"
                 else:
                     line["mode"] = "other" if unit is not None else "host"
                 # Переключат «после итога» (09.12.2026): занят разговором или итогом — куда, когда освободится
-                # (unit_id: обзвон, None — своя линия); нет просьбы — None.
+                # (unit_id: обзвон, 0 — «Вход», None — своя линия); нет просьбы — None.
                 requests = modes.get("requests") or {}
                 line["mode_request"] = ({"unit_id": requests[str(holder["id"])]}
                                         if str(holder["id"]) in requests else None)
@@ -1098,8 +1104,10 @@ def build_dial_list_blueprint(*, db, require_api_key, build_cors_preflight_respo
     @require_api_key
     @_guard
     def lines_mode(department_id):
-        """Режим линий: {mode: 'activation' | 'host', user_ids: [..]} или {mode, all: true} — операторы на линиях
-        работают в обзвоне «Активации водителей» или своей линии. Отдел — и удалённый КЦ, и «Активация»."""
+        """Режим линий: {mode: 'activation' | 'host' | 'inbound', user_ids: [..]} или {mode, all: true} — операторы на
+        линиях работают в обзвоне «Активации водителей», своей линии или принимают вход на АТС своего отдела. Отдел —
+        и удалённый КЦ, и «Активация». phones — что с телефонами тех, кому сменили АТС: {id: 'station' | 'logout' |
+        'busy' | 'later' | 'session' | ''} — смысл у phone_station выше."""
         requester_id, _scope = _manager(department_id)
         payload = request.get_json(silent=True) or {}
         user_ids = payload.get('user_ids')
@@ -1108,7 +1116,20 @@ def build_dial_list_blueprint(*, db, require_api_key, build_cors_preflight_respo
         result = svc.set_line_modes(department_id, payload.get('mode'), user_ids=user_ids,
                                     all_lines=payload.get('all') is True, changed_by=requester_id,
                                     unit_id=payload.get('unit_id'))
-        return jsonify({"status": "success", **result}), 200
+        # Одного дожидаемся — руководителю видно, перешёл ли телефон; пачку — нет: каждый ждёт свои секунды.
+        station = result.get("station_changed") or []
+        phones = {str(uid): _change_station(uid, requester_id, wait=len(station) == 1) for uid in station}
+        return jsonify({"status": "success", **result, "phones": phones}), 200
+
+    def _change_station(user_id, requester_id, wait=False):
+        """Телефон — на другую АТС (режим «Вход»). Режим уже записан: сбой связи с телефоном его не отменяет."""
+        if phone_station is None:
+            return ''
+        try:
+            return phone_station(user_id, requester_id, wait=wait) or ''
+        except Exception:
+            log.exception("dial_list: телефон сотрудника %s не перешёл на другую АТС", user_id)
+            return ''
 
     @bp.route('/api/dial_list/departments/<int:department_id>/lines/assign', methods=['POST', 'OPTIONS'])
     @require_api_key

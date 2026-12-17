@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
-"""Смена АТС сотруднику СЗоВ — телефон входит заново (phone_control/relogin.py).
+"""Смена АТС сотруднику СЗоВ — телефон переходит на неё (phone_control/relogin.py).
 
-Учётку АТС телефон берёт только при входе. Супервайзер посадил человека на линию обзвона (Binotel) или
-снял с неё (линия СЗоВ на FreePBX, 12.2026) — не вышедший из аккаунта телефон остался бы на прежней
-станции с провайдером новой: статусы ушли бы мимо, а номер стоял бы в очереди без паузы.
+Супервайзер посадил человека на линию обзвона (Binotel), снял с неё (линия СЗоВ на FreePBX, 12.2026) или
+переключил «Вход». Телефон 3.22.83+ переходит сам по команде station; прежний берёт учётку только при входе —
+не выйдя из аккаунта, он остался бы на прежней станции с провайдером новой: статусы ушли бы мимо, а номер
+стоял бы в очереди без паузы.
 """
 
 import contextlib
@@ -86,6 +87,23 @@ class ReloginTests(unittest.TestCase):
         off = device(stream_id=None, stream_at=None, last_seen_at=NOW - timedelta(hours=9))
         result, created, db = self.run_request([off], sessions=['s-1', 's-2'])
         self.assertEqual((result, created, db.revoked), (relogin.NEXT_START, [], ['s-1', 's-2']))
+
+    def test_new_phone_moves_by_itself(self):
+        for version in ('3.22.83', '3.23.0', '4.0'):
+            result, created, db = self.run_request([device(version=version)], [{'done_at': NOW, 'result': rules.RESULT_OK}])
+            self.assertEqual((result, created[0]['kind'], db.revoked), (relogin.MOVED, rules.KIND_STATION, []), version)
+        for version in ('3.22.82', '', None):
+            _result, created, _db = self.run_request([device(version=version)], [{'done_at': NOW, 'result': rules.RESULT_OK}])
+            self.assertEqual(created[0]['kind'], rules.KIND_LOGOUT, version)
+
+    def test_new_phone_switched_off_keeps_its_session(self):
+        """Он сверится с сервером при запуске и перейдёт — заставлять входить заново незачем."""
+        off = device(version='3.22.83', stream_id=None, stream_at=None, last_seen_at=NOW - timedelta(hours=9))
+        result, created, db = self.run_request([off], sessions=['s-1'])
+        self.assertEqual((result, created, db.revoked), (relogin.MOVES_LATER, [], []))
+
+    def test_supervisor_menu_does_not_offer_the_station_command(self):
+        self.assertNotIn(rules.KIND_STATION, rules.KINDS)
 
     def test_person_without_a_phone_is_left_alone(self):
         result, created, db = self.run_request([])

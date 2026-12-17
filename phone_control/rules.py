@@ -43,6 +43,10 @@ COMMAND_TTL_MAX_SEC = 900
 KIND_SET_STATUS = 'set_status'
 KIND_LOGOUT = 'logout'
 KINDS = (KIND_SET_STATUS, KIND_LOGOUT)
+# Человеку сменили АТС (phone_control/relogin.py): телефон STATION_MIN_VERSION+ перечитывает учётку и перезапускается
+# сам, без нового входа. Руководителю в меню статуса эта команда не нужна — её нет в KINDS.
+KIND_STATION = 'station'
+STATION_MIN_VERSION = (3, 22, 83)
 
 # Коды статусов — те же, что у телефона в status_profile (ICoreStatusFromCode): телефон знает их все.
 STATUS_LABELS = {
@@ -209,7 +213,15 @@ def command_state(command, now):
     return 'delivered' if command.get('delivered_at') is not None else 'pending'
 
 
+def knows_station(device):
+    """Телефон этого компьютера умеет команду KIND_STATION."""
+    parts = re.findall(r'\d+', str((device or {}).get('version') or ''))
+    return tuple(int(part) for part in parts[:3]) >= STATION_MIN_VERSION
+
+
 def describe_command(kind, status):
+    if kind == KIND_STATION:
+        return 'перейти на другую АТС'
     if kind == KIND_LOGOUT:
         return 'Выйти из iCORE Phone'
     return 'Статус «%s»' % STATUS_LABELS.get(status, status or '?')

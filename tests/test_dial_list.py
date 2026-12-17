@@ -367,7 +367,7 @@ class LinesTests(unittest.TestCase):
         # Привязки сотрудников других отделов к линиям, замок линии и поиск того, кто её
         # держит, — своя тема (tests/test_dial_list_line_members.py); здесь привязок нет,
         # а линию держит тот, у кого она в SIP-настройках.
-        svc.line_member = lambda uid: None
+        svc.line_member = lambda uid, seat=False: None
         svc._line_lock = lambda dep, number: contextlib.nullcontext(None)
         svc._line_holder = lambda cur, dep, number, exclude_user_id=None: next(
             (u for u in users if u["sip_number"] == number and u["id"] != exclude_user_id), None)

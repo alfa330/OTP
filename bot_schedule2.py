@@ -59123,9 +59123,17 @@ try:
             return ''
         return phone_relogin.request(db, user_id, created_by=requester_id)
 
+    def _dial_list_phone_station(user_id, requester_id, wait=False):
+        """Режим «Вход» включили или выключили (владелец 18.12.2026): линия обзвона за человеком, а АТС у
+        телефона другая — он переходит на неё сам, прежние версии входят заново."""
+        from phone_control import relogin as phone_relogin
+        return phone_relogin.request(db, user_id, created_by=requester_id,
+                                     wait_seconds=phone_relogin.WAIT_SECONDS if wait else 0)
+
     _dial_list_bp = build_dial_list_blueprint(
         db=db,
         phone_relogin=_dial_list_phone_relogin,
+        phone_station=_dial_list_phone_station,
         require_api_key=require_api_key,
         build_cors_preflight_response=_build_cors_preflight_response,
         resolve_requester=_resolve_requester,
@@ -59168,6 +59176,8 @@ try:
     )
     app.register_blueprint(_dial_list_bp)
     _dial_list_service = _dial_list_bp.service
+    # Просьба «после итога» исполняется из ручек телефона — руководителя, который ждал бы ответа, там нет.
+    _dial_list_service.on_station_changed = _dial_list_phone_station
     logging.info("Раздел «Удаленный КЦ»: Blueprint подключён на /api/operator/dial_list")
     # «Воронка найма» слушает вебхук Binotel «API Call Completed» (владелец 30.10.2026): звонки с линий
     # рекрутеров и входящие на них ложатся в карточки кандидатов с исходом, длительностью и записью.
@@ -60321,14 +60331,17 @@ try:
 
     def _szov_line_live_statuses(operator_ids):
         """Статусы iCORE Phone; у сидящих на линиях удалённого КЦ рабочий статус — «Обзвон»: телефон
-        у них на другой АТС, и «Активный» из неё показал бы свободным того, кто звонка не примет."""
+        у них на другой АТС, и «Активный» из неё показал бы свободным того, кто звонка не примет. В режиме
+        «Вход» (dial_list.service.INBOUND_UNIT) телефон на линии СЗоВ — статус настоящий."""
         statuses = dict(db.get_operator_live_statuses(operator_ids) or {})
         if not statuses:
             return statuses
         try:
             with db._get_cursor() as cursor:
-                cursor.execute("SELECT user_id FROM dial_list_line_members"
-                               " WHERE released_at IS NULL AND user_id = ANY(%s)", (sorted(statuses),))
+                cursor.execute("SELECT m.user_id FROM dial_list_line_members m"
+                               " WHERE m.released_at IS NULL AND m.user_id = ANY(%s)"
+                               " AND NOT EXISTS (SELECT 1 FROM dial_list_operator_modes mo WHERE mo.user_id = m.user_id"
+                               " AND mo.department_id = 0 AND mo.host_department_id = m.department_id)", (sorted(statuses),))
                 seated = {int(row[0]) for row in cursor.fetchall()}
         except Exception:
             logging.exception("Табло СЗоВ · Линия: кто на обзвоне, не прочиталось")
