@@ -603,7 +603,8 @@ def test_cards_and_requests_visibility():
     assert access.can_unlink(anna, manual, TEZ) and access.can_unlink(head, manual, TEZ)
     assert not access.can_unlink(boris, manual, TEZ)
     assert not access.can_unlink(head, {'origin': 'tez', 'created_by': 30}, TEZ)
-    assert access.capabilities(head) == {'manage': True, 'managed_department_ids': [TEZ], 'board_department_ids': [],
+    assert access.capabilities(head) == {'manage': True, 'managed_department_ids': [TEZ],
+                                         'settings_department_ids': [TEZ], 'board_department_ids': [],
                                          'card': True, 'card_department_id': TEZ, 'global_admin': False}
 
 
@@ -651,11 +652,42 @@ def test_ooz_operators_run_the_tez_board_like_their_head():
         assert not access.phone_card_enabled(worker) and not access.is_global_admin(worker)
         assert not access.can_view_card(worker, {'operator_id': 30, 'department_id': TEZ})
         assert access.capabilities(worker) == {'manage': False, 'managed_department_ids': [],
+                                               'settings_department_ids': [],
                                                'board_department_ids': [TEZ], 'card': False,
                                                'card_department_id': None, 'global_admin': False}
         assert not access.can_open_section(_ctx(user_id, 'operator', OOZ, groups=[40], status='fired'))
     colleague = _ctx(524, 'operator', OOZ, groups=[40])
     assert not access.can_open_section(colleague) and not access.can_view_request(colleague, request)
+
+
+def test_settings_editor_edits_the_tez_settings_but_is_not_a_manager(monkeypatch):
+    """Владелец, 17.12.2026: главе ООЗ — правка всей вкладки «Настройки» Тез КЦ (карточка в
+    телефоне, причины, адресаты, алерты). «Отчёт» и «Обращения» отдела это право не открывает.
+    Выдано учётке: тот же профиль с другим id и сотрудники ООЗ настроек не правят."""
+    assert access.SETTINGS_USER_IDS == {'tez': (476,)}
+    dana = _ctx(476, 'admin', OOZ, headed=[OOZ])
+    assert access.settings_department_ids(dana) == [TEZ] and access.can_edit_settings(dana, TEZ)
+    assert access.can_open_section(dana) and access.section_department_ids(dana) == [TEZ]
+    assert not access.can_manage(dana, TEZ) and not access.sees_all(dana, TEZ)
+    assert not access.has_journal(dana, TEZ) and access.managed_department_ids(dana) == []
+    assert access.capabilities(dana)['settings_department_ids'] == [TEZ]
+    assert not access.can_edit_settings(dana, None) and not access.can_edit_settings(dana, OP)
+    # Руководителю отдела настройки — по должности, без списка.
+    head = _ctx(300, 'admin', TEZ, headed=[TEZ])
+    assert access.can_edit_settings(head, TEZ) and access.settings_department_ids(head) == [TEZ]
+    for other in (_ctx(477, 'admin', OOZ, headed=[OOZ]), _ctx(523, 'operator', OOZ, groups=[40]),
+                  _ctx(30, 'operator', TEZ, groups=[34])):
+        assert not access.can_edit_settings(other, TEZ) and access.settings_department_ids(other) == []
+    assert access.settings_department_ids(_ctx(476, 'admin', OOZ, status='fired')) == []
+    other_copy = _ctx(476, 'admin', OOZ, headed=[OOZ],
+                      departments={999: {'enabled': False, 'group_ids': [], 'code': 'TEZ'}})
+    assert access.settings_department_ids(other_copy) == [999] and not access.can_manage(other_copy, 999)
+    # Одни настройки, без доски, тоже открывают раздел: его настраивают и до включения.
+    monkeypatch.setattr(access, 'BOARD_USER_IDS', {})
+    only_settings = _ctx(476, 'admin', OOZ, headed=[OOZ],
+                         departments={TEZ: {'enabled': False, 'group_ids': [], 'code': 'tez'}})
+    assert access.board_department_ids(only_settings) == [] and not access.works_board(only_settings, TEZ)
+    assert access.can_open_section(only_settings) and access.section_department_ids(only_settings) == [TEZ]
 
 
 def test_journal_tab_is_for_managers_and_card_operators():

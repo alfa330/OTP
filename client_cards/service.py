@@ -1046,7 +1046,7 @@ class ClientCardsService:
 
     def send_test_alert(self, ctx, department_id):
         """Проверочное сообщение по адресам алертов: дошло ли оно — руководитель видит сам."""
-        if not access.can_manage(ctx, department_id):
+        if not access.can_edit_settings(ctx, department_id):
             raise CardError('Настройки раздела вам не открыты', 'CARD_FORBIDDEN', 403)
         with self._cursor() as cursor:
             recipients = queries.alert_recipients(cursor, department_id)

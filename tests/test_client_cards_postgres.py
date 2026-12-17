@@ -2446,6 +2446,61 @@ def test_api_management(api):
     assert api.post('/alerts/test', json={})[0] == 403
 
 
+def test_api_settings_editor(api, monkeypatch):
+    """Владелец, 17.12.2026: главе ООЗ — правка всей вкладки «Настройки» Тез КЦ поимённо
+    (access.SETTINGS_USER_IDS, здесь подменён на ведущего доску). Экран отдаёт ей то же, что
+    руководителю для настроек, ручки настроек пускают, а «Отчёт» и журнал отдела — нет."""
+    w = api.w
+    # Без выдачи настроек у ведущего доску нет.
+    assert api.get('', user=BOARDER)[1]['can_settings'] is False
+    assert api.put('/settings', user=BOARDER, json={'wrapup_sec': 30})[0] == 403
+
+    monkeypatch.setattr(access, 'SETTINGS_USER_IDS', {'tez': (BOARDER,)})
+    status, screen = api.get('', user=BOARDER)
+    assert status == 200 and screen['department_id'] == TEZ
+    assert (screen['can_settings'], screen['can_manage'], screen['can_journal']) == (True, False, False)
+    assert screen['settings']['group_ids'] == [GROUP_TP] and screen['settings']['wrapup_sec'] == 60
+    assert sorted(group['id'] for group in screen['groups']) == [GROUP_TP, GROUP_OP]
+    assert sorted(chat['chat_id'] for chat in screen['chats']) == sorted([CHAT_FINANCE, CHAT_ALERTS])
+    assert screen['head'] == {'name': 'Глава Теза', 'has_telegram': True} and 'alerts_log' in screen
+    assert screen['destinations'][0]['chat_id'] == CHAT_FINANCE
+    assert screen['capabilities']['settings_department_ids'] == [TEZ]
+    # Руководителю — как было; оператору настроек по-прежнему нет.
+    head = api.get('', user=HEAD)[1]
+    assert (head['can_settings'], head['can_manage']) == (True, True)
+    operator = api.get('')[1]
+    assert operator['can_settings'] is False and operator['settings'] == {'enabled': True}
+
+    # Все четыре блока: карточка в телефоне, причины, адресаты, алерты.
+    status, body = api.put('/settings', user=BOARDER, json={
+        'department_id': TEZ, 'wrapup_sec': 90, 'group_ids': [GROUP_TP, GROUP_OP], 'alert_chat_id': CHAT_ALERTS})
+    assert status == 200 and body['settings']['wrapup_sec'] == 90
+    assert body['settings']['group_ids'] == [GROUP_TP, GROUP_OP]
+    assert body['settings']['updated_by_name'] == 'Ведущий Доски'
+    status, body = api.post('/categories', user=BOARDER, json={'title': 'Регистрация'})
+    assert status == 201 and body['categories'][-1]['title'] == 'Регистрация'
+    created_category = body['categories'][-1]['id']
+    assert api.patch('/categories/%d' % created_category, user=BOARDER, json={'title': 'Регистрация водителя'})[0] == 200
+    ids = [node['id'] for node in body['categories'] if node.get('parent_id') is None]
+    assert api.post('/categories/reorder', user=BOARDER, json={'ids': ids[::-1]})[0] == 200
+    assert api.delete('/categories/%d' % created_category, user=BOARDER)[0] == 200
+    status, body = api.post('/destinations', user=BOARDER, json={'title': 'ООЗ', 'chat_id': CHAT_ALERTS})
+    assert status == 201 and body['destinations'][-1]['title'] == 'ООЗ'
+    assert api.patch('/destinations/%d' % body['destinations'][-1]['id'], user=BOARDER,
+                     json={'is_active': False})[0] == 200
+    sent_before = len(w.outbox.messages)
+    status, body = api.post('/alerts/test', user=BOARDER, json={})
+    assert status == 200 and body['errors'] == []
+    assert CHAT_ALERTS in [message['chat_id'] for message in w.outbox.messages[sent_before:]]
+
+    # Не руководитель: отчёт и журнал отдела закрыты по-прежнему.
+    status, body = api.get('/report', user=BOARDER)
+    assert (status, body['code']) == (403, 'CLIENT_CARDS_FORBIDDEN')
+    assert api.get('/journal', user=BOARDER)[1]['own_only'] is True
+    # Выдать раздел другому отделу — только администратору компании.
+    assert api.post('/departments', user=BOARDER, json={'department_id': OP})[0] == 403
+
+
 def test_api_card_record(api):
     w = api.w
     card_id = api.post('/phone/calls', json={'phone': PHONE, 'direction': 'in', 'call_key': 'rec-1'})[1]['card']['id']

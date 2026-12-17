@@ -36,7 +36,7 @@ Blueprint собирается фабрикой и получает зависи
     POST   /requests/<id>/retry              отправить ещё раз
     GET    /requests/<id>/files/<message>    вложение переписки
 
-Раздел портала (руководитель):
+Раздел портала (руководитель; настройки — и выданным поимённо):
     GET    ''                                экран: права, отделы, настройки, справочники
     PUT    /settings                         настройки отдела
     POST   /departments                      выдать раздел отделу (глобальный админ)
@@ -324,15 +324,22 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
             }
         return payload
 
-    def _managed_department(ctx, raw):
-        """Отдел, которым человек руководит: названный в запросе или единственный."""
-        managed = access.managed_department_ids(ctx)
+    def _named_or_only(allowed, raw, message):
+        """Отдел из разрешённых: названный в запросе или единственный."""
         department_id = _int(raw)
-        if department_id is None and len(managed) == 1:
-            department_id = managed[0]
-        if department_id is None or department_id not in managed:
-            raise CardError('Настройки раздела вам не открыты', 'CLIENT_CARDS_FORBIDDEN', 403)
+        if department_id is None and len(allowed) == 1:
+            department_id = allowed[0]
+        if department_id is None or department_id not in allowed:
+            raise CardError(message, 'CLIENT_CARDS_FORBIDDEN', 403)
         return department_id
+
+    def _managed_department(ctx, raw):
+        """Отдел, которым человек руководит, — для отчёта."""
+        return _named_or_only(access.managed_department_ids(ctx), raw, 'Отчёт отдела вам не открыт')
+
+    def _settings_department(ctx, raw):
+        """Отдел, настройки которого человек правит: руководитель и выданные поимённо."""
+        return _named_or_only(access.settings_department_ids(ctx), raw, 'Настройки раздела вам не открыты')
 
     def _section_department(ctx, raw):
         """Отдел, данные которого человек смотрит: названный или первый из открытых."""
@@ -351,6 +358,9 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
         """Экран раздела: права, отделы, настройки и справочники выбранного отдела."""
         department_id = _section_department(ctx, request.args.get('department_id'))
         manage = access.can_manage(ctx, department_id)
+        # Вкладка «Настройки» — руководителю и тем, кому её выдали поимённо: им нужны полные
+        # настройки, скрытые причины и адресаты, группы, чаты и журнал алертов.
+        edit_settings = access.can_edit_settings(ctx, department_id)
         with db._get_cursor() as cursor:
             settings = queries.get_settings(cursor, department_id)
             payload = {
@@ -358,21 +368,24 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
                 'departments': queries.departments(cursor, access.section_department_ids(ctx)),
                 'department_id': department_id,
                 'user_id': ctx['user_id'],
+                # «Отчёт» — руководителю; «Настройки» — по can_settings.
                 'can_manage': manage,
+                'can_settings': edit_settings,
                 # Доска «Запросы»: переносить карточки — тем, кто её ведёт; вкладка «Обращения» —
                 # руководителю и оператору с карточкой (ведущему доску своих обращений нет).
                 'can_move': access.works_board(ctx, department_id),
                 'can_journal': access.has_journal(ctx, department_id),
                 'request_stages': rules.request_stages(),
-                'settings': public_settings(settings) if manage else {'enabled': bool(settings['enabled'])},
-                'categories': queries.categories(cursor, department_id, include_inactive=manage),
-                'destinations': [public_destination(item, manage=manage) for item in
-                                 queries.destinations(cursor, department_id, include_inactive=manage)],
+                'settings': (public_settings(settings) if edit_settings
+                             else {'enabled': bool(settings['enabled'])}),
+                'categories': queries.categories(cursor, department_id, include_inactive=edit_settings),
+                'destinations': [public_destination(item, manage=edit_settings) for item in
+                                 queries.destinations(cursor, department_id, include_inactive=edit_settings)],
                 'unread_requests': queries.unread_total(cursor, ctx['user_id']),
                 'tez': {'source': service.tez_source(), 'admin_url': service.admin_url()},
                 'server_time': _iso(rules.now_almaty()),
             }
-            if manage:
+            if edit_settings:
                 payload['groups'] = queries.department_groups(cursor, department_id)
                 payload['chats'] = queries.bot_chats(cursor)
                 payload['head'] = queries.department_head(cursor, department_id)
@@ -614,12 +627,12 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
                          download_name=found.get('name') or ('file-%s' % message_id),
                          as_attachment=not (mime.startswith('image/') or mime.startswith('video/')))
 
-    # ─── Настройки (руководитель) ────────────────────────────────────────────
+    # ─── Настройки (руководитель и выданные поимённо) ────────────────────────
 
     @cards_route('/settings', methods=('PUT',))
     def client_cards_settings(ctx):
         data = _json()
-        department_id = _managed_department(ctx, data.get('department_id'))
+        department_id = _settings_department(ctx, data.get('department_id'))
         fields = {}
         if 'enabled' in data:
             fields['enabled'] = bool(data.get('enabled'))
@@ -662,7 +675,7 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
 
     def _category_for(cursor, ctx, category_id):
         category = queries.get_category(cursor, category_id)
-        if not category or not access.can_manage(ctx, category['department_id']):
+        if not category or not access.can_edit_settings(ctx, category['department_id']):
             raise CardError('Причина не найдена', 'CLIENT_CARDS_NOT_FOUND', 404)
         return category
 
@@ -673,7 +686,7 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
     def client_cards_category_create(ctx):
         """Новая причина; titles — сразу несколько (вставленный список, по строке на причину)."""
         data = _json()
-        department_id = _managed_department(ctx, data.get('department_id'))
+        department_id = _settings_department(ctx, data.get('department_id'))
         raw = data.get('titles') if isinstance(data.get('titles'), list) else [data.get('title')]
         titles = [title for title in (rules.clean_text(item, TITLE_LIMIT) for item in raw) if title]
         if not titles:
@@ -730,7 +743,7 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
     @cards_route('/categories/reorder', methods=('POST',))
     def client_cards_category_reorder(ctx):
         data = _json()
-        department_id = _managed_department(ctx, data.get('department_id'))
+        department_id = _settings_department(ctx, data.get('department_id'))
         ids = [value for value in (_int(x) for x in (data.get('ids') or [])) if value is not None]
         with db._get_cursor() as cursor:
             queries.reorder_categories(cursor, department_id, _int(data.get('parent_id')), ids,
@@ -774,7 +787,7 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
     @cards_route('/destinations', methods=('POST',))
     def client_cards_destination_create(ctx):
         data = _json()
-        department_id = _managed_department(ctx, data.get('department_id'))
+        department_id = _settings_department(ctx, data.get('department_id'))
         with db._get_cursor() as cursor:
             fields = _destination_fields(cursor, data, creating=True)
             queries.create_destination(cursor, department_id, fields, by=ctx['user_id'], now=rules.now_almaty())
@@ -784,7 +797,7 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
     def client_cards_destination(destination_id, ctx):
         with db._get_cursor() as cursor:
             destination = queries.get_destination(cursor, destination_id)
-            if not destination or not access.can_manage(ctx, destination['department_id']):
+            if not destination or not access.can_edit_settings(ctx, destination['department_id']):
                 return _bad('Адресат не найден', 'CLIENT_CARDS_NOT_FOUND', 404)
             if request.method == 'DELETE':
                 # С адресатом, которому уже писали, остаётся переписка — его скрывают.
@@ -799,7 +812,7 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
 
     @cards_route('/alerts/test', methods=('POST',))
     def client_cards_alert_test(ctx):
-        department_id = _managed_department(ctx, _json().get('department_id'))
+        department_id = _settings_department(ctx, _json().get('department_id'))
         return jsonify(service.send_test_alert(ctx, department_id))
 
     # ─── Журнал и отчёт ──────────────────────────────────────────────────────

@@ -99,14 +99,17 @@ export default function ClientCardsView({ apiBaseUrl, withAccessTokenHeader, sho
     }, [focusRequest?.requestId, focusRequest?.nonce]);
 
     const canManage = Boolean(boot?.can_manage);
+    // «Настройки» — руководителю и тем, кому их выдали поимённо (без «Отчёта»). Сервер до
+    // этого флага его не присылал: тогда настройки — по праву руководителя, как раньше.
+    const canSettings = Boolean(boot?.can_settings ?? boot?.can_manage);
     // «Обращения» — руководителю и оператору с карточкой; ведущему доску своих обращений нет.
     const canJournal = boot?.can_journal !== false;
     const tabs = useMemo(() => [
         { value: 'requests', label: 'Запросы', count: boot?.unread_requests || undefined },
         canJournal && { value: 'journal', label: 'Обращения' },
         canManage && { value: 'report', label: 'Отчёт' },
-        canManage && { value: 'settings', label: 'Настройки' },
-    ].filter(Boolean), [canManage, canJournal, boot?.unread_requests]);
+        canSettings && { value: 'settings', label: 'Настройки' },
+    ].filter(Boolean), [canManage, canSettings, canJournal, boot?.unread_requests]);
     const active = tabs.some((item) => item.value === tab) ? tab : 'requests';
     const chooseTab = (value) => {
         setTab(value);
@@ -137,7 +140,7 @@ export default function ClientCardsView({ apiBaseUrl, withAccessTokenHeader, sho
             <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
                 <div className="min-w-0">
                     <h1 className="text-[22px] font-semibold tracking-tight text-slate-900">Запросы КЦ</h1>
-                    {canManage && !boot.settings.enabled && (
+                    {canSettings && !boot.settings.enabled && (
                         <p className="mt-0.5 text-[12.5px] text-amber-700">
                             Карточка операторам ещё не включена — заведите причины и включите её во вкладке «Настройки».
                         </p>
@@ -169,7 +172,7 @@ export default function ClientCardsView({ apiBaseUrl, withAccessTokenHeader, sho
                             onOpenRequest={(id) => { setFocus(id); chooseTab('requests'); }} />
             )}
             {active === 'report' && canManage && <ReportTab api={api} departmentId={departmentId} toast={toast} />}
-            {active === 'settings' && canManage && (
+            {active === 'settings' && canSettings && (
                 <SettingsTab api={api} boot={boot} toast={toast} onBoot={mergeBoot} onReload={() => load(departmentId)} />
             )}
         </>,

@@ -13,6 +13,8 @@
     ведущий доску (поимённо)   доска «Запросы» отдела целиком: все запросы, перенос по
                                стадиям, переписка с оператором; обращения, отчёт и
                                настройки отдела — нет
+    правит настройки           вкладка «Настройки» отдела целиком: карточка в телефоне,
+    (поимённо)                 причины, адресаты, алерты; обращения и отчёт — нет
     остальные сотрудники       карточка в телефоне; в портале — свои запросы и
     отдела                     ответы по ним, свои обращения
 
@@ -37,6 +39,14 @@ _INACTIVE_STATUSES = ('fired', 'dismissal')
 # рядовые, поэтому раздел открывается после QR, как и другие разделы с данными водителей.
 BOARD_USER_IDS = {
     'tez': (476, 523, 619, 620),
+}
+
+# Кто, кроме руководителей отдела, правит его вкладку «Настройки» целиком (карточка в
+# телефоне, причины, адресаты запросов, алерты): {код отдела: (id учёток)}. Это право не
+# руководителя: «Обращения» и «Отчёт» отдела оно не открывает. 17.12.2026 — главе ООЗ по
+# Тез КЦ, по слову владельца. Выдано учётке, а не должности, как доска выше.
+SETTINGS_USER_IDS = {
+    'tez': (476,),
 }
 
 
@@ -110,13 +120,31 @@ def phone_card_enabled(ctx):
     return bool(groups & {int(x) for x in (ctx.get('group_ids') or ()) if x})
 
 
-def board_department_ids(ctx):
-    """Отделы, доску «Запросы» которых человек ведёт поимённо (BOARD_USER_IDS)."""
+def _named_department_ids(ctx, grants):
+    """Выданные отделы, где учётка стоит в поимённом списке {код отдела: (id учёток)}."""
     if not is_working(ctx):
         return []
     user_id = int(ctx.get('user_id') or 0)
     return sorted(department_id for department_id, settings in _provided(ctx).items()
-                  if user_id in BOARD_USER_IDS.get(str((settings or {}).get('code') or '').strip().lower(), ()))
+                  if user_id in grants.get(str((settings or {}).get('code') or '').strip().lower(), ()))
+
+
+def board_department_ids(ctx):
+    """Отделы, доску «Запросы» которых человек ведёт поимённо (BOARD_USER_IDS)."""
+    return _named_department_ids(ctx, BOARD_USER_IDS)
+
+
+def settings_department_ids(ctx):
+    """Отделы, вкладку «Настройки» которых человек правит: где руководит и поимённо
+    (SETTINGS_USER_IDS)."""
+    if not is_working(ctx):
+        return []
+    return sorted(set(managed_department_ids(ctx)) | set(_named_department_ids(ctx, SETTINGS_USER_IDS)))
+
+
+def can_edit_settings(ctx, department_id):
+    """Править настройки отдела: карточку в телефоне, причины, адресатов, алерты."""
+    return department_id is not None and int(department_id) in settings_department_ids(ctx)
 
 
 def works_board(ctx, department_id):
@@ -131,18 +159,20 @@ def can_open_section(ctx):
     """Пускать ли в раздел портала. Проверяется на КАЖДОМ роуте; тот же ответ портал
     получает флагом client_cards_access в профиле и по нему рисует пункт меню.
 
-    Руководителю — всегда (ему настраивать раздел до включения). Ведущему доску — всегда:
-    запросы приходят к нему от операторов. Сотруднику отдела — когда карточка ему
-    включена: до этого у него нет ни обращений, ни запросов.
+    Руководителю и тому, кто правит настройки, — всегда: настраивают раздел до включения.
+    Ведущему доску — всегда: запросы приходят к нему от операторов. Сотруднику отдела —
+    когда карточка ему включена: до этого у него нет ни обращений, ни запросов.
     """
     if not is_working(ctx):
         return False
-    return bool(managed_department_ids(ctx)) or bool(board_department_ids(ctx)) or phone_card_enabled(ctx)
+    return (bool(settings_department_ids(ctx)) or bool(board_department_ids(ctx))
+            or phone_card_enabled(ctx))
 
 
 def section_department_ids(ctx):
-    """Отделы, данные которых человек видит в разделе: где руководит, чью доску ведёт и свой."""
-    ids = set(managed_department_ids(ctx)) | set(board_department_ids(ctx))
+    """Отделы, данные которых человек видит в разделе: где руководит, где правит настройки,
+    чью доску ведёт и свой."""
+    ids = set(settings_department_ids(ctx)) | set(board_department_ids(ctx))
     own = card_department_id(ctx)
     if own is not None and phone_card_enabled(ctx):
         ids.add(own)
@@ -218,6 +248,7 @@ def capabilities(ctx):
     return {
         'manage': bool(managed),
         'managed_department_ids': managed,
+        'settings_department_ids': settings_department_ids(ctx),
         'board_department_ids': board_department_ids(ctx),
         'card': phone_card_enabled(ctx),
         'card_department_id': card_department_id(ctx),
