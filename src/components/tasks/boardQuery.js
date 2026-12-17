@@ -11,15 +11,26 @@
 import { projectQueryParams, sectionQueryParams } from './taskProjects.js';
 import { BOARD_SCOPE_PERSONAL } from './taskBoardLink.js';
 
-/** Колонка доски = свой срез статусов. Порядок ключей совпадает с BOARD_COLUMNS. */
+/** Колонка доски = свой срез статусов. Порядок ключей совпадает с BOARD_COLUMNS.
+    Неактуальные (17.12.2026) стоят только в своей колонке — статус у них прежний,
+    поэтому остальные колонки отсекают их явно, не надеясь на умолчание сервера. */
 export const BOARD_COLUMN_QUERY = {
-  todo:     { status: 'assigned', backlog: 'exclude' },
-  backlog:  { backlog: 'only' },
-  progress: { status: 'in_progress', backlog: 'exclude' },
-  returned: { status: 'returned', backlog: 'exclude' },
-  review:   { status: 'completed', backlog: 'exclude' },
-  done:     { status: 'accepted', backlog: 'exclude' },
+  todo:       { status: 'assigned', backlog: 'exclude', irrelevant: 'exclude' },
+  backlog:    { backlog: 'only', irrelevant: 'exclude' },
+  progress:   { status: 'in_progress', backlog: 'exclude', irrelevant: 'exclude' },
+  returned:   { status: 'returned', backlog: 'exclude', irrelevant: 'exclude' },
+  review:     { status: 'completed', backlog: 'exclude', irrelevant: 'exclude' },
+  done:       { status: 'accepted', backlog: 'exclude', irrelevant: 'exclude' },
+  irrelevant: { irrelevant: 'only' },
 };
+
+/**
+ * Пришла ли колонка «Неактуальные» от сервера, который её знает. Сайт выезжает
+ * раньше сервера: старый сервер параметр irrelevant молча пропустит и отдаст в
+ * колонку все задачи подряд. Новый называет срез (irrelevant_filter) — без него
+ * колонку считаем пустой.
+ */
+export const irrelevantColumnServed = (data) => data?.irrelevant_filter === 'only';
 
 /**
  * Сколько карточек подгружать за раз: в канбане — в каждую колонку, в бэклоге и

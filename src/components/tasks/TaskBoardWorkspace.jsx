@@ -7,10 +7,10 @@ import FullscreenSheet from '../common/FullscreenSheet';
 import InfoHint from '../common/InfoHint';
 import useIsMobileShell from '../common/useIsMobileShell';
 import { ACTION_NEED_META } from './taskActionNeeds';
-import { BOARD_CHUNK_SIZES, DEFAULT_BOARD_CHUNK, normalizeBoardChunk, resolveScopeTarget, scopeQueryParams } from './boardQuery';
+import { BOARD_CHUNK_SIZES, DEFAULT_BOARD_CHUNK, irrelevantColumnServed, normalizeBoardChunk, resolveScopeTarget, scopeQueryParams } from './boardQuery';
 import { BOARD_SEARCH_PAGE, OPEN_WINDOW_SELECTOR, SEARCH_TIER_PARTIAL, foundLabel, searchTierOf } from './taskSearch';
 import useTaskBoardSearch from './useTaskBoardSearch';
-import { BOARD_COLUMNS, BOARD_COLUMN_STATE, columnOfTask, mergeBoardRows, overrideFromServer, resolveBoardDrop, sendBoardMove, transientColumnsKnown, visibleBoardColumns } from './boardColumns';
+import { BOARD_COLUMNS, BOARD_COLUMN_STATE, columnOfTask, isTaskIrrelevant, mergeBoardRows, overrideFromServer, resolveBoardDrop, sendBoardMove, transientColumnsKnown, visibleBoardColumns } from './boardColumns';
 import {
   PRIORITY_SCORE_HINT,
   awaitsPriorityScore,
@@ -58,6 +58,7 @@ const COLUMN_DOT = {
   returned: 'bg-rose-500',
   review: 'bg-violet-500',
   done: 'bg-emerald-500',
+  irrelevant: 'bg-slate-300',
 };
 
 const PRIORITY_DOT = {
@@ -165,11 +166,12 @@ const toDatetimeLocalValue = (value) => {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
 };
 
-/** Тон срока: просрочено / горит / спокойно. Задачи в финале сроками не подсвечиваем. */
+/** Тон срока: просрочено / горит / спокойно. Задачи в финале сроками не подсвечиваем,
+    неактуальные — тоже: их сняли с доски, срок им больше не грозит. */
 export const dueTone = (task, now = Date.now()) => {
   const due = parseDate(task?.due_at);
   if (!due) return 'none';
-  if (task?.status === 'accepted' || task?.status === 'completed') return 'done';
+  if (task?.status === 'accepted' || task?.status === 'completed' || isTaskIrrelevant(task)) return 'done';
   const diff = due.getTime() - now;
   if (diff < 0) return 'overdue';
   if (diff < DAY) return 'soon';
@@ -1458,7 +1460,9 @@ const BoardCard = ({
       {/* Совещание суперадминов разбирает «Новую»: балл ставят прямо на карточке,
           и с первым баллом она уходит в бэклог — в очередь уже оценённых. Чужую личную
           задачу (IC-8) суперадмин только смотрит — балла у неё нет. */}
-      {canScore && typeof onSetScore === 'function' && awaitsPriorityScore(task) && !task?.viewer_is_observer && (
+      {/* Неактуальной (17.12.2026) балл не ставят: сервер её не двигает, пока не вернут. */}
+      {canScore && typeof onSetScore === 'function' && awaitsPriorityScore(task) && !task?.viewer_is_observer
+        && !isTaskIrrelevant(task) && (
         <div className="tb-card-score mt-2 flex items-center justify-between gap-2 border-t border-slate-100 pt-2">
           <span className="text-[11px] font-medium text-slate-400">Балл</span>
           <PriorityScoreControl
@@ -1498,22 +1502,26 @@ const BoardView = ({
   onSetScore,
   onDrop,
   isMobileShell = false,
+  // Суперадмин переносит в «Неактуальные»: пустая колонка стоит, чтобы было куда бросить.
+  canDropIrrelevant = false,
 }) => {
   const [dragged, setDragged] = useState(null);
   const [hoverColumn, setHoverColumn] = useState(null);
 
-  // Временная колонка возврата стоит на доске, только пока в ней есть задачи.
+  /* Временные колонки (возврат, «Неактуальные») стоят на доске, только пока в них
+     есть задачи. «Неактуальные» суперадмину видны всегда — кроме телефона: пальцем
+     карточку не перетащить, переносят там кнопкой в карточке задачи. */
   const columns = useMemo(() => visibleBoardColumns((columnId) => Math.max(
     Number(columnMeta[columnId]?.total || 0),
     (tasksByColumn[columnId] || []).length,
-  )), [columnMeta, tasksByColumn]);
+  ), { isSuperAdmin: canDropIrrelevant && !isMobileShell }), [columnMeta, tasksByColumn, canDropIrrelevant, isMobileShell]);
 
   const allowedColumns = useMemo(() => {
     if (!dragged) return null;
     const allowed = new Set();
     columns.forEach((column) => {
       const { type } = dragged.resolve(column.id);
-      if (type === 'board' || type === 'status' || type === 'move') allowed.add(column.id);
+      if (['board', 'status', 'move', 'irrelevant', 'restore'].includes(type)) allowed.add(column.id);
     });
     return allowed;
   }, [dragged, columns]);
@@ -1540,7 +1548,7 @@ const BoardView = ({
      первую непустую из рабочих. */
   const [mobileColumnId, setMobileColumnId] = useState(null);
   const defaultMobileColumnId = useMemo(() => {
-    const busy = columns.find((column) => column.id !== 'backlog'
+    const busy = columns.find((column) => column.id !== 'backlog' && column.id !== 'irrelevant'
       && Number(columnMeta[column.id]?.total || (tasksByColumn[column.id] || []).length) > 0);
     return busy?.id || 'todo';
   }, [columns, columnMeta, tasksByColumn]);
@@ -1587,7 +1595,7 @@ const BoardView = ({
            колонки во всю ширину экрана ничего не отделяет. */
         className={single
           ? 'flex w-full flex-col'
-          : `flex w-[268px] shrink-0 flex-col rounded-[18px] p-2 transition-colors ${
+          : `flex w-[268px] min-w-[232px] shrink flex-col rounded-[18px] p-2 transition-colors ${
             isHover ? 'bg-blue-50/80 ring-1 ring-blue-200' : 'bg-slate-200/50'
           } ${dragged && !isAllowed ? 'opacity-50' : ''}`}
       >
@@ -1706,10 +1714,13 @@ const BoardView = ({
 
   /* Серая подложка колонки — в длину её задач (16.11, просьба владельца): пустая
      «На проверке» не тянется во всю высоту доски. Пока карточку несут, колонки
-     вытягиваются в полный рост — бросить можно и ниже последней карточки. */
+     вытягиваются в полный рост — бросить можно и ниже последней карточки.
+     Колонка — 268 px, а когда их больше, чем помещается (у суперадмина с 17.12.2026
+     всегда стоят «Неактуальные»), каждая сужается до 232 px: шесть колонок встают в
+     окно 1680 px целиком. Не хватает и так — лента вбок, как раньше. */
   return (
     <div className="-mx-1 overflow-x-auto px-1 pb-1">
-      <div className={`flex min-w-max gap-3 ${dragged ? 'items-stretch' : 'items-start'}`}>
+      <div className={`flex gap-3 ${dragged ? 'items-stretch' : 'items-start'}`}>
         {columns.map((column) => renderColumn(column))}
       </div>
     </div>
@@ -2047,6 +2058,10 @@ const TaskBoardWorkspace = ({
   // Суперадмин переносит карточку уволенного исполнителя в любую колонку (onMoveTask).
   isSuperAdmin = false,
   focusRequest = null,
+  /* «Неактуальные» (17.12.2026): перенос туда — окно комментария у раздела
+     (onMarkIrrelevant), возврат — сразу (onRestoreTask, отдаёт записанное или false). */
+  onMarkIrrelevant = null,
+  onRestoreTask = null,
   actionNeedOf,
   isTaskOpen = false,
   onOpenTask,
@@ -2169,11 +2184,13 @@ const TaskBoardWorkspace = ({
       }
     }
     if (columnRequestIdRef.current[columnId] !== requestId || !result) return;
+    // Старый сервер колонку «Неактуальные» не знает и отдал бы в неё все задачи.
+    const served = columnId !== 'irrelevant' || irrelevantColumnServed(result);
     setColumnState((prev) => ({
       ...prev,
       [columnId]: {
-        tasks: Array.isArray(result.tasks) ? result.tasks : [],
-        total: Number(result.total || 0),
+        tasks: served && Array.isArray(result.tasks) ? result.tasks : [],
+        total: served ? Number(result.total || 0) : 0,
         loading: false,
         fetched: true,
       },
@@ -2399,9 +2416,19 @@ const TaskBoardWorkspace = ({
     };
   }, [focusPerson, boardSummary]);
 
+  // В чужих личных досках и на доске сотрудников карточки только смотрят — там колонке
+  // «Неактуальные» стоять пустой незачем.
+  const canDropIrrelevant = isSuperAdmin && typeof onMarkIrrelevant === 'function' && typeof onRestoreTask === 'function'
+    && !peopleBoardsView && !employeesBoard;
   const dropContext = useMemo(
-    () => ({ currentUserId, isAdmin, isSupervisor, isSuperAdmin: isSuperAdmin && typeof onMoveTask === 'function' }),
-    [currentUserId, isAdmin, isSupervisor, isSuperAdmin, onMoveTask]
+    () => ({
+      currentUserId,
+      isAdmin,
+      isSupervisor,
+      isSuperAdmin: isSuperAdmin && typeof onMoveTask === 'function',
+      canMarkIrrelevant: canDropIrrelevant,
+    }),
+    [currentUserId, isAdmin, isSupervisor, isSuperAdmin, onMoveTask, canDropIrrelevant]
   );
 
   // Чужую личную задачу (IC-8) админ только смотрит — план и сроки в ней не двигает.
@@ -2510,8 +2537,21 @@ const TaskBoardWorkspace = ({
       applyMove(task, decision.column);
       return;
     }
+    // В «Неактуальные» — только с комментарием: окно у раздела, карточка ждёт его.
+    if (decision.type === 'irrelevant') {
+      onMarkIrrelevant(task);
+      return;
+    }
+    // Обратно — сразу, карточка встаёт в свою колонку до ответа сервера.
+    if (decision.type === 'restore') {
+      applyOptimistic(task, { irrelevant: null }, async () => {
+        const item = await onRestoreTask(task);
+        return item ? [item] : false;
+      });
+      return;
+    }
     applyBoardPatch(task, decision.patch, decision.patch);
-  }, [dropContext, notify, onStatusAction, applyBoardPatch, applyMove]);
+  }, [dropContext, notify, onStatusAction, applyBoardPatch, applyMove, applyOptimistic, onMarkIrrelevant, onRestoreTask]);
 
   const handleReorder = useCallback((task, rank) => {
     applyBoardPatch(task, { backlog_rank: rank }, { backlog_rank: rank });
@@ -2855,6 +2895,7 @@ const TaskBoardWorkspace = ({
           onApplyPlan={handleApplyPlan}
           onSetScore={handleSetScore}
           onDrop={handleDrop}
+          canDropIrrelevant={canDropIrrelevant}
         />
       )}
 

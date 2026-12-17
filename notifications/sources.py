@@ -489,7 +489,10 @@ def tasks(cursor, viewer, limit):
                    END AS kind
               FROM tasks t
               LEFT JOIN task_action_reads r ON r.task_id = t.id AND r.user_id = %(user_id)s
-             WHERE (t.status = 'completed'
+             -- Неактуальные (17.12.2026) ничьих действий не ждут — те же правила, что
+             -- get_task_action_needs_summary.
+             WHERE t.irrelevant_at IS NULL
+               AND ((t.status = 'completed'
                     AND COALESCE(t.requested_by_id, t.created_by) = %(user_id)s
                     AND (r.task_id IS NULL OR r.kind <> 'review' OR r.seen_at < t.updated_at))
                 -- Единственное уведомление «к сведению», а не «сделай»: работу
@@ -524,7 +527,7 @@ def tasks(cursor, viewer, limit):
                          OR (t.status = 'returned' AND (t.due_at IS NULL OR t.due_at >= %(now)s)
                              AND (r.task_id IS NULL OR r.kind <> 'returned' OR r.seen_at < t.updated_at))
                          OR (t.status = 'assigned' AND (t.due_at IS NULL OR t.due_at >= %(now)s)
-                             AND (r.task_id IS NULL OR r.kind <> 'fresh' OR r.seen_at < t.updated_at))))
+                             AND (r.task_id IS NULL OR r.kind <> 'fresh' OR r.seen_at < t.updated_at)))))
           ) needs
          ORDER BY array_position(
                       ARRAY['overdue', 'returned', 'info', 'review', 'fresh', 'accepted']::text[], kind),
@@ -1657,6 +1660,7 @@ def next_change_at(cursor, viewer):
              WHERE EXISTS (SELECT 1 FROM task_assignees ta
                             WHERE ta.task_id = t.id AND ta.user_id = %(user_id)s)
                AND t.is_backlog = FALSE
+               AND t.irrelevant_at IS NULL
                AND t.status IN ('assigned', 'in_progress', 'returned')
                AND t.due_at > %(now)s""")
 

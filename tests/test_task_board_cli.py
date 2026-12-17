@@ -528,7 +528,7 @@ class BoardColumnsTests(unittest.TestCase):
         block = src[src.index('export const BOARD_COLUMNS = ['):]
         block = block[:block.index('];')]
         frontend = re.findall(r"\{ id: '([a-z]+)',\s+title: '([^']+)'", block)
-        self.assertEqual(len(frontend), 6)
+        self.assertEqual(len(frontend), 7)
         self.assertEqual(list(cli.COLUMN_TITLES), frontend)
 
     def test_task_lands_in_its_column(self):
@@ -542,6 +542,11 @@ class BoardColumnsTests(unittest.TestCase):
         }
         for (status, backlog), column in cases.items():
             self.assertEqual(cli.column_of({'status': status, 'is_backlog': backlog}), column, status)
+            # Неактуальная (17.12.2026) — в своей колонке с любым статусом, как на доске.
+            self.assertEqual(
+                cli.column_of({'status': status, 'is_backlog': backlog, 'irrelevant': {'comment': 'Не нужна'}}),
+                'irrelevant', status,
+            )
 
     @staticmethod
     def _board_output(tasks):
@@ -565,8 +570,14 @@ class BoardColumnsTests(unittest.TestCase):
         # Постоянные колонки печатаются и пустыми.
         self.assertIn('── Новая (0)', quiet)
 
-        loud = self._board_output([{'id': 2, 'status': 'returned', 'subject': 'Вернули'}])
+        self.assertNotIn('Неактуальные', quiet)
+
+        loud = self._board_output([
+            {'id': 2, 'status': 'returned', 'subject': 'Вернули'},
+            {'id': 3, 'status': 'in_progress', 'subject': 'Сняли', 'irrelevant': {'comment': 'Не нужна'}},
+        ])
         self.assertIn('── Возвращено на доработку (1)', loud)
+        self.assertIn('── Неактуальные (1)', loud)
         positions = [loud.index(f'── {title} (') for _key, title in cli.COLUMN_TITLES]
         self.assertEqual(positions, sorted(positions))
 

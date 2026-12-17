@@ -49,9 +49,12 @@ export const isSearchableQuery = (value) => {
 };
 
 /** Что просить у сервера: охват доски + строка поиска + страница. Сводка не нужна. */
+/* Поиск находит и неактуальные задачи (17.12.2026): их ищут, чтобы вспомнить, почему
+   сняли, — карточка в выдаче помечена «Неактуальна». */
 export const searchRequestParams = (scopeParams, query, offset = 0, limit = BOARD_SEARCH_PAGE) => ({
   ...(scopeParams || {}),
   q: String(query || '').trim(),
+  irrelevant: 'include',
   limit,
   offset,
   summary: 0,

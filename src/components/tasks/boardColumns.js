@@ -8,25 +8,36 @@
  * Новых статусов колонки не заводят: это жизненный цикл задачи
  * (assigned → in_progress → completed → accepted, возврат — returned),
  * а бэклог — отдельный флаг is_backlog поверх статуса `assigned`.
+ * «Неактуальные» — тоже признак поверх статуса (task.irrelevant): статус у задачи
+ * остаётся прежним, и вернувшаяся задача встаёт ровно в ту колонку, откуда ушла.
  */
 
 // Расширение в пути обязательно: модуль гоняется тестами через node --test,
 // а там ESM не достраивает '.js' сам, в отличие от сборки Vite.
 import { taskAssignees } from './taskAssignees.js';
 
-/* Порядок слева направо: новое → очередь → работа → возврат → приёмка → итог.
-   «Возвращено на доработку» — временная колонка (transient): её видно, только
-   пока в ней есть задачи, пустая она лишь отнимала бы ширину у доски. */
+/* Порядок слева направо: новое → очередь → работа → возврат → приёмка → итог →
+   снятые. «Возвращено на доработку» — временная колонка (transient): её видно,
+   только пока в ней есть задачи, пустая она лишь отнимала бы ширину у доски.
+   «Неактуальные» (владелец 17.12.2026) переносит только суперадмин: ему пустая
+   колонка нужна, чтобы было куда бросить карточку (superAdminDrop), остальным она
+   видна, только пока в ней что-то есть. */
 export const BOARD_COLUMNS = [
-  { id: 'todo',     title: 'Новая',                   caption: 'Назначены' },
-  { id: 'backlog',  title: 'Бэклог',                  caption: 'Ждут очереди' },
-  { id: 'progress', title: 'В работе',                caption: 'Идут сейчас' },
-  { id: 'returned', title: 'Возвращено на доработку', caption: 'Ждут исправлений', transient: true },
-  { id: 'review',   title: 'На проверке',             caption: 'Ждут приёмки' },
-  { id: 'done',     title: 'Готово',                  caption: 'Приняты' },
+  { id: 'todo',       title: 'Новая',                   caption: 'Назначены' },
+  { id: 'backlog',    title: 'Бэклог',                  caption: 'Ждут очереди' },
+  { id: 'progress',   title: 'В работе',                caption: 'Идут сейчас' },
+  { id: 'returned',   title: 'Возвращено на доработку', caption: 'Ждут исправлений', transient: true },
+  { id: 'review',     title: 'На проверке',             caption: 'Ждут приёмки' },
+  { id: 'done',       title: 'Готово',                  caption: 'Приняты' },
+  { id: 'irrelevant', title: 'Неактуальные',            caption: 'Сняты с доски', transient: true, superAdminDrop: true },
 ];
 
-export const columnOfTask = (task) => {
+/* Неактуальна ли задача: отметку (кто, когда, почему) отдаёт сервер. */
+export const isTaskIrrelevant = (task) => Boolean(task?.irrelevant);
+
+/* Колонка, где задача стоит по своему статусу, — без учёта отметки «неактуальна»:
+   туда она и вернётся из «Неактуальных». */
+export const lifecycleColumnOfTask = (task) => {
   if (task?.is_backlog) return 'backlog';
   switch (task?.status) {
     case 'in_progress':
@@ -42,13 +53,18 @@ export const columnOfTask = (task) => {
   }
 };
 
+export const columnOfTask = (task) => (isTaskIrrelevant(task) ? 'irrelevant' : lifecycleColumnOfTask(task));
+
 /**
  * Колонки, которые сейчас стоят на доске. countOf(id) — сколько задач в колонке;
  * доска отдаёт большее из счётчика базы и загруженных карточек, чтобы колонка не
- * мигала, пока после возврата задачи колонки перезагружаются.
+ * мигала, пока после возврата задачи колонки перезагружаются. Суперадмину
+ * «Неактуальные» стоят всегда — в пустую колонку ему переносить первую карточку.
  */
-export const visibleBoardColumns = (countOf) => BOARD_COLUMNS
-  .filter((column) => !column.transient || Number(countOf(column.id) || 0) > 0);
+export const visibleBoardColumns = (countOf, { isSuperAdmin = false } = {}) => BOARD_COLUMNS
+  .filter((column) => !column.transient
+    || (column.superAdminDrop && isSuperAdmin)
+    || Number(countOf(column.id) || 0) > 0);
 
 /**
  * Строки канбана — объединение загруженных колонок (columnState[id].tasks).
@@ -114,9 +130,12 @@ export const sendBoardMove = async (onMoveTask, task, column) => {
   return item ? [item] : false;
 };
 
+const IRRELEVANT_TITLE = BOARD_COLUMNS.find((column) => column.id === 'irrelevant').title;
+const columnTitle = (id) => BOARD_COLUMNS.find((column) => column.id === id)?.title || '';
+
 /**
  * Разрешение drag&drop: какая операция стоит за переносом карточки между колонками.
- * Возвращает {type:'status'|'board'|'move'|'blocked'|'noop'}.
+ * Возвращает {type:'status'|'board'|'move'|'irrelevant'|'restore'|'blocked'|'noop'}.
  */
 export const resolveBoardDrop = (task, toColumn, ctx) => {
   const from = columnOfTask(task);
@@ -129,6 +148,22 @@ export const resolveBoardDrop = (task, toColumn, ctx) => {
         ? 'Это личная задача сотрудника — её можно только посмотреть'
         : 'Это задача коллеги — её можно только посмотреть',
     };
+  }
+
+  /* «Неактуальные» (владелец 17.12.2026: «чтобы суперадмины могли их туда переносить
+     с комментарием»). Туда — любую задачу, которую суперадмин видит, с окном
+     комментария; обратно — только в ту колонку, где задача стояла: статус у неё
+     прежний, а двигать её дальше по циклу — дело исполнителя и постановщика. */
+  if (toColumn === 'irrelevant' || from === 'irrelevant') {
+    if (!ctx.canMarkIrrelevant) {
+      return { type: 'blocked', reason: `Переносить в «${IRRELEVANT_TITLE}» и обратно может только суперадмин` };
+    }
+    if (toColumn === 'irrelevant') return { type: 'irrelevant' };
+    const home = lifecycleColumnOfTask(task);
+    if (toColumn !== home) {
+      return { type: 'blocked', reason: `Вернуть задачу можно только в колонку «${columnTitle(home)}» — там она стояла до переноса` };
+    }
+    return { type: 'restore' };
   }
 
   /* Карточку уволенного суперадмин переносит в любую колонку одним шагом (владелец,

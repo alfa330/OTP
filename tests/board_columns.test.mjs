@@ -6,6 +6,8 @@ import {
   BOARD_COLUMN_STATE,
   columnOfTask,
   hasFiredParticipant,
+  isTaskIrrelevant,
+  lifecycleColumnOfTask,
   mergeBoardRows,
   overrideFromServer,
   resolveBoardDrop,
@@ -32,10 +34,10 @@ const taskIn = (status, extra = {}) => ({
 });
 const as = (userId, extra = {}) => ({ currentUserId: userId, isAdmin: false, isSupervisor: false, ...extra });
 
-test('колонки идут в порядке владельца, «Готово» — последней', () => {
+test('колонки идут в порядке владельца, за «Готово» — только «Неактуальные»', () => {
   assert.deepEqual(
     BOARD_COLUMNS.map((column) => column.title),
-    ['Новая', 'Бэклог', 'В работе', 'Возвращено на доработку', 'На проверке', 'Готово'],
+    ['Новая', 'Бэклог', 'В работе', 'Возвращено на доработку', 'На проверке', 'Готово', 'Неактуальные'],
   );
 });
 
@@ -54,19 +56,26 @@ test('задача ложится в колонку по статусу, воз�
 
 test('сервер отдаёт задачу ровно той колонке, в которую её кладёт доска', () => {
   // Разъедься срез и раскладка — карточка пропала бы с доски или встала в двух местах.
+  // Без параметра irrelevant сервер неактуальные отсекает (get_tasks_for_requester).
   const selects = (query, task) => {
+    const irrelevant = query.irrelevant || 'exclude';
+    if (irrelevant === 'only' && !task.irrelevant) return false;
+    if (irrelevant === 'exclude' && task.irrelevant) return false;
     if (query.backlog === 'only' && !task.is_backlog) return false;
     if (query.backlog === 'exclude' && task.is_backlog) return false;
     return !query.status || query.status.split(',').includes(task.status);
   };
-  [
+  const lifecycle = [
     { status: 'assigned', is_backlog: false },
     { status: 'assigned', is_backlog: true },
     { status: 'in_progress', is_backlog: false },
     { status: 'returned', is_backlog: false },
     { status: 'completed', is_backlog: false },
     { status: 'accepted', is_backlog: false },
-  ].forEach((task) => {
+  ];
+  // Неактуальная — с любым статусом, и из бэклога тоже, — только в своей колонке.
+  const irrelevant = lifecycle.map((task) => ({ ...task, irrelevant: { comment: 'Не нужна' } }));
+  [...lifecycle, ...irrelevant].forEach((task) => {
     const holders = Object.entries(BOARD_COLUMN_QUERY)
       .filter(([, query]) => selects(query, task))
       .map(([columnId]) => columnId);
@@ -74,17 +83,30 @@ test('сервер отдаёт задачу ровно той колонке, �
   });
 });
 
-test('«Возвращено на доработку» стоит на доске, только пока в ней есть задачи', () => {
+test('«Возвращено на доработку» и «Неактуальные» стоят на доске, только пока в них есть задачи', () => {
   assert.deepEqual(ids(visibleBoardColumns(() => 0)), ['todo', 'backlog', 'progress', 'review', 'done']);
   assert.deepEqual(
     ids(visibleBoardColumns((columnId) => (columnId === 'returned' ? 1 : 0))),
     ['todo', 'backlog', 'progress', 'returned', 'review', 'done'],
   );
-  // Временная — только она: пустые постоянные колонки остаются на месте.
+  assert.deepEqual(
+    ids(visibleBoardColumns((columnId) => (columnId === 'irrelevant' ? 2 : 0))),
+    ['todo', 'backlog', 'progress', 'review', 'done', 'irrelevant'],
+  );
+  // Временные — только они: пустые постоянные колонки остаются на месте.
   assert.deepEqual(
     BOARD_COLUMNS.filter((column) => column.transient).map((column) => column.id),
-    ['returned'],
+    ['returned', 'irrelevant'],
   );
+});
+
+test('суперадмину «Неактуальные» стоят и пустыми — туда переносить первую карточку', () => {
+  assert.deepEqual(
+    ids(visibleBoardColumns(() => 0, { isSuperAdmin: true })),
+    ['todo', 'backlog', 'progress', 'review', 'done', 'irrelevant'],
+  );
+  // Пустой возврат суперадмину не нужен: бросать туда переносом некуда и незачем.
+  assert.equal(ids(visibleBoardColumns(() => 0, { isSuperAdmin: true })).includes('returned'), false);
 });
 
 test('после полной загрузки доска ждёт ответа по временной колонке — без сдвига соседей', () => {
@@ -92,12 +114,18 @@ test('после полной загрузки доска ждёт ответа 
     column.id, { tasks: [], total: 0, loading: true, fetched: false },
   ]));
   assert.equal(transientColumnsKnown(reset), false);
-  // Ответ пришёл — пустой или нет, раскладка колонок уже известна.
-  assert.equal(transientColumnsKnown({ ...reset, returned: { tasks: [], total: 0, loading: false, fetched: true } }), true);
+  const answered = { tasks: [], total: 0, loading: false, fetched: true };
+  // Ответили обе временные — пустые или нет, раскладка колонок уже известна.
+  assert.equal(transientColumnsKnown({ ...reset, returned: answered, irrelevant: answered }), true);
+  // Ответила одна — вторая ещё может появиться и сдвинуть соседей.
+  assert.equal(transientColumnsKnown({ ...reset, returned: answered }), false);
+  assert.equal(transientColumnsKnown({ ...reset, irrelevant: answered }), false);
   // Запрос сорвался — доску не держим вечным скелетоном.
-  assert.equal(transientColumnsKnown({ ...reset, returned: { tasks: [], total: 0, loading: false, fetched: false } }), true);
+  const failed = { tasks: [], total: 0, loading: false, fetched: false };
+  assert.equal(transientColumnsKnown({ ...reset, returned: failed, irrelevant: failed }), true);
   // Перезагрузка после действия: ответ уже был, скелетон не нужен.
-  assert.equal(transientColumnsKnown({ ...reset, returned: { tasks: [], total: 1, loading: true, fetched: true } }), true);
+  const reloading = { tasks: [], total: 1, loading: true, fetched: true };
+  assert.equal(transientColumnsKnown({ ...reset, returned: reloading, irrelevant: reloading }), true);
   // Постоянные колонки раскладку не меняют и доску не держат.
   assert.equal(transientColumnsKnown({ ...reset, todo: { tasks: [], total: 3, loading: false, fetched: true } }), false);
 });
@@ -205,9 +233,13 @@ const STARTS = [
   ['accepted', {}],
 ];
 
+// Колонки цикла — куда суперадмин переносит карточку уволенного. «Неактуальные» —
+// не состояние задачи, а отметка поверх него: туда переносят своим путём.
+const LIFECYCLE_COLUMNS = BOARD_COLUMNS.filter((column) => column.id !== 'irrelevant');
+
 test('состояние колонки ставит карточку ровно в неё', () => {
-  assert.deepEqual(Object.keys(BOARD_COLUMN_STATE), ids(BOARD_COLUMNS));
-  BOARD_COLUMNS.forEach((column) => {
+  assert.deepEqual(Object.keys(BOARD_COLUMN_STATE), ids(LIFECYCLE_COLUMNS));
+  LIFECYCLE_COLUMNS.forEach((column) => {
     assert.equal(columnOfTask(BOARD_COLUMN_STATE[column.id]), column.id, column.id);
     // И это тот же срез, что сервер отдаёт колонке.
     const query = BOARD_COLUMN_QUERY[column.id];
@@ -237,7 +269,7 @@ test('суперадмин переносит карточку уволенно�
   STARTS.forEach(([status, extra]) => {
     const task = firedTaskIn(status, extra);
     const from = columnOfTask(task);
-    BOARD_COLUMNS.forEach((column) => {
+    LIFECYCLE_COLUMNS.forEach((column) => {
       const decision = resolveBoardDrop(task, column.id, superAdmin());
       const label = `${from} → ${column.id}`;
       if (column.id === from) assert.deepEqual(decision, { type: 'noop' }, label);
@@ -348,4 +380,83 @@ test('чужую личную задачу (IC-8) не переносят — о
   // Задача коллеги — прежние слова.
   const colleague = resolveBoardDrop(taskIn('assigned', { viewer_is_observer: true }), 'progress', as(BOSS));
   assert.match(colleague.reason, /задача коллеги/);
+});
+
+/* «Неактуальные» (владелец 17.12.2026: «колонку неактуальные, чтобы суперадмины могли
+   их туда переносить с комментарием»). Отметка поверх статуса: статус хранится, и
+   вернувшаяся задача встаёт туда, откуда ушла. */
+const irrelevantTaskIn = (status, extra = {}) => taskIn(status, {
+  irrelevant: { at: '2026-12-17T10:00:00', by: { id: STRANGER, name: 'Суперадмин' }, comment: 'Не нужна' },
+  ...extra,
+});
+const markingSuperAdmin = (extra = {}) => superAdmin({ canMarkIrrelevant: true, ...extra });
+
+test('неактуальная задача стоит в «Неактуальных» с любым статусом, а помнит свою колонку', () => {
+  STARTS.forEach(([status, extra]) => {
+    const task = irrelevantTaskIn(status, extra);
+    assert.equal(isTaskIrrelevant(task), true);
+    assert.equal(columnOfTask(task), 'irrelevant');
+    assert.equal(lifecycleColumnOfTask(task), columnOfTask(taskIn(status, extra)));
+  });
+  assert.equal(isTaskIrrelevant(taskIn('assigned', { irrelevant: null })), false);
+  assert.equal(columnOfTask(taskIn('assigned', { irrelevant: null })), 'todo');
+});
+
+test('суперадмин переносит в «Неактуальные» задачу из любой колонки — через окно комментария', () => {
+  STARTS.forEach(([status, extra]) => {
+    assert.deepEqual(resolveBoardDrop(taskIn(status, extra), 'irrelevant', markingSuperAdmin()), { type: 'irrelevant' });
+  });
+  // И карточку уволенного — тоже своим путём, а не переносом уволенного.
+  assert.deepEqual(resolveBoardDrop(firedTaskIn('in_progress'), 'irrelevant', markingSuperAdmin()), { type: 'irrelevant' });
+});
+
+test('обратно — только в ту колонку, где задача стояла', () => {
+  STARTS.forEach(([status, extra]) => {
+    const task = irrelevantTaskIn(status, extra);
+    const home = lifecycleColumnOfTask(task);
+    BOARD_COLUMNS.forEach((column) => {
+      const decision = resolveBoardDrop(task, column.id, markingSuperAdmin());
+      const label = `irrelevant(${status}) → ${column.id}`;
+      if (column.id === 'irrelevant') assert.deepEqual(decision, { type: 'noop' }, label);
+      else if (column.id === home) assert.deepEqual(decision, { type: 'restore' }, label);
+      else {
+        assert.equal(decision.type, 'blocked', label);
+        assert.match(decision.reason, new RegExp(BOARD_COLUMNS.find((c) => c.id === home).title), label);
+      }
+    });
+  });
+  // Карточку уволенного из «Неактуальных» не разбрасывают по колонкам: сначала вернуть.
+  const fired = irrelevantTaskIn('in_progress', { assignees: [{ id: FIRED, is_fired: true }] });
+  assert.equal(resolveBoardDrop(fired, 'done', markingSuperAdmin()).type, 'blocked');
+});
+
+test('кроме суперадмина в «Неактуальные» и обратно не переносит никто', () => {
+  const people = [
+    as(ASSIGNEE),
+    as(BOSS),
+    as(STRANGER, { isAdmin: true }),
+    as(STRANGER, { isSupervisor: true }),
+    // Суперадмин без обработчика переноса (раздел его не подключил) — тоже нет.
+    superAdmin(),
+  ];
+  people.forEach((ctx) => {
+    const into = resolveBoardDrop(taskIn('in_progress'), 'irrelevant', ctx);
+    assert.equal(into.type, 'blocked', JSON.stringify(ctx));
+    assert.match(into.reason, /только суперадмин/);
+    const back = resolveBoardDrop(irrelevantTaskIn('in_progress'), 'progress', ctx);
+    assert.equal(back.type, 'blocked', JSON.stringify(ctx));
+  });
+});
+
+test('задачу коллеги и чужую личную в «Неактуальные» не переносят — они только для просмотра', () => {
+  const observed = taskIn('in_progress', { viewer_is_observer: true });
+  assert.equal(resolveBoardDrop(observed, 'irrelevant', markingSuperAdmin()).type, 'blocked');
+});
+
+test('возврат правкой { irrelevant: null } ставит карточку в её колонку сразу', () => {
+  const task = irrelevantTaskIn('completed');
+  assert.equal(columnOfTask({ ...task, ...{ irrelevant: null } }), 'review');
+  // Сервер вернул записанное — правка держится его значением.
+  assert.deepEqual(overrideFromServer({ irrelevant: null }, { task_id: 401, irrelevant: null, status: 'completed' }),
+    { irrelevant: null });
 });

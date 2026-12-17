@@ -59,9 +59,11 @@ COLUMN_TITLES = [
     ('returned', 'Возвращено на доработку'),
     ('review', 'На проверке'),
     ('done', 'Готово'),
+    ('irrelevant', 'Неактуальные'),
 ]
-# Временная колонка: печатается, только когда в ней есть задачи.
-TRANSIENT_COLUMNS = frozenset({'returned'})
+# Временные колонки: печатаются, только когда в них есть задачи. Неактуальные
+# (17.12.2026) список без параметра не отдаёт — их видно в `show` по номеру.
+TRANSIENT_COLUMNS = frozenset({'returned', 'irrelevant'})
 STATUS_ACTIONS = ('in_progress', 'completed', 'accepted', 'returned', 'reopened')
 
 # Файлы принимают только эти переходы (bot_schedule2.py: actions_with_files).
@@ -295,6 +297,8 @@ class TaskBoardClient:
 # ─────────────── Вычисления над задачами ───────────────
 
 def column_of(task):
+    if task.get('irrelevant'):
+        return 'irrelevant'
     if task.get('is_backlog'):
         return 'backlog'
     status = task.get('status')

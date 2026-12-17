@@ -210,8 +210,8 @@ class WindowsTests(unittest.TestCase):
     def test_every_window_leaves_by_the_chevron(self):
         """Крестик справа читается как «отменить», а «Отмена» в подвале — второй
         способ сделать то же, что шеврон."""
-        self.assertEqual(VIEW.count('<ModalCloseButton isMobileShell={isMobileShell}'), 5)
-        self.assertEqual(VIEW.count('tv-modal-cancel'), 5)
+        self.assertEqual(VIEW.count('<ModalCloseButton isMobileShell={isMobileShell}'), 6)
+        self.assertEqual(VIEW.count('tv-modal-cancel'), 6)
         selectors, body = rule_with(CSS, '.tv-modal-cancel')
         self.assertIn('display: none', body)
 

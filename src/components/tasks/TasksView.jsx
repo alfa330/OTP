@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { cloneDocumentStyles } from '../../utils/pipWindow';
 import axios from 'axios';
 import {
+  Archive,
   Bell,
   CalendarClock,
   Check,
@@ -732,7 +733,8 @@ styleTag.textContent = `
   .tv-composer-deadline.is-invalid .tv-due-field .tv-input:not(:focus) {
     box-shadow: 0 0 0 2px #fda4af;
   }
-  .tv-composer-due-reason.is-invalid .tv-input:not(:focus) {
+  .tv-composer-due-reason.is-invalid .tv-input:not(:focus),
+  .tv-irrelevant-field.is-invalid .tv-textarea:not(:focus) {
     border-color: #fda4af;
     box-shadow: 0 0 0 2px #ffe4e6;
   }
@@ -1490,6 +1492,13 @@ styleTag.textContent = `
     font-size: 13.5px; color: var(--ink-2); line-height: 1.65;
     white-space: pre-wrap; word-break: break-word;
   }
+  /* «Неактуальна» в карточке (17.12.2026): нейтральная рамка, без заливки и цвета. */
+  .tv-irrelevant-note {
+    padding: 12px 14px; border-radius: var(--radius-sm);
+    box-shadow: inset 0 0 0 1px var(--border);
+  }
+  .tv-irrelevant-note .tv-block-label { margin-bottom: 6px; }
+  .tv-irrelevant-meta { margin-top: 6px; font-size: 12px; color: var(--ink-3); }
   .tv-block-label {
     font-size: 10.5px; font-weight: 600; letter-spacing: .06em;
     text-transform: uppercase; color: var(--ink-3); margin-bottom: 8px;
@@ -4495,6 +4504,13 @@ const STATUS_META = {
   returned:    { label: 'Возвращён',  badge: 'tv-badge-rose',    dot: '#fda4af', chipCls: 'is-active-rose' },
 };
 
+/* Неактуальная задача (17.12.2026) показывает вместо статуса «Неактуальна» —
+   серым: её сняли с доски, а прежний статус хранится, чтобы вернуть её на место. */
+const IRRELEVANT_META = { label: 'Неактуальна', badge: 'tv-badge-gray', dot: '#cbd5e1' };
+const statusMetaOf = (task, fallback) => (task?.irrelevant
+  ? IRRELEVANT_META
+  : (STATUS_META[task?.status] || fallback));
+
 const DONE_STATUSES       = new Set(['completed', 'accepted']);
 const ACTIVE_STATUSES     = new Set(['in_progress', 'returned']);
 const NOT_ACCEPTED_STATUSES = new Set(['assigned']);
@@ -4506,6 +4522,9 @@ const HISTORY_LABELS = {
   accepted:    'Принят',
   returned:    'Возвращён на доработку',
   reopened:    'Возобновлён',
+  // «Неактуальные» (17.12.2026) — шаги суперадмина, не статусы.
+  irrelevant:  'Перенесён в «Неактуальные»',
+  relevant:    'Снова актуален',
 };
 
 /* Смена срока в «Истории» (IC-8, 14.12.2026): «Срок: 12.12, 18:00 → 15.12, 18:00»;
@@ -4649,6 +4668,16 @@ const buildTaskActionButtons = (task, currentUserId, currentUserRole) => {
   const canReview  = canReviewTask(task, currentUserId, currentUserRole);
   const s = task?.status;
   const btns = [];
+  /* «Неактуальные» (17.12.2026): переносит туда и возвращает только суперадмин. Пока
+     задача неактуальна, по циклу её не двигают — сервер откажет, кнопок нет. */
+  if (task?.irrelevant) {
+    if (isSuperAdmin) btns.push({ action: 'relevant', label: 'Снова актуальна', cls: 'tv-btn-indigo' });
+    if (isCreator) btns.push({ action: 'edit', label: 'Редактировать', cls: 'tv-btn-ghost' });
+    if (isSuperAdmin) btns.push({ action: 'delete', label: 'Удалить', cls: 'tv-btn-rose' });
+    return btns;
+  }
+  if (isSuperAdmin)
+    btns.push({ action: 'irrelevant', label: 'В неактуальные', cls: 'tv-btn-ghost' });
   /* Вернуть в бэклог можно только не начатую задачу — те же права, что и у
      переноса карточки мышью на доске (постановщик или админ). */
   if ((isAdmin || isCreator) && s === 'assigned' && !task?.is_backlog)
@@ -4683,7 +4712,8 @@ const fmtShortDateTime = (v) => {
 };
 
 const isTaskOverdue = (task) => {
-  if (!task?.due_at || DONE_STATUSES.has(task?.status)) return false;
+  // Неактуальной задаче срок больше не грозит — её сняли с доски.
+  if (!task?.due_at || DONE_STATUSES.has(task?.status) || task?.irrelevant) return false;
   const due = new Date(task.due_at).getTime();
   return Number.isFinite(due) && due < Date.now();
 };
@@ -7432,13 +7462,14 @@ const BOARD_SEARCH_STATE = {
   returned: { label: 'Возвращено', tone: 'rose', dot: '#fda4af' },
   review: { label: 'На проверке', tone: 'violet', dot: '#c4b5fd' },
   done: { label: 'Готово', tone: 'emerald', dot: '#6ee7b7' },
+  irrelevant: { label: 'Неактуальные', tone: 'gray', dot: '#cbd5e1' },
 };
 const boardSearchStateOf = (task) => BOARD_SEARCH_STATE[columnOfTask(task)] || null;
 
 const TaskRow = React.memo(({
   task, onClick, onPin, isPinned, compact = false, isActive = false, boardState = null,
 }) => {
-  const sm = STATUS_META[task.status] || { label: task.status, badge: 'tv-badge-gray', dot: '#ccc' };
+  const sm = statusMetaOf(task, { label: task.status, badge: 'tv-badge-gray', dot: '#ccc' });
   const tm = TAG_META[task.tag]       || { label: task.tag || '—', badge: 'tv-badge-gray' };
   const priorityMark = priorityMarkOf(task);
   const deadlineLabel = taskDeadlineLabel(task);
@@ -7944,16 +7975,18 @@ const scoreHintOf = (task) => {
 const TaskDrawer = React.memo(({
   task, onClose, actionLoadingKey,
   getActionButtons, openCompleteModal, openStatusModal, updateStatus, downloadAttachment, loadAttachmentFile = null,
-  onEditTask, onDeleteTask, onTogglePinTask, onCopyTaskLink, onMoveToBacklog, onToggleChecklistItem, onSaveChecklistNote,
+  onEditTask, onDeleteTask, onTogglePinTask, onCopyTaskLink, onMoveToBacklog, onMarkIrrelevant, onRestoreTask,
+  onToggleChecklistItem, onSaveChecklistNote,
   isPinned, currentUserId, currentUserRole, onSubmitReport, onPatchReport, onRemoveReport,
   onSubmitTaskMessage, onWithdrawInfoRequest, isMobileShell = false, loadTaskPhotos, onOpenProduction = null,
   onSaveWatchers = null, onSetPriorityScore = null, watcherPeople = [], onSlaAction = null, flowBlock = null,
 }) => {
-  const sm = STATUS_META[task.status] || { label: task.status, badge: 'tv-badge-gray' };
+  const sm = statusMetaOf(task, { label: task.status, badge: 'tv-badge-gray' });
   const tm = TAG_META[task.tag]       || { label: task.tag || '—', badge: 'tv-badge-gray' };
   const priorityMark = priorityMarkOf(task);
   // Заявка в IT с SLA (IC-4): сроки — блоком SLA, обычная строка «Дедлайн» не нужна.
-  const hasSla = Boolean(task?.it_sla?.level);
+  // Неактуальной (17.12.2026) блок SLA с таймером и кнопками не нужен — её сняли с доски.
+  const hasSla = Boolean(task?.it_sla?.level) && !task?.irrelevant;
   // Файлы, приехавшие с уточнением, показывает само уточнение — в «Файлах
   // задачи» они были бы вторым экземпляром того же файла.
   const attachments     = (Array.isArray(task.attachments) ? task.attachments : [])
@@ -7967,7 +8000,12 @@ const TaskDrawer = React.memo(({
   const btns            = getActionButtons(task);
   const editBtn         = btns.find((btn) => btn.action === 'edit');
   const deleteBtn       = btns.find((btn) => btn.action === 'delete');
-  const footerBtns      = btns.filter((btn) => btn.action !== 'edit' && btn.action !== 'delete');
+  /* «В неактуальные» (17.12.2026) — редкое решение суперадмина, не шаг работы: в шапке
+     значком рядом с правкой и удалением (на телефоне — в «⋯»), а не в подвале рядом с
+     «Принять» и «Вернуть». «Снова актуальна» остаётся в подвале: у неактуальной задачи
+     это единственное действие. */
+  const irrelevantBtn   = btns.find((btn) => btn.action === 'irrelevant');
+  const footerBtns      = btns.filter((btn) => !['edit', 'delete', 'irrelevant'].includes(btn.action));
   const assigneePeople  = taskAssignees(task);
   const assigneeIdSet   = useMemo(
     () => new Set(assigneePeople.map((person) => Number(person.id))),
@@ -7976,9 +8014,10 @@ const TaskDrawer = React.memo(({
   const creatorId       = Number(task?.creator?.id || 0);
   const reports         = Array.isArray(task.reports) ? task.reports : [];
   const priorityScore   = priorityScoreOf(task);
-  // Чужую личную задачу (IC-8) суперадмин только смотрит — балл ей не ставят.
+  // Чужую личную задачу (IC-8) суперадмин только смотрит — балл ей не ставят. Неактуальной
+  // (17.12.2026) — тоже: пока её не вернут, сервер балл отклонит; стоящий балл виден.
   const canScore        = typeof onSetPriorityScore === 'function' && normalizeRole(currentUserRole) === 'super_admin'
-    && !task?.viewer_is_observer;
+    && !task?.viewer_is_observer && !task?.irrelevant;
   // Задача, поставленная самому себе без указания источника, — своя инициатива.
   const originLabel     = (creatorId && assigneeIdSet.has(creatorId) && !task?.requested_by)
     ? 'Своя инициатива'
@@ -8108,6 +8147,10 @@ const TaskDrawer = React.memo(({
     editBtn && {
       key: 'edit', label: editBtn.label, disabled: !!actionLoadingKey, onClick: runSheetAction(() => onEditTask(task)),
     },
+    irrelevantBtn && typeof onMarkIrrelevant === 'function' && {
+      key: 'irrelevant', label: irrelevantBtn.label,
+      disabled: !!actionLoadingKey, onClick: runSheetAction(() => onMarkIrrelevant(task)),
+    },
     deleteBtn && {
       key: 'delete', label: deleteBtn.label, danger: true,
       disabled: !!actionLoadingKey, onClick: runSheetAction(() => onDeleteTask(task)),
@@ -8172,6 +8215,18 @@ const TaskDrawer = React.memo(({
               : <FaIcon className="fa-pen" />}
           </button>
         )}
+        {irrelevantBtn && typeof onMarkIrrelevant === 'function' && (
+          <button
+            type="button"
+            className="tv-icon-btn"
+            title={irrelevantBtn.label}
+            aria-label={irrelevantBtn.label}
+            disabled={!!actionLoadingKey}
+            onClick={() => onMarkIrrelevant(task)}
+          >
+            <Archive size={15} strokeWidth={2} />
+          </button>
+        )}
         {deleteBtn && (
           <button
             type="button"
@@ -8199,6 +8254,18 @@ const TaskDrawer = React.memo(({
 
         <div className="tv-drawer-body">
           {isMobileShell && titleBlock}
+
+          {/* «Неактуальна» (17.12.2026) — первым: это главное о задаче сейчас. Почему,
+              кто и когда снял её с доски. */}
+          {task?.irrelevant && (
+            <div className="tv-irrelevant-note">
+              <p className="tv-block-label">Неактуальна</p>
+              {task.irrelevant.comment && <p className="tv-description">{task.irrelevant.comment}</p>}
+              <p className="tv-irrelevant-meta">
+                {[task.irrelevant.by?.name, task.irrelevant.at ? fmt(task.irrelevant.at) : ''].filter(Boolean).join(' · ')}
+              </p>
+            </div>
+          )}
 
           {/* SLA заявки в IT (ТЗ §4) — первым блоком: сколько осталось, видно сразу, и с телефона
               ночью тоже. Кнопки паузы и «Работа восстановлена» — исполнителям заявки и суперадмину
@@ -8525,6 +8592,7 @@ const TaskDrawer = React.memo(({
                     }
                     if (btn.action === 'returned' || btn.action === 'reopened') { openStatusModal(task, btn.action); return; }
                     if (btn.action === 'to_backlog') { onMoveToBacklog?.(task); return; }
+                    if (btn.action === 'relevant') { onRestoreTask?.(task); return; }
                     updateStatus(task.id, btn.action);
                   }}
                 >
@@ -8679,7 +8747,7 @@ export const PinnedTaskWidget = React.memo(({
   const latestPositionRef = useRef(position);
   const currentUserRole = normalizeRole(user?.role);
   const currentUserId = Number(user?.id || 0);
-  const sm = STATUS_META[task?.status] || { label: task?.status || '—', badge: 'tv-badge-gray' };
+  const sm = statusMetaOf(task, { label: task?.status || '—', badge: 'tv-badge-gray' });
   const tm = TAG_META[task?.tag] || { label: task?.tag || '—', badge: 'tv-badge-gray' };
   // Как и в карточке: файл уточнения живёт в уточнении, а не в «Файлах задачи».
   const attachments = (Array.isArray(task?.attachments) ? task.attachments : [])
@@ -8689,10 +8757,10 @@ export const PinnedTaskWidget = React.memo(({
   const progress = checklistProgress(checklist);
   const activePalette = PIN_PALETTES.find((item) => item.id === paletteId) || PIN_PALETTES[0];
   const canUseDocumentPictureInPicture = typeof window !== 'undefined' && Boolean(window.documentPictureInPicture?.requestWindow);
-  // Виджет ведёт задачу по статусам; планирование (в бэклог) — дело раздела.
+  // Виджет ведёт задачу по статусам; планирование (в бэклог) и «Неактуальные» — дело раздела.
   const actionButtons = useMemo(
     () => buildTaskActionButtons(task, currentUserId, currentUserRole)
-      .filter((btn) => !['edit', 'delete', 'to_backlog'].includes(btn.action)),
+      .filter((btn) => !['edit', 'delete', 'to_backlog', 'irrelevant', 'relevant'].includes(btn.action)),
     [task, currentUserId, currentUserRole]
   );
   const managementButtons = useMemo(
@@ -9744,7 +9812,7 @@ export const PinnedTaskWidget = React.memo(({
                 </div>
                 <div className="tv-pin-group">
                   {activeTaskMenuGroup.tasks.map((item) => {
-                    const itemStatus = STATUS_META[item.status] || { label: item.status || '—', dot: '' };
+                    const itemStatus = statusMetaOf(item, { label: item.status || '—', dot: '' });
                     const current = Number(item?.id || 0) === Number(task.id);
                     return (
                       <button
@@ -10384,6 +10452,10 @@ const TasksView = ({
   const isMobileShell = useIsMobileShell();
   const [completeModal,     setCompleteModal]     = useState({ open: false, taskId: null, taskSubject: '', estimateMinutes: null });
   const [statusModal,       setStatusModal]       = useState({ open: false, taskId: null, action: '', taskSubject: '' });
+  // «В неактуальные» (17.12.2026): окно с обязательным комментарием, только суперадмин.
+  const [irrelevantModal,   setIrrelevantModal]   = useState({ open: false, task: null });
+  const [irrelevantComment, setIrrelevantComment] = useState('');
+  const [irrelevantMissing, setIrrelevantMissing] = useState(false);
   const [completionSummary, setCompletionSummary] = useState('');
   const [completionSpent,   setCompletionSpent]   = useState('');
   const [completionFiles,   setCompletionFiles]   = useState([]);
@@ -10681,6 +10753,8 @@ const TasksView = ({
         tasks: Array.isArray(data.tasks) ? data.tasks : [],
         total: Number(data?.totals?.filtered || 0),
         summary: data?.summary || null,
+        // Срез неактуальных: по нему доска узнаёт сервер, который знает «Неактуальные».
+        irrelevant_filter: data?.irrelevant_filter || null,
       };
     } catch (e) {
       notify(e?.response?.data?.error || 'Не удалось загрузить доску', 'error');
@@ -11632,6 +11706,66 @@ const TasksView = ({
     }
   }, [apiBaseUrl, buildHeaders, notify, refreshTasksData]);
 
+  /* «Неактуальные» (владелец 17.12.2026): суперадмин переносит задачу туда с
+     комментарием и возвращает обратно. Ответ — записанное по задаче ({task_id,
+     irrelevant, status, is_backlog}) или false; доска сверяет с ним карточку. */
+  const setTaskIrrelevance = useCallback(async (task, makeIrrelevant, comment = '') => {
+    const taskId = Number(task?.id || 0);
+    if (!taskId) return false;
+    setActionLoadingKey(`${taskId}:${makeIrrelevant ? 'irrelevant' : 'relevant'}`);
+    try {
+      const res = await axios({
+        method: makeIrrelevant ? 'post' : 'delete',
+        url: `${apiBaseUrl}/api/tasks/${taskId}/irrelevant`,
+        data: { comment: String(comment || '').trim() },
+        headers: buildHeaders(),
+      });
+      const item = res?.data?.task || null;
+      notify(res?.data?.message || (makeIrrelevant ? 'Задача перенесена в «Неактуальные»' : 'Задача снова актуальна'));
+      // Открытая карточка меняется сразу; доска перечитает колонки сама и переставит
+      // карточку один раз (board: false — см. patchTaskEverywhere).
+      if (item) {
+        patchTaskEverywhere(taskId, (current) => ({ ...current, irrelevant: item.irrelevant ?? null }), { board: false });
+      }
+      await refreshTasksData();
+      return item || false;
+    } catch (e) {
+      notify(e?.response?.data?.error || 'Не удалось перенести задачу', 'error');
+      refreshTasksData().catch(() => {});
+      return false;
+    } finally {
+      setActionLoadingKey('');
+    }
+  }, [apiBaseUrl, buildHeaders, notify, refreshTasksData, patchTaskEverywhere]);
+
+  const openIrrelevantModal = useCallback((task) => {
+    if (!task?.id) return;
+    setIrrelevantComment('');
+    setIrrelevantMissing(false);
+    setIrrelevantModal({ open: true, task });
+  }, []);
+
+  const closeIrrelevantModal = useCallback(() => {
+    setIrrelevantModal({ open: false, task: null });
+    setIrrelevantComment('');
+    setIrrelevantMissing(false);
+  }, []);
+
+  const submitIrrelevantModal = useCallback(async (e) => {
+    e.preventDefault();
+    const task = irrelevantModal.task;
+    if (!task?.id) return;
+    // Без комментария не отправляем: чего не хватает — красным у поля.
+    if (!irrelevantComment.trim()) {
+      setIrrelevantMissing(true);
+      return;
+    }
+    const ok = await setTaskIrrelevance(task, true, irrelevantComment);
+    if (ok) closeIrrelevantModal();
+  }, [irrelevantModal, irrelevantComment, setTaskIrrelevance, closeIrrelevantModal]);
+
+  const restoreTaskRelevance = useCallback((task) => setTaskIrrelevance(task, false), [setTaskIrrelevance]);
+
   /* ── Отчёты о проделанной работе ── */
   const submitTaskReport = useCallback(async (task, { body, spentMinutes, kind = 'progress' }) => {
     const taskId = Number(task?.id || 0);
@@ -12027,6 +12161,7 @@ const TasksView = ({
   const deleteOverlayProps = useOverlayDismiss(closeDeleteModal);
   const completeOverlayProps = useOverlayDismiss(closeCompleteModal);
   const statusOverlayProps = useOverlayDismiss(closeStatusModal);
+  const irrelevantOverlayProps = useOverlayDismiss(closeIrrelevantModal);
 
   /* Системное «назад» закрывает окно — на телефоне это главный способ его
   закрыть. Без записи в стеке жест перешагивает через окно и снимает переход
@@ -12039,6 +12174,7 @@ const TasksView = ({
   useScreenBackGesture(isMobileShell && deleteModal.open, closeDeleteModal);
   useScreenBackGesture(isMobileShell && completeModal.open, closeCompleteModal);
   useScreenBackGesture(isMobileShell && statusModal.open, closeStatusModal);
+  useScreenBackGesture(isMobileShell && irrelevantModal.open, closeIrrelevantModal);
   /* Карточка задачи на телефоне — тоже экран (см. TaskDrawer). */
   const closeDrawer = useCallback(() => setDrawerTask(null), []);
   useScreenBackGesture(isMobileShell && Boolean(drawerTask), closeDrawer);
@@ -12503,6 +12639,8 @@ const TasksView = ({
             onStatusAction={handleBoardStatusAction}
             onBoardUpdate={updateBoardItems}
             onMoveTask={moveBoardTask}
+            onMarkIrrelevant={openIrrelevantModal}
+            onRestoreTask={restoreTaskRelevance}
             onCreateBacklogItem={openBacklogCreate}
             onExport={exportBoardTasks}
             searchTasks={searchBoardTasks}
@@ -12777,6 +12915,8 @@ const TasksView = ({
           onDeleteTask={openDeleteModal}
           onCopyTaskLink={copyTaskLink}
           onMoveToBacklog={moveTaskToBacklog}
+          onMarkIrrelevant={openIrrelevantModal}
+          onRestoreTask={restoreTaskRelevance}
           onToggleChecklistItem={toggleChecklistItem}
           onSaveChecklistNote={saveChecklistNote}
           currentUserId={currentUserId}
@@ -13092,6 +13232,65 @@ const TasksView = ({
                   onClick={closeStatusModal}>Отмена</button>
                 <button type="submit" className={`tv-btn ${isReturnAction ? 'tv-btn-rose' : 'tv-btn-indigo'}`} disabled={!!actionLoadingKey}>
                   {actionLoadingKey === statusModalLoadingKey ? 'Сохраняю...' : statusModalSubmitLabel}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* «В неактуальные» (17.12.2026): суперадмин, комментарий обязателен. */}
+      {irrelevantModal.open && (
+        <div className="tv-modal-overlay otp-modal-root otp-modal-dim" {...irrelevantOverlayProps}>
+          <div className="tv-modal otp-modal-panel" onClick={e => e.stopPropagation()}>
+            <div className="tv-modal-header otp-modal-head">
+              <h3 className="tv-modal-title">В неактуальные</h3>
+              <ModalCloseButton isMobileShell={isMobileShell} onClick={closeIrrelevantModal} />
+            </div>
+            <form onSubmit={submitIrrelevantModal} noValidate>
+              <div className="tv-modal-body">
+                {irrelevantModal.task?.subject && (
+                  <div style={{
+                    background: '#f8f7f4', border: '1px solid var(--border)',
+                    borderRadius: 'var(--radius-sm)', padding: '10px 14px',
+                    fontSize: 13, color: 'var(--ink-2)', marginBottom: 16,
+                    display: 'flex', gap: 8, alignItems: 'flex-start',
+                  }}>
+                    <span style={{ color: 'var(--ink-3)', marginTop: 1 }}>📌</span>
+                    <span><strong style={{ color: 'var(--ink)' }}>{irrelevantModal.task.subject}</strong></span>
+                  </div>
+                )}
+                <div className="tv-form-grid">
+                  <div className={`tv-form-field tv-irrelevant-field${irrelevantMissing && !irrelevantComment.trim() ? ' is-invalid' : ''}`}>
+                    <label className="tv-info-label-row" htmlFor="tv-irrelevant-comment">
+                      Почему задача неактуальна
+                      <InfoHint
+                        side="right"
+                        text="Задача уйдёт в колонку «Неактуальные»: о ней перестанут напоминать, она пропадёт из «Ждут вас» и счётчиков. Комментарий увидят все участники в «Истории» задачи. Вернуть её можно перетаскиванием обратно или кнопкой в карточке."
+                      />
+                    </label>
+                    <textarea
+                      id="tv-irrelevant-comment"
+                      className="tv-textarea"
+                      value={irrelevantComment}
+                      style={{ minHeight: 110 }}
+                      maxLength={2000}
+                      autoFocus
+                      aria-invalid={irrelevantMissing && !irrelevantComment.trim()}
+                      disabled={!!actionLoadingKey}
+                      onChange={e => setIrrelevantComment(e.target.value)}
+                    />
+                    {irrelevantMissing && !irrelevantComment.trim() && (
+                      <p className="tv-brief-issue">Напишите, почему задача неактуальна</p>
+                    )}
+                  </div>
+                </div>
+              </div>
+              <div className="tv-modal-footer">
+                <button type="button" className="tv-btn tv-btn-ghost tv-modal-cancel" disabled={!!actionLoadingKey}
+                  onClick={closeIrrelevantModal}>Отмена</button>
+                <button type="submit" className="tv-btn tv-btn-indigo" disabled={!!actionLoadingKey}>
+                  {actionLoadingKey === `${irrelevantModal.task?.id}:irrelevant` ? 'Сохраняю...' : 'Перенести'}
                 </button>
               </div>
             </form>

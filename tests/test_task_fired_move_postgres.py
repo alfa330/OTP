@@ -64,6 +64,8 @@ BASE_DDL = f'''
         completed_by integer,
         completion_summary text,
         due_at timestamp,
+        -- «Неактуальные» (17.12.2026): неактуальную карточку перенос уволенного не трогает.
+        irrelevant_at timestamp,
         updated_at timestamp NOT NULL DEFAULT TIMESTAMP '2026-11-01 09:00:00'
     );
     CREATE TABLE task_action_reads (user_id integer NOT NULL, task_id integer NOT NULL,

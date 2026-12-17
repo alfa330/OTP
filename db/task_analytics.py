@@ -159,6 +159,10 @@ class TaskAnalyticsMixin:
                 conditions.append("t.created_at < %s AND (t.updated_at >= %s OR t.created_at >= %s)")
                 params.extend([hi, lo, lo])
 
+            # Неактуальные (сняты суперадмином с доски, 17.12.2026) в показатели не идут:
+            # иначе снятая задача так и числилась бы «в работе» или «просроченной».
+            conditions.append("t.irrelevant_at IS NULL")
+
             where_sql = 'WHERE ' + ' AND '.join(conditions) if conditions else ''
             cursor.execute(f"""
                 SELECT t.id, t.status, t.is_backlog, t.created_at, t.started_at, t.completed_at, t.due_at,
