@@ -300,6 +300,14 @@ def test_dropped_from_the_line_is_not_offered(office):
     with office['db']._get_cursor() as cur:
         queries.update_card(cur, card['id'], stage='on_line', is_closed=False)
     assert [row['card_id'] for row in waiting(office)] == [card['id']]
+    # Отказ закрыл стажёру вход. Кадровик открыл его снова — значит, человек вернулся: он в окне и с закрытой карточкой.
+    back = invited(office, '8 705 555 92 29', 'Маулен Мади')
+    with office['db']._get_cursor() as cur:
+        reason = next(row['id'] for row in queries.list_reasons(cur) if row['kind'] == 'refusal_candidate' and not row['requires_comment'])
+    service.move(ctx_of(office, REC1), back['id'], 'refused', {'initiator': 'candidate', 'reason_id': reason})
+    assert [row['card_id'] for row in waiting(office)] == [card['id']]
+    rows(office, "UPDATE users SET status = 'working' WHERE id = %s", back['employee_user_id'])
+    assert [(row['card_id'], trainees.section(row)) for row in waiting(office)] == [(card['id'], 'line'), (back['id'], 'other')]
 
 
 def test_the_open_card_wins_over_a_closed_one(office):
@@ -311,6 +319,9 @@ def test_the_open_card_wins_over_a_closed_one(office):
         assert twin['id'] > card['id'] and queries.card_of_trainee(cur, card['employee_user_id']) == card['id']
     row, = waiting(office)
     assert (row['card_id'], trainees.section(row)) == (card['id'], 'training')
+    with office['db']._get_cursor() as cur:                                    # и «Отработал 7 дней» без десятой смены — тоже закрытая
+        queries.update_card(cur, twin['id'], stage='hired')
+        assert queries.card_of_trainee(cur, card['employee_user_id']) == card['id']
 
 
 def test_same_person_is_found_by_phone_or_recent_namesake(office):
@@ -445,10 +456,14 @@ def test_card_goes_to_the_line_with_the_account(office):
 
     # Вакансий у отдела две — решает та, по которой учится его группа.
     with office['db']._get_cursor() as cur:
-        queries.create_vacancy(cur, 'Старший продавец', SALES, False, SUPER, datetime(2026, 10, 15, 12, 0))
+        senior = queries.create_vacancy(cur, 'Старший продавец', SALES, False, SUPER, datetime(2026, 10, 15, 12, 0))
     third = studying(office, '8 705 555 92 54', 'Сулейменов Серик', vacancy_id=office['support_vacancy'])
     service.trainee_settled(third['employee_user_id'], line_date=date(2026, 10, 24), department_id=SALES, by=SV_SALES, by_name='СВ')
     assert card_now(office, third['id'])['vacancy_id'] == office['vacancy_id']
+    # Своя вакансия этого же отдела остаётся, хотя группа учится по другой.
+    own = studying(office, '8 705 555 92 55', 'Турсынов Талгат', vacancy_id=senior)
+    service.trainee_settled(own['employee_user_id'], line_date=date(2026, 10, 24), department_id=SALES, by=SV_SALES, by_name='СВ')
+    assert card_now(office, own['id'])['vacancy_id'] == senior and notes(office, own['id'], rules.TOUCH_VACANCY) == []
 
 
 def test_card_already_on_the_line_keeps_its_day(office):
@@ -505,14 +520,17 @@ def test_it_is_him_moves_the_card_and_closes_the_spare_account(office):
 
     promoted = on_line(office, '8 705 555 92 63', 'Фомин Фёдор')['employee_user_id']
     promote(office, promoted)
-    assert office['accounts'].retire(promoted, SV_SALES) is False and account(office, promoted, 'role', 'status') == ('operator', 'working')
+    before, since = account(office, promoted, 'role', 'status', 'phone'), last_history(office)
+    assert before[:2] == ('operator', 'working') and before[2]
+    assert office['accounts'].retire(promoted, SV_SALES) is False
+    assert account(office, promoted, 'role', 'status', 'phone') == before and history(office, promoted, since) == []
     assert office['accounts'].retire(987654, SV_SALES) is False
 
 
 def test_it_is_him_after_seven_shifts(office):
     """«Отработал 7 дней» карточку закрывает, а до десятой смены её ещё ведут: «Это он» переводит на новую учётку и её."""
     office['clock'].now = datetime(2026, 11, 5, 12, 0)
-    card = on_line(office, '8 705 555 92 64', 'Хасанов Хасан', day='2026-10-22')
+    card = on_line(office, '8 705 555 92 64', 'Хасанов Хасан', day='2026-10-22', vacancy_id=office['support_vacancy'])
     with office['db']._get_cursor() as cur:
         queries.update_card(cur, card['id'], stage='hired', is_closed=True)
     rows(office, "INSERT INTO users (id, name, role, department_id, login, hire_date) VALUES (830, 'Хасанов Хасан', 'trainer', 367, 'user_830', '2026-10-22')")
@@ -523,6 +541,7 @@ def test_it_is_him_after_seven_shifts(office):
     now = card_now(office, card['id'])
     assert settled == {'card_id': card['id'], 'moved': False}
     assert (now['employee_user_id'], now['stage'], now['shifts_done'], bool(now['hired10_at'])) == (830, 'hired', 10, True)
+    assert now['vacancy_id'] == office['support_vacancy']                  # найм засчитан по своей вакансии — её уже не меняем
     # Десять смен засчитаны — карточка с этой учёткой больше не связана ничем, что можно двигать.
     with office['db']._get_cursor() as cur:
         assert queries.card_of_trainee(cur, 830) is None

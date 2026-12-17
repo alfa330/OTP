@@ -114,7 +114,7 @@ class SamePersonTests(unittest.TestCase):
         self.assertEqual(day(hire_date=date(2024, 5, 1)), date(2026, 12, 7))              # давняя учётка: смены за годы к карточке не относятся
         self.assertEqual(day(hire_date=None), TODAY)
         # Обучение ещё впереди или неизвестно, а человек уже работает.
-        self.assertEqual(day(row={'training_day': date(2026, 12, 21)}), date(2026, 12, 16))
+        self.assertEqual(day(row={'training_day': date(2026, 12, 28)}), date(2026, 12, 16))
         self.assertEqual(day(row={'training_day': None}, hire_date=date(2024, 5, 1)), date(2026, 12, 10))
 
 
