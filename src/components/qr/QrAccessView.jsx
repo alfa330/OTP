@@ -208,6 +208,19 @@ const OPENS_FOR_STAFF = 'Откроются «Обращения», «Вики»
     + 'и записи разговоров.';
 const OPENS_FOR_TRAINEE = 'Откроются «Вики» с тренажёрами, «Тренажёр», «Списки Байги» и «Термокороба».';
 
+/* Сколько живёт доступ. Телефону Тез КЦ (владелец 17.12.2026) QR держится phone_keep_hours часов на
+   компьютере — и после выхода из iCORE Phone; срок присылает предпросмотр. У остальных его нет, и доступ
+   живёт до конца сессии. */
+const hoursWord = (n) => {
+    if (n % 100 >= 11 && n % 100 <= 14) return 'часов';
+    if (n % 10 === 1) return 'час';
+    return n % 10 >= 2 && n % 10 <= 4 ? 'часа' : 'часов';
+};
+const LIVES_FOR_SESSION = 'Доступ живёт до конца текущей сессии сотрудника: на другом устройстве и после '
+    + 'повторного входа его снова придётся подтвердить.';
+const livesOnComputer = (hours) => `Доступ действует ${hours} ${hoursWord(hours)} на этом компьютере — и после `
+    + 'выхода из iCORE Phone. На другом компьютере его снова придётся подтвердить.';
+
 /* audience='trainees' — сканер тренера: он открывает доступ только стажёрам
    (08.12.2026), и подпись под заголовком говорит о них, а не о всех сотрудниках. */
 const QrAccessView = ({
@@ -1101,9 +1114,10 @@ const QrAccessView = ({
                             </div>
                             <div className="flex items-start gap-3 px-3.5 py-3">
                                 <QrCode size={17} className="mt-0.5 shrink-0 text-slate-400" />
-                                <p className="text-[13px] leading-relaxed text-slate-600">
-                                    Доступ живёт до конца текущей сессии сотрудника: на другом устройстве
-                                    и после повторного входа его снова придётся подтвердить.
+                                <p className="text-[13px] leading-relaxed text-slate-600" data-qr-candidate-lifetime>
+                                    {candidate.phone_keep_hours
+                                        ? livesOnComputer(candidate.phone_keep_hours)
+                                        : LIVES_FOR_SESSION}
                                 </p>
                             </div>
                             {/* Где доступ будет действовать (зоны, 10.12.2026) — до нажатия, а не после. */}
@@ -1174,7 +1188,9 @@ const QrAccessView = ({
                             <p className="rounded-xl bg-amber-50 px-3.5 py-2.5 text-[12.5px] leading-relaxed text-amber-700">
                                 {chatCandidate
                                     ? 'Этой сессии доступ к чатам уже открыт — подтверждать нечего.'
-                                    : 'Этой сессии доступ уже открыт — подтверждение ничего не изменит.'}
+                                    : candidate.phone_keep_hours
+                                        ? `Этой сессии доступ уже открыт — подтверждение начнёт ${candidate.phone_keep_hours} ${hoursWord(candidate.phone_keep_hours)} заново.`
+                                        : 'Этой сессии доступ уже открыт — подтверждение ничего не изменит.'}
                             </p>
                         )}
                     </div>

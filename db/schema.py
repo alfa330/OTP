@@ -2384,6 +2384,20 @@ class SchemaMixin:
                 ADD COLUMN IF NOT EXISTS sensitive_data_unlocked_by INTEGER
                     REFERENCES users(id) ON DELETE SET NULL;
             """)
+            # QR iCORE Phone у Тез КЦ держится 72 часа на компьютере (владелец 17.12.2026,
+            # phone_qr/keep.py). icore_device_id — компьютер телефона (заголовок X-ICore-Device:
+            # GUID из реестра Windows), только у сессий телефона 3.22.76+. sensitive_data_unlocked_until —
+            # до какого момента действует подтверждение QR, в часах Алматы, как и
+            # sensitive_data_unlocked_at; NULL — до конца сессии, как у всех, кроме телефона Тез.
+            # Срок читают SENSITIVE_ACCESS_SQL, get_user_session и список «Сессий». Сессии браузера его
+            # не получают никогда — поэтому замки браузерных сессий (wazzup/access.py,
+            # qr_geo/queries.py) читают один флаг. Индекса нет: перенос ищет по
+            # idx_user_sessions_user_id, раз на вход телефона.
+            cursor.execute("""
+                ALTER TABLE user_sessions
+                ADD COLUMN IF NOT EXISTS icore_device_id TEXT,
+                ADD COLUMN IF NOT EXISTS sensitive_data_unlocked_until TIMESTAMP;
+            """)
             # Индекса по last_seen_at нет НАМЕРЕННО. Список «Сессий» собирает живые
             # сессии в MATERIALIZED CTE и сортирует людей по MAX(last_seen_at), карточка
             # идёт по idx_user_sessions_user_id — частичный индекс по сырому last_seen_at

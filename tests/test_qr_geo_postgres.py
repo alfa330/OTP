@@ -54,7 +54,8 @@ BASE_DDL = '''
         session_id uuid PRIMARY KEY, user_id integer NOT NULL REFERENCES users(id),
         user_agent text, revoked_at timestamp, expires_at timestamp NOT NULL,
         sensitive_data_unlocked boolean NOT NULL DEFAULT FALSE,
-        sensitive_data_unlocked_at timestamp, sensitive_data_unlocked_by integer);
+        sensitive_data_unlocked_at timestamp, sensitive_data_unlocked_by integer,
+        sensitive_data_unlocked_until timestamp, icore_device_id text);
     CREATE TABLE session_access_events (
         id serial PRIMARY KEY, session_id uuid NOT NULL REFERENCES user_sessions(session_id) ON DELETE CASCADE,
         user_id integer NOT NULL, action varchar(16) NOT NULL CHECK (action IN ('granted', 'revoked')),

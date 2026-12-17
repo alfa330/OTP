@@ -2501,7 +2501,8 @@ def _sensitive_access_granted_for_user(user_id, cursor=None):
     собственных таблиц: ключ у портала один — тот же, что открывает записи и
     переписки в «Моих оценках». Сессия берётся из access-токена запроса, так
     что подтверждение не переносится ни на другое устройство, ни на повторный
-    вход.
+    вход — кроме iCORE Phone у Тез КЦ: там QR держится 72 часа на том же
+    компьютере (phone_qr/keep.py, перенос — при входе).
 
     cursor — курсор вызывающего, если он у того уже открыт (вики проверяет
     гейт внутри своего запроса). Своим коннектом это стоило бы двух слотов
@@ -2509,6 +2510,40 @@ def _sensitive_access_granted_for_user(user_id, cursor=None):
     """
     return bool(_is_sensitive_access_unlocked(
         user_id, _current_session_id_from_access_token(), cursor=cursor))
+
+
+def _phone_qr_profile_of(user_id):
+    """Профиль обзвона отдела, в котором человек работает с телефона ('tez' | 'remote_cc' | 'activation'
+    | None) — тот же, по которому телефон Тез закрыт до QR (dial_list.routes._operator_is_tez)."""
+    if _dial_list_service is None:
+        return None
+    return _dial_list_service.operator_profile(int(user_id))
+
+
+def _phone_qr_grant_keep_hours(user_id, session):
+    """Срок выдачи QR этой сессии: 72 — телефон Тез КЦ (владелец 17.12.2026: «даже после выхода с
+    телефона кюар сохранялся, после скана действия кюара 72 часа»), None — до конца сессии, как у всех
+    остальных. Правило и его границы — phone_qr/keep.py."""
+    from phone_qr import keep as phone_qr_keep
+    return phone_qr_keep.grant_keep_hours(user_id=user_id, session=session, profile_of=_phone_qr_profile_of)
+
+
+def _phone_qr_keep_on_login(user_id, session_id):
+    """Вход iCORE Phone: компьютер (X-ICore-Device) — новой сессии, и QR, подтверждённый на этом
+    компьютере меньше 72 часов назад, — ей же, если человек работает в Тез КЦ (phone_qr/keep.py).
+    Без заголовка (браузер, телефон до 3.22.76) ничего не делает и вход не роняет никогда."""
+    device_id = request.headers.get('X-ICore-Device')
+    if not device_id:
+        return None
+    try:
+        from phone_qr import keep as phone_qr_keep
+        return phone_qr_keep.keep_on_login(
+            db, user_id=user_id, session_id=session_id, device_id=device_id,
+            profile_of=_phone_qr_profile_of, ip_address=_client_ip(),
+            user_agent=request.headers.get('User-Agent'))
+    except Exception:
+        logging.exception("QR телефона: перенос при входе сотрудника %s не удался — телефон попросит QR", user_id)
+        return None
 
 
 def _trainee_sections_qr_locked(user_id):
@@ -14060,6 +14095,10 @@ def login():
             if crm_user_id:
                 with db._get_cursor() as cursor:
                     wazzup_embed_auth.mark_crm_session(cursor, session_id, user[0], crm_user_id, 'password')
+            # iCORE Phone у Тез КЦ: QR, подтверждённый на этом компьютере меньше 72 часов назад, — сразу и
+            # этому входу (владелец 17.12.2026, phone_qr/keep.py). Окну CRM — никогда.
+            if not scope:
+                _phone_qr_keep_on_login(user[0], session_id)
             _set_request_auth_context(user[0], user=user_profile)
             # Профиль — уже для новой сессии (флаг окна CRM считается по ней).
             g.auth_scope = scope
@@ -14324,6 +14363,12 @@ def _serialize_admin_session(item, current_session_id=None):
         "sensitive_data_unlocked_at": (
             item["sensitive_data_unlocked_at"].isoformat()
             if item.get("sensitive_data_unlocked_at")
+            else None
+        ),
+        # До какого момента действует QR — только у телефона Тез КЦ (72 часа, phone_qr/keep.py).
+        "sensitive_data_unlocked_until": (
+            item["sensitive_data_unlocked_until"].isoformat()
+            if item.get("sensitive_data_unlocked_until")
             else None
         ),
         "sensitive_data_unlocked_by": item.get("sensitive_data_unlocked_by"),
@@ -14773,7 +14818,8 @@ def grant_admin_session_sensitive_access(session_id):
             return jsonify({"error": message}), code
 
         # Доступ уже открыт — второй строки «выдал» в журнале быть не должно:
-        # журнал читают как историю решений, а не нажатий.
+        # журнал читают как историю решений, а не нажатий. Открыт — значит СЕЙЧАС:
+        # QR телефона Тез КЦ с вышедшими 72 часами get_user_session отдаёт закрытым.
         if session["sensitive_data_unlocked"]:
             return jsonify({
                 "status": "success",
@@ -14790,7 +14836,9 @@ def grant_admin_session_sensitive_access(session_id):
             actor_id=approver_id,
             actor_role=approver[3] if approver else None,
             ip_address=_client_ip(),
-            user_agent=request.headers.get('User-Agent')
+            user_agent=request.headers.get('User-Agent'),
+            # Телефон Тез КЦ — 72 часа на компьютере, как и после скана (phone_qr/keep.py).
+            keep_hours=_phone_qr_grant_keep_hours(target_id, session)
         )
         # Ответ UPDATE — единственная правда: между проверками выше и записью
         # сессию могли прервать, и «открыто» оказалось бы враньём.
@@ -14852,6 +14900,13 @@ def request_sensitive_access_qr():
         session = db.get_user_session(session_id=session_id, user_id=requester_id)
         if not session or session["revoked_at"] is not None:
             return jsonify({"error": "Session not found or revoked"}), 401
+
+        # Компьютер iCORE Phone — сессии, вошедшей до того, как его стали записывать при входе: без него
+        # скан не дал бы телефону Тез КЦ 72 часа (phone_qr/keep.py). Записан — запрос в базу не идёт.
+        if not session.get("icore_device_id") and request.headers.get('X-ICore-Device'):
+            from phone_qr import keep as phone_qr_keep
+            phone_qr_keep.remember_device(db, user_id=requester_id, session_id=session_id,
+                                          device_id=request.headers.get('X-ICore-Device'))
 
         token, expires_at = _build_sensitive_qr_token(session_id=session_id, user_id=requester_id)
         qr_payload = f"{SENSITIVE_QR_PREFIX}{token}"
@@ -15116,6 +15171,10 @@ def preview_sensitive_access_qr():
             # сломает, но человеку честнее сказать заранее. Сам QR, без места: сессию,
             # закрытую выходом из зоны, этот же флаг уже показал бы закрытой.
             "already_granted": bool(_is_sensitive_access_qr_confirmed(operator[0], claims["session_id"])),
+            # Телефон Тез КЦ: доступ продержится столько часов на этом компьютере и после выхода из
+            # телефона (phone_qr/keep.py); None — до конца сессии. Экран подтверждения говорит это
+            # до нажатия: прежняя строка «после повторного входа снова подтверждать» здесь была бы ложью.
+            "phone_keep_hours": _phone_qr_grant_keep_hours(operator[0], context["session"]),
             "device_label": qr_geo_gate.device_label(db, claims["session_id"]),
             "geo_zones": qr_geo_gate.zone_names(db, operator[0]),
             "session_id": claims["session_id"],
@@ -15155,7 +15214,10 @@ def approve_sensitive_access():
             actor_id=approver_id,
             actor_role=approver[3],
             ip_address=_client_ip(),
-            user_agent=request.headers.get('User-Agent')
+            user_agent=request.headers.get('User-Agent'),
+            # Телефон Тез КЦ: QR держится 72 часа на компьютере и после выхода из телефона (владелец
+            # 17.12.2026, phone_qr/keep.py); остальным — до конца сессии.
+            keep_hours=_phone_qr_grant_keep_hours(operator_id, context["session"])
         )
         if not updated:
             return jsonify({"error": "Failed to activate access for operator session"}), 409

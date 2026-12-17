@@ -386,6 +386,16 @@ CALL_EVALUATION_MIN_CALLS_FROM_MONTH = '2026-12'
 # Задача #330: владелец ограничил живой режим отделом Тез КЦ.
 LIVE_STATUS_TRACK_DEPARTMENT_CODES = ('tez',)
 
+# Открыт ли QR сессии СЕЙЧАС: флаг и срок. Срок (sensitive_data_unlocked_until) бывает только у сессии
+# iCORE Phone оператора Тез КЦ — 72 часа на компьютере (phone_qr/keep.py); NULL — до конца сессии, как
+# у всех остальных. Формула одна на замок (SENSITIVE_ACCESS_SQL в database.py), get_user_session и
+# «Сессии»: разъехавшись, они показали бы «открыто» сессии, которую замок уже закрыл, и «Открыть доступ»
+# в «Сессиях» отвечал бы «уже открыт». {t} — псевдоним таблицы с точкой («us.») или пусто.
+SESSION_QR_OPEN_SQL = (
+    "({t}sensitive_data_unlocked AND ({t}sensitive_data_unlocked_until IS NULL"
+    " OR {t}sensitive_data_unlocked_until > (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Almaty')))"
+)
+
 PROXY_STATUS_VALUES = ('lost', 'returned_to_hr', 'not_received', 'on_hand')
 
 

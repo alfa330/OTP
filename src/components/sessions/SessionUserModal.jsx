@@ -198,6 +198,10 @@ const SessionCard = ({
                     {session.sensitive_data_unlocked_at && (
                         <div className="text-[12px] tabular-nums text-amber-600">
                             {formatDate(session.sensitive_data_unlocked_at)}
+                            {/* Срок — только у телефона Тез КЦ: QR держится 72 часа на компьютере (17.12.2026). */}
+                            {session.sensitive_data_unlocked_until
+                                ? ` — действует до ${formatDate(session.sensitive_data_unlocked_until)}`
+                                : ''}
                         </div>
                     )}
                 </div>
@@ -437,6 +441,10 @@ const SessionUserModal = ({
                                                     {/* Закрыла зона доступа: человек вышел из неё (qr_geo, 10.12.2026). */}
                                                     {event.actor_role === 'geo_zone'
                                                         ? 'Автоматически — сотрудник вышел из зоны доступа'
+                                                        /* Телефон Тез КЦ снова вошёл на том же компьютере, и QR
+                                                           прошлой сессии перешёл к нему (phone_qr/keep.py). */
+                                                        : event.actor_role === 'qr_keep'
+                                                        ? `Автоматически — QR с прошлого входа на этом компьютере${event.actor_name ? ` (выдал ${event.actor_name})` : ''}`
                                                         : event.actor_name
                                                             ? `${event.actor_name} · ${roleLabel(event.actor_role)}`
                                                             : 'Исполнитель неизвестен'}

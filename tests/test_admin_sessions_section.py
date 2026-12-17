@@ -67,8 +67,12 @@ def _sessions_api():
     ]
     stub = ast.ClassDef(name='SessionsApi', bases=[], keywords=[],
                         body=copy.deepcopy(body), decorator_list=[])
+    # «QR открыт сейчас» (флаг и срок телефона Тез КЦ) — модульная формула db/core.py: её зовёт CTE.
+    open_sql = [copy.deepcopy(node) for node in module.body
+                if isinstance(node, ast.Assign)
+                and any(getattr(t, 'id', '') == 'SESSION_QR_OPEN_SQL' for t in node.targets)]
     namespace = {'Optional': typing.Optional, 'List': typing.List, 'Any': typing.Any}
-    exec(compile(ast.fix_missing_locations(ast.Module(body=[stub], type_ignores=[])),
+    exec(compile(ast.fix_missing_locations(ast.Module(body=open_sql + [stub], type_ignores=[])),
                  str(DB_PATH), 'exec'), namespace)
     return namespace['SessionsApi']
 
@@ -1066,10 +1070,11 @@ _GRANT_HELPERS = (
     '_sensitive_access_grant_capability',
     '_sensitive_access_approval_error',
     '_normalize_user_role',
+    '_phone_qr_grant_keep_hours',
 )
 
 
-def _grant_route(fake_db, actor_id=1, method='POST'):
+def _grant_route(fake_db, actor_id=1, method='POST', profile='remote_cc'):
     """Ручку и периметр берём НАСТОЯЩИЕ: подменяется только всё внешнее.
 
     Возвращает (route, notifications) — уведомления складываются списком вместо
@@ -1106,6 +1111,8 @@ def _grant_route(fake_db, actor_id=1, method='POST'):
         '_client_ip': lambda: '10.0.0.9',
         '_build_cors_preflight_response': lambda: ({}, 200),
         '_notify_sensitive_access_approved': lambda *a, **kw: None,
+        # Профиль обзвона отдела сотрудника (dial_list): 'tez' — телефону Тез КЦ QR на 72 часа.
+        '_phone_qr_profile_of': lambda user_id: profile,
     }
     module = source_cache.parse(BOT_PATH.read_text(encoding='utf-8-sig'))
     nodes = []
@@ -1130,6 +1137,19 @@ class GrantAccessRouteTests(unittest.TestCase):
         }
         return _GrantDB(users=users, **kwargs)
 
+    def test_tez_phone_session_is_opened_for_72_hours(self):
+        """Кнопка — та же выдача, что скан: телефону Тез КЦ (компьютер известен) QR на 72 часа на
+        этом компьютере (phone_qr/keep.py); браузеру того же оператора — до конца сессии."""
+        phone = dict(LIVE_SESSION, icore_device_id='{6F1C2B9A-0D3E-4C55-9A21-7B3E5D2F8C10}')
+        fake_db = self._db(session=phone)
+        route, _notifications = _grant_route(fake_db, profile='tez')
+        self.assertEqual(_status(route(session_id=self.SESSION_ID)), 200)
+        self.assertEqual(fake_db.granted['keep_hours'], 72)
+        browser = self._db()
+        route, _notifications = _grant_route(browser, profile='tez')
+        self.assertEqual(_status(route(session_id=self.SESSION_ID)), 200)
+        self.assertIsNone(browser.granted['keep_hours'])
+
     def test_grant_writes_the_actor_and_wakes_the_notification(self):
         fake_db = self._db()
         route, notifications = _grant_route(fake_db)
@@ -1143,6 +1163,7 @@ class GrantAccessRouteTests(unittest.TestCase):
         self.assertEqual(fake_db.granted['actor_id'], 1, 'выдал тот, кто нажал')
         self.assertEqual(fake_db.granted['actor_role'], 'super_admin')
         self.assertEqual(fake_db.granted['ip_address'], '10.0.0.9')
+        self.assertIsNone(fake_db.granted['keep_hours'], 'браузеру и остальным отделам — до конца сессии')
         # Будит отправку всегда; кому слать (включившим тумблер «Уведомления о
         # доступе»), решает она сама — tests/test_session_access_notify.py.
         self.assertEqual(len(notifications), 1, 'выдача обязана будить уведомление')

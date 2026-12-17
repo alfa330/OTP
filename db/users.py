@@ -11,6 +11,7 @@ from db.core import (  # noqa: F401
     Optional,
     pbkdf2_sha256,
     psycopg2,
+    SESSION_QR_OPEN_SQL,
     timedelta,
     uuid,
 )
@@ -676,11 +677,13 @@ class UsersMixin:
                         last_seen_at,
                         expires_at,
                         revoked_at,
-                        sensitive_data_unlocked,
-                        sensitive_data_unlocked_at
+                        {open_sql},
+                        sensitive_data_unlocked_at,
+                        sensitive_data_unlocked_until,
+                        icore_device_id
                     FROM user_sessions
                     WHERE session_id = %s
-                """, (session_id,))
+                """.format(open_sql=SESSION_QR_OPEN_SQL.format(t='')), (session_id,))
             else:
                 cursor.execute("""
                     SELECT
@@ -695,11 +698,13 @@ class UsersMixin:
                         last_seen_at,
                         expires_at,
                         revoked_at,
-                        sensitive_data_unlocked,
-                        sensitive_data_unlocked_at
+                        {open_sql},
+                        sensitive_data_unlocked_at,
+                        sensitive_data_unlocked_until,
+                        icore_device_id
                     FROM user_sessions
                     WHERE session_id = %s AND user_id = %s
-                """, (session_id, user_id))
+                """.format(open_sql=SESSION_QR_OPEN_SQL.format(t='')), (session_id, user_id))
 
             row = cursor.fetchone()
             if not row:
@@ -716,8 +721,12 @@ class UsersMixin:
                 "last_seen_at": row[8],
                 "expires_at": row[9],
                 "revoked_at": row[10],
+                # Открыт СЕЙЧАС: с истёкшим сроком (телефон Тез КЦ, 72 часа) — уже нет.
                 "sensitive_data_unlocked": bool(row[11]),
-                "sensitive_data_unlocked_at": row[12]
+                "sensitive_data_unlocked_at": row[12],
+                "sensitive_data_unlocked_until": row[13],
+                # Компьютер iCORE Phone (X-ICore-Device при входе); у браузера — None.
+                "icore_device_id": row[14],
             }
 
     def get_user_session_with_user(self, session_id, user_id):
@@ -922,7 +931,8 @@ class UsersMixin:
 
     def set_session_sensitive_access(self, session_id, user_id, unlocked=True,
                                      actor_id=None, actor_role=None,
-                                     ip_address=None, user_agent=None, cursor=None):
+                                     ip_address=None, user_agent=None, cursor=None,
+                                     keep_hours=None):
         """Открыть/закрыть чувствительные данные в сессии.
 
         actor_* — кто выполнил действие: подтвердивший QR админ/СВ/глава отдела
@@ -934,8 +944,13 @@ class UsersMixin:
 
         cursor — курсор вызывающего: закрытие по выходу из зоны пишется в одной
         транзакции с точкой, по которой оно случилось (qr_geo/gate.py).
+
+        keep_hours — срок выдачи в часах (телефон Тез КЦ: 72, phone_qr/keep.py): срок пишется
+        в sensitive_data_unlocked_until от того же момента, что sensitive_data_unlocked_at.
+        None — до конца сессии, как раньше. Закрытие срок стирает.
         """
         unlocked = bool(unlocked)
+        keep_hours = int(keep_hours) if unlocked and keep_hours else None
 
         def apply(cursor):
             cursor.execute("""
@@ -950,12 +965,14 @@ class UsersMixin:
                         -- приведения CASE из одних NULL получал тип text.
                         WHEN %s THEN %s::integer
                         ELSE NULL
-                    END
+                    END,
+                    sensitive_data_unlocked_until = (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Almaty')
+                        + make_interval(hours => %s::integer)
                 WHERE session_id = %s
                   AND user_id = %s
                   AND revoked_at IS NULL
                 RETURNING session_id
-            """, (unlocked, unlocked, unlocked, actor_id, session_id, user_id))
+            """, (unlocked, unlocked, unlocked, actor_id, keep_hours, session_id, user_id))
             if cursor.fetchone() is None:
                 return False
             cursor.execute("""
@@ -977,6 +994,96 @@ class UsersMixin:
             return apply(cursor)
         with self._get_cursor() as own_cursor:
             return apply(own_cursor)
+
+    # ── QR телефона Тез КЦ держится 72 часа на компьютере (phone_qr/keep.py) ──
+
+    def set_session_icore_device(self, session_id, user_id, device_id):
+        """Компьютер iCORE Phone у сессии (X-ICore-Device). Пишется один раз: у сессии один компьютер,
+        занятое поле не переписывается. Нужен сессиям, вошедшим до выкладки: телефон под замком
+        приносит заголовок с каждым запросом кода QR. True — записано сейчас."""
+        with self._get_cursor() as cursor:
+            cursor.execute("""
+                UPDATE user_sessions
+                   SET icore_device_id = %s
+                 WHERE session_id = %s::uuid
+                   AND user_id = %s
+                   AND icore_device_id IS NULL
+                RETURNING session_id
+            """, (device_id, str(session_id), int(user_id)))
+            return cursor.fetchone() is not None
+
+    def find_phone_qr_to_keep(self, session_id, user_id, device_id):
+        """Вход телефона: записать новой сессии её компьютер и найти подтверждение QR, которое она унаследует.
+
+        Цепочка — ПОСЛЕДНЯЯ прошлая сессия этого человека на этом компьютере. Наследуется, только если
+        она не прервана, QR в ней открыт со сроком (sensitive_data_unlocked_until, его ставит лишь выдача
+        телефону Тез КЦ) и срок не вышел. Прерванная («Прервать» в «Сессиях», «Выйти на всех устройствах»,
+        увольнение) или с закрытым QR цепочку обрывает: следующий вход снова просит QR. Выход из
+        аккаунта в телефоне сессию не прерывает — телефон только стирает свои токены, — потому цепочка
+        его и переживает.
+
+        Возвращает id той сессии или None. Кроме компьютера новой сессии, ничего не пишет."""
+        with self._get_cursor() as cursor:
+            cursor.execute("""
+                UPDATE user_sessions
+                   SET icore_device_id = %(device)s
+                 WHERE session_id = %(sid)s::uuid
+                   AND user_id = %(uid)s
+                   AND icore_device_id IS NULL
+            """, {'device': device_id, 'sid': str(session_id), 'uid': int(user_id)})
+            cursor.execute(f"""
+                SELECT session_id::text,
+                       revoked_at IS NULL
+                           AND sensitive_data_unlocked_until IS NOT NULL
+                           AND {SESSION_QR_OPEN_SQL.format(t='')}
+                  FROM user_sessions
+                 WHERE user_id = %(uid)s
+                   AND icore_device_id = %(device)s
+                   AND session_id <> %(sid)s::uuid
+                 ORDER BY created_at DESC, session_id DESC
+                 LIMIT 1
+            """, {'device': device_id, 'sid': str(session_id), 'uid': int(user_id)})
+            row = cursor.fetchone()
+        return row[0] if row and row[1] else None
+
+    def keep_phone_qr(self, session_id, user_id, source_session_id, actor_role,
+                      ip_address=None, user_agent=None):
+        """Новой сессии телефона — подтверждение QR прошлой сессии этого компьютера (find_phone_qr_to_keep).
+
+        Тот же выдавший, тот же момент выдачи и тот же срок: 72 часа считаются от скана, а не от входа.
+        Прошлая сессия проверяется ещё раз в том же UPDATE — прерванная между поиском и переносом
+        ничего не передаёт. Строка журнала — 'granted' с actor_role (qr_keep) и выдавшим исходный QR:
+        карточка сессии обещает запись на каждое открытие.
+
+        Возвращает {'unlocked_by', 'until'} или None, если переносить нечего."""
+        with self._get_cursor() as cursor:
+            cursor.execute(f"""
+                UPDATE user_sessions AS n
+                   SET sensitive_data_unlocked = TRUE,
+                       sensitive_data_unlocked_at = s.sensitive_data_unlocked_at,
+                       sensitive_data_unlocked_by = s.sensitive_data_unlocked_by,
+                       sensitive_data_unlocked_until = s.sensitive_data_unlocked_until
+                  FROM user_sessions AS s
+                 WHERE n.session_id = %(sid)s::uuid
+                   AND n.user_id = %(uid)s
+                   AND n.revoked_at IS NULL
+                   AND s.session_id = %(src)s::uuid
+                   AND s.user_id = %(uid)s
+                   AND s.revoked_at IS NULL
+                   AND s.sensitive_data_unlocked_until IS NOT NULL
+                   AND {SESSION_QR_OPEN_SQL.format(t='s.')}
+                RETURNING s.sensitive_data_unlocked_by, s.sensitive_data_unlocked_until
+            """, {'sid': str(session_id), 'uid': int(user_id), 'src': str(source_session_id)})
+            row = cursor.fetchone()
+            if row is None:
+                return None
+            cursor.execute("""
+                INSERT INTO session_access_events
+                    (session_id, user_id, action, actor_id, actor_role, ip_address, user_agent)
+                VALUES (%s, %s, 'granted', %s, %s, %s, %s)
+            """, (str(session_id), int(user_id), row[0], (actor_role or None),
+                  (ip_address or None), (user_agent or None)))
+            return {'unlocked_by': row[0], 'until': row[1]}
 
     # ── Уведомления об открытии доступа (тумблер в разделе «Сессии») ─────────
     # Владелец, 24.11.2026: сообщение «Открыт доступ к чувствительным данным»
@@ -1129,8 +1236,10 @@ class UsersMixin:
                     us.created_at,
                     us.last_seen_at,
                     us.expires_at,
-                    us.sensitive_data_unlocked,
+                    -- Открыт СЕЙЧАС: QR телефона Тез КЦ с вышедшим сроком (72 ч) — уже закрыт.
+                    {SESSION_QR_OPEN_SQL.format(t='us.')} AS sensitive_data_unlocked,
                     us.sensitive_data_unlocked_at,
+                    us.sensitive_data_unlocked_until,
                     us.sensitive_data_unlocked_by,
                     unlocker.name AS unlocked_by_name,
                     unlocker.role AS unlocked_by_role,
@@ -1430,7 +1539,8 @@ class UsersMixin:
                     sensitive_data_unlocked_by,
                     unlocked_by_name AS sensitive_data_unlocked_by_name,
                     unlocked_by_role AS sensitive_data_unlocked_by_role,
-                    device AS device_type
+                    device AS device_type,
+                    sensitive_data_unlocked_until
                 FROM live
                 WHERE user_id = %s
                 ORDER BY last_seen_at DESC NULLS LAST, session_id ASC

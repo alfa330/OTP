@@ -42,6 +42,7 @@ from db.core import (  # noqa: F401 — реэкспорт модульных и
     Tuple,
     Optional,
     SUPERVISOR_CLOCKSTER_HOURS_DEPARTMENT_CODES,
+    SESSION_QR_OPEN_SQL,
     task_production_queries,
     task_production_schema,
     _UNSET,
@@ -693,8 +694,10 @@ class Database(CoreMixin, SchemaMixin, ShiftAuctionMixin, ShiftSwapsMixin, Break
         "notes, mandatory, is_current, uploaded_by, uploaded_at"
     )
 
-    SENSITIVE_ACCESS_SQL = """
-                SELECT sensitive_data_unlocked
+    # Флаг и срок подтверждения (SESSION_QR_OPEN_SQL): у телефона Тез КЦ QR держится 72 часа на
+    # компьютере, а не до конца сессии (phone_qr/keep.py).
+    SENSITIVE_ACCESS_SQL = f"""
+                SELECT {SESSION_QR_OPEN_SQL.format(t='')}
                 FROM user_sessions
                 WHERE session_id = %s
                   AND user_id = %s
@@ -840,7 +843,7 @@ class Database(CoreMixin, SchemaMixin, ShiftAuctionMixin, ShiftSwapsMixin, Break
         'session_id', 'user_id', 'user_agent', 'ip_address', 'created_at', 'last_seen_at',
         'expires_at', 'sensitive_data_unlocked', 'sensitive_data_unlocked_at',
         'sensitive_data_unlocked_by', 'sensitive_data_unlocked_by_name',
-        'sensitive_data_unlocked_by_role', 'device_type'
+        'sensitive_data_unlocked_by_role', 'device_type', 'sensitive_data_unlocked_until'
     )
 
     _OPERATOR_PROFILE_FIELDS = frozenset([
