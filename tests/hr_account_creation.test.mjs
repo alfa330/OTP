@@ -2,13 +2,14 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import test from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
 import { departmentCodeEmployeeRole } from '../src/utils/departmentViews.js';
 
 const require = createRequire(import.meta.url);
 const React = require('react');
 const compiled = await build({
-    entryPoints: [new URL('../src/components/modals/UserEditModal.jsx', import.meta.url).pathname],
+    entryPoints: [fileURLToPath(new URL('../src/components/modals/UserEditModal.jsx', import.meta.url))],
     bundle: true, write: false, format: 'cjs', platform: 'node', packages: 'external',
     loader: { '.css': 'empty' },
 });
@@ -30,22 +31,24 @@ const createEnd = appSource.indexOf('\n            };', createStart);
 const openCreate = appSource.slice(createStart, createEnd + '\n            };'.length);
 
 // Execute the real entry point: the initial role must agree with the department
-// before the modal decides which required fields to display.
-function initialDraft(user = hr, filter = '') {
-    let draft;
+// before the modal decides which required fields to display. With an operator role the
+// trainee window comes first (startEmployeeCreate) and receives the same draft.
+function startedCreate(user = hr, filter = '') {
+    let started;
     new Function('user', 'departments', 'manageUsersDeptFilter', 'isScopedDepartmentHead',
-        'isEmployeeAccountingManager', 'departmentCodeEmployeeRole', 'setUserToEdit',
-        'setShowUserEditModal', `${openCreate}; openCreateManageUsersEmployee();`)(
+        'isEmployeeAccountingManager', 'departmentCodeEmployeeRole', 'startEmployeeCreate',
+        `${openCreate}; openCreateManageUsersEmployee();`)(
         user, departments, filter, !!user.headed_department_id, true,
-        departmentCodeEmployeeRole, (value) => { draft = value; }, () => {},
+        departmentCodeEmployeeRole, (draft, options) => { started = { draft, options }; },
     );
-    return draft;
+    return started;
 }
+const initialDraft = (user, filter) => startedCreate(user, filter).draft;
 
 // Run the actual modal and its event handlers with persistent hook state.
 // Child controls stay React elements; DOM effects (focus, images, back gesture)
 // are irrelevant to department selection, validation and the submitted draft.
-function form(draft = initialDraft(), user = hr) {
+function form(draft = initialDraft(), user = hr, extra = {}) {
     const state = [];
     const saved = [];
     let cursor = 0;
@@ -76,6 +79,7 @@ function form(draft = initialDraft(), user = hr) {
             saved.push(value);
             return { status: 'success', id: 900, login: 'test-login', password: 'test-password' };
         },
+        ...extra,
     };
     function render() {
         cursor = 0;
@@ -264,4 +268,60 @@ test('при смене IT на СЗоВ направление снова об�
     await ui.click('Создать');
     assert.equal(ui.saved.length, 0);
     assert.match(ui.text(), /Направление обязательно/);
+});
+
+/* Окно «Добавить оператора» (владелец 17.12.2026): выбранного стажёра форма оформляет, а не создаёт заново. */
+const trainee = { ...initialDraft(hr, 1), name: 'Касымов Тимур', hire_date: '2026-12-16', trainee_user_id: 700, trainee_login: 'trainee_700' };
+
+test('стажёра форма оформляет: свой заголовок, логин прежний, стажёр уходит на сервер', async () => {
+    const saved = [];
+    const ui = form(trainee, hr, {
+        onSave: async (value) => { saved.push(value); return { status: 'success', id: 700, login: 'trainee_700', password: null }; },
+    });
+    assert.match(ui.text(), /Оформить стажёра/);
+    assert.match(ui.text(), /Касымов Тимур/);
+    await ui.click('Общее');
+    ui.field('Группа').props.onChange(100);
+    ui.field('Направление').props.onChange(10);
+    await ui.click('Оформить');
+    assert.equal(saved.length, 1);
+    assert.equal(saved[0].trainee_user_id, 700);
+    assert.equal(saved[0].id, undefined);
+    const done = ui.text();
+    assert.match(done, /Аккаунт теперь операторский/);
+    assert.match(done, /trainee_700/);
+    assert.match(done, /Пароль прежний/);
+    assert.ok(!/видны только сейчас/.test(done), 'прежний пароль форма не показывает и сохранить не просит');
+});
+
+test('у нового сотрудника форма прежняя: пароль показан один раз', async () => {
+    const ui = form({ ...initialDraft(hr, 1), name: 'Новый Человек', hire_date: '2026-12-16', group_id: 100, direction_id: 10 });
+    assert.match(ui.text(), /Добавить сотрудника/);
+    await ui.click('Создать');
+    assert.match(ui.text(), /Пароль: test-password/);
+    assert.match(ui.text(), /видны только сейчас/);
+});
+
+test('«Создать ещё» возвращает к окну стажёров, а без него — чистит форму', async () => {
+    let reopened = 0;
+    const draft = { ...initialDraft(hr, 1), name: 'Новый Человек', hire_date: '2026-12-16', group_id: 100, direction_id: 10 };
+    const withWindow = form(draft, hr, { onCreateAnother: () => { reopened += 1; } });
+    await withWindow.click('Создать');
+    await withWindow.click('Создать ещё');
+    assert.equal(reopened, 1);
+    assert.match(withWindow.text(), /test-login/, 'форму закрывает сам портал, она не чистится');
+    const plain = form(draft);
+    await plain.click('Создать');
+    await plain.click('Создать ещё');
+    assert.ok(!/test-login/.test(plain.text()));
+});
+
+test('СВ видит свой отдел, а не «По умолчанию (СЗоВ)»', async () => {
+    // Справочник отделов супервайзеру сервер не отдаёт (403) — имени своего отдела в форме нет.
+    const ui = form({ name: '', role: 'operator', rate: 1 }, { id: 5, role: 'sv', department_id: 367, department_code: 'op' }, { departments: [] });
+    await ui.click('Общее');
+    assert.equal(ui.field('Отдел').props.placeholder, 'Ваш отдел');
+    const admin = form(initialDraft(), { id: 1, role: 'super_admin' });
+    await admin.click('Общее');
+    assert.equal(admin.field('Отдел').props.placeholder, 'По умолчанию (СЗоВ)');
 });

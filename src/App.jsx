@@ -316,6 +316,7 @@ const VideoTtsAccessPanel = lazyWithRetry(() => import('./components/videoTts/Vi
 const PhoneDiagPanel = lazyWithRetry(() => import('./components/sessions/PhoneDiagPanel'));
 const RegContestCeremony = lazyWithRetry(() => import('./components/contests/RegContestCeremony'));
 const EmployeesMobileView = lazyWithRetry(() => import('./components/employees/EmployeesMobileView'));
+const TraineePicker = lazyWithRetry(() => import('./components/employees/TraineePicker'));
 const BirthdayNotifyPanel = lazyWithRetry(() => import('./components/employees/BirthdayNotifyPanel'));
 const EmployeeCardPage = lazyWithRetry(() => import('./components/employees/EmployeeCardPage'));
 const HoursAccountingMobileView = lazyWithRetry(() => import('./components/hours/HoursAccountingMobile'));
@@ -46859,6 +46860,9 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
             });
             const adminSessionsAbortRef = useRef(null);
             const [showUserEditModal, setShowUserEditModal] = useState(false);
+            // Окно «Добавить оператора»: стажёры, которых ещё не оформили (владелец 17.12.2026, employees/TraineePicker.jsx).
+            // { open, draft, departmentId, title, form }: draft — поля кнопки, form — черновик, с которым окно открыло форму.
+            const [traineePicker, setTraineePicker] = useState(null);
             // Какой раздел «Настроек SIP» открыть: пусто = первый доступный.
             // Ставится при переходе из карточки сотрудника, чтобы попасть
             // сразу в раздел его отдела.
@@ -52909,6 +52913,9 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                         const isCreatedTrainer = createdRole === 'trainer';
                         const isCreatedOperator = createdRole === 'operator';
                         const isCreatedTrainee = createdRole === 'trainee';
+                        // Стажёр, выбранный в окне «Добавить оператора»: сервер не заводит учётку, а делает его стажёрскую
+                        // операторской. Его самого проверка ФИО тёзкой не считает.
+                        const traineeUserId = Number(editedUser.trainee_user_id) || null;
                         const createdRoleLabel = createdRole === 'trainer'
                             ? 'Тренер'
                             : createdRole === 'admin'
@@ -52918,9 +52925,12 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                         if (!newName) {
                             throw new Error('Имя обязательно.');
                         }
-                        const exists = (duplicateUsersPool || []).some(u => u.id !== editedUser.id && (u.name || '').toLowerCase() === newName.toLowerCase());
+                        const exists = (duplicateUsersPool || []).some(u => u.id !== editedUser.id && Number(u.id) !== traineeUserId
+                            && (u.name || '').toLowerCase() === newName.toLowerCase());
                         if (exists) {
-                            throw new Error('Пользователь с таким именем уже существует.');
+                            throw new Error(traineeUserId
+                                ? 'Сотрудник с таким ФИО уже есть — дополните ФИО, например отчеством.'
+                                : 'Пользователь с таким именем уже существует.');
                         }
                         // payload минимальный — дополни по API сервера
                         const payload = {
@@ -52974,6 +52984,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                             // если UI даёт new_login/new_password — можно передать их
                             new_login: editedUser.new_login || undefined,
                             new_password: editedUser.new_password || undefined,
+                            trainee_user_id: traineeUserId || undefined,
                             // «Прием» (ТЗ HR «iCore 4», п. 2): данные для документов — вместе с учёткой.
                             hr_intake: editedUser.hr_intake || undefined
                         };
@@ -53016,14 +53027,18 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                     headers: { 'X-User-Id': user.id }
                                 });
                             }
-                            showToast(`${createdRoleLabel} создан успешно`, 'success');
+                            showToast(traineeUserId ? 'Стажёр оформлен оператором' : `${createdRoleLabel} создан успешно`, 'success');
+                            if (data.card_moved === false) {
+                                showToast('Карточка в «Воронке найма» не обновилась — попросите тренера отметить выход на линию', 'warning');
+                            }
                             if (data.intake_saved === false) {
                                 showToast('Учётка создана, но данные для документов не сохранились — их внесёт кадровик в «Приеме»', 'error');
                             } else if (Array.isArray(data.intake_warnings) && data.intake_warnings.length) {
                                 showToast(`Данные для документов сохранены. Проверьте: ${data.intake_warnings.join('; ')}`, 'warning');
                             }
                             // при создании обычно сервер возвращает логин/пароль — если есть, покажи их
-                            if (data.login || data.password) {
+                            // (у бывшего стажёра они прежние — о них говорит сама форма)
+                            if (!traineeUserId && (data.login || data.password)) {
                             // например reuse переменной newCredentials (если есть) или просто показать toast
                             showToast(`Логин: ${data.login || '-'}, Пароль: ${data.password || '-'}`, 'success');
                             }
@@ -55622,6 +55637,40 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 setShowUserEditModal(true);
             };
 
+            /* Новый оператор начинается с окна стажёров (владелец 17.12.2026: «в моменте когда СВ хотят открыть ещё один
+               аккаунт выходило окно с аккаунтами стажеров у данного отдела»): раньше СВ заводил стажёру вторую учётку, а
+               стажёрская оставалась неоформленной. Стажёров нет — сразу форма. Отделам без линии окно не нужно. */
+            const startEmployeeCreate = (draft, { departmentId = '', title = 'Добавить сотрудника' } = {}) => {
+                if (draft.role === 'operator') {
+                    setTraineePicker({ open: true, draft, departmentId, title });
+                    return;
+                }
+                setTraineePicker(null);
+                setUserToEdit(draft);
+                setShowUserEditModal(true);
+            };
+            const openEmployeeFormFromPicker = (draft) => {
+                setTraineePicker((prev) => (prev ? { ...prev, open: false, form: draft } : prev));
+                setUserToEdit(draft);
+                setShowUserEditModal(true);
+            };
+            const pendingTraineesUrl = `${API_BASE_URL}/api/admin/employees/trainees`;
+            const loadPendingTrainees = async (departmentId) => {
+                const { data } = await axios.get(pendingTraineesUrl, {
+                    params: departmentId ? { department_id: departmentId } : undefined,
+                    headers: { 'X-User-Id': user?.id },
+                });
+                return Array.isArray(data?.items) ? data.items : [];
+            };
+            // У стажёра уже есть учётка оператора, заведённая руками: карточка «Воронки» переходит на неё, стажёрская закрывается.
+            const closeSpareTraineeAccount = async (trainee, operator) => {
+                await axios.post(`${pendingTraineesUrl}/${trainee.id}/same`, { employee_id: operator.id }, {
+                    headers: { 'Content-Type': 'application/json', 'X-User-Id': user?.id },
+                });
+                showToast(`Стажёрский аккаунт закрыт, смены считаются по ${operator.login}`, 'success');
+                fetchUsers();
+            };
+
             // «Добавить сотрудника» в «Учете сотрудников» — одна точка на обе
             // раскладки. Отдел бэк-офиса заводит сотрудника СВОЕЙ ролью, а не
             // оператором. Отдел берём тот же, что уйдёт на сервер: у главы это
@@ -55644,7 +55693,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                     : (isScopedDepartmentHead && !isEmployeeAccountingManager
                         ? (user?.headed_department_code ?? user?.headedDepartmentCode ?? null)
                         : 'szov');
-                setUserToEdit({
+                startEmployeeCreate({
                     name: "",
                     rate: 1.0,
                     direction_id: "",
@@ -55653,13 +55702,12 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                     supervisor_id: "",
                     status: "working",
                     role: departmentCodeEmployeeRole(createDeptCode) || "operator",
-                });
-                setShowUserEditModal(true);
+                }, { departmentId: createDeptId });
             };
 
             // «Операторы» у СВ: новый оператор сразу закреплён за тем, кто его заводит.
             const openCreateManagedOperator = () => {
-                setUserToEdit({
+                startEmployeeCreate({
                     name: "",
                     rate: 1.0,
                     direction_id: "",
@@ -55667,8 +55715,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                     supervisor_id: user?.id || "",
                     status: "working",
                     role: "operator",
-                });
-                setShowUserEditModal(true);
+                }, { departmentId: canFilterByDepartment ? manageOperatorsDeptFilter : '', title: 'Добавить оператора' });
             };
 
             // Правка из «Операторов»: строка списка у СВ урезана, полная запись
@@ -55803,6 +55850,13 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 managerCandidates,
                 user,
                 onSave: saveUserChanges,
+                // «Создать ещё» после окна стажёров снова начинает с него: это тот же «ещё один аккаунт».
+                onCreateAnother: traineePicker?.form && traineePicker.form === userToEdit
+                    ? () => {
+                        setShowUserEditModal(false);
+                        setTraineePicker((prev) => ({ ...prev, open: true, form: null }));
+                    }
+                    : null,
                 onOpenSipSettings: (canAccessSipSettingsFleet || canAccessSipSettingsTez) ? ((departmentId) => {
                     // Куда вести, решает провайдер отдела сотрудника: у ТЭЗ
                     // поля Binotel, у остальных — локальная АТС. Если раздел
@@ -67375,6 +67429,20 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                         >
                             {renderDemotionForm()}
                         </IosModal>
+                        {traineePicker && (
+                            <Suspense fallback={null}>
+                                <TraineePicker
+                                    request={traineePicker}
+                                    onClose={() => setTraineePicker((prev) => (prev ? { ...prev, open: false } : prev))}
+                                    onForm={openEmployeeFormFromPicker}
+                                    load={loadPendingTrainees}
+                                    probe={() => fetch(pendingTraineesUrl, { credentials: 'omit' })}
+                                    confirmSame={closeSpareTraineeAccount}
+                                    manyDepartments={!traineePicker.departmentId && (isAdminLikeRole || isEmployeeAccountingManager
+                                        || headedDepartmentsOf(user).length > 1)}
+                                />
+                            </Suspense>
+                        )}
                         {showUserEditModal && (
                             <Suspense fallback={null}>
                                 <UserEditModal

@@ -250,7 +250,7 @@ const UemSection = ({ embedded, id, title, children }) => (
     ) : children
 );
 
-const UserEditModal = ({ isOpen, onClose, userToEdit, svList = [], directions = [], departments = [], groups: primaryGroups = [], otherDepartmentGroups = [], managerCandidates = [], onSave, user, onOpenSipSettings = null, embedded = false, actionsPortalNode = null }) => {
+const UserEditModal = ({ isOpen, onClose, userToEdit, svList = [], directions = [], departments = [], groups: primaryGroups = [], otherDepartmentGroups = [], managerCandidates = [], onSave, onCreateAnother = null, user, onOpenSipSettings = null, embedded = false, actionsPortalNode = null }) => {
     /* Группы карточки: общий список портала (у главы — группы её первого отдела)
        и, у главы нескольких отделов, группы остальных её отделов. Вторые приходят
        отдельным пропсом: массовый перевод в «Учете сотрудников» читает только
@@ -712,7 +712,8 @@ const UserEditModal = ({ isOpen, onClose, userToEdit, svList = [], directions = 
         setEditedUser(defaults);
         setModalError("");
         setCreatedCredentials(null);
-        setActiveTab("data");
+        // У стажёра данные уже есть, не хватает группы, направления и ставки — с них и начинаем.
+        setActiveTab(!base.id && base.trainee_user_id ? "general" : "data");
         revokeAvatarPreviewUrl();
         closeAvatarCropEditor();
         setAvatarPreviewUrl((base.avatar_url || '').trim());
@@ -1138,7 +1139,7 @@ const UserEditModal = ({ isOpen, onClose, userToEdit, svList = [], directions = 
 
             if (login || password) {
             setActiveTab("account");
-            setCreatedCredentials({ login: login || "-", password: password || "-" });
+            setCreatedCredentials({ login: login || "-", password: password || "-", fromTrainee: !!editedUser.trainee_user_id });
             } else {
             // Если бэк не вернул креды — просто закрываем модалку / или можно показать сообщение
             // Здесь оставим сообщение и позволим админу закрыть вручную
@@ -1163,6 +1164,8 @@ const UserEditModal = ({ isOpen, onClose, userToEdit, svList = [], directions = 
     if (!isOpen) return null;
 
     const isCreateMode = !editedUser?.id;
+    // Стажёр, выбранный в окне «Добавить оператора» (TraineePicker): учётка та же, поэтому логин и пароль прежние.
+    const isTraineeSetup = isCreateMode && !!editedUser?.trainee_user_id;
     // «Наименование специальности» показываем только при заполненном месте
     // учёбы: без места учёбы спрашивать специальность не о чем (задача #279).
     const hasStudyPlace = String(editedUser?.study_place || '').trim().length > 0;
@@ -1326,8 +1329,8 @@ const UserEditModal = ({ isOpen, onClose, userToEdit, svList = [], directions = 
                     <svg width="17" height="17" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M10 2.5L4.5 8l5.5 5.5" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" /></svg>
                     </button>
                     <div className="uem-heading">
-                    <h2 id="edit-user-title" className="uem-title">{isCreateMode ? "Новый сотрудник" : "Изменить данные"}</h2>
-                    {editedUser?.name && !isCreateMode && <div className="uem-sub">{editedUser.name}</div>}
+                    <h2 id="edit-user-title" className="uem-title">{isTraineeSetup ? "Оформить стажёра" : isCreateMode ? "Новый сотрудник" : "Изменить данные"}</h2>
+                    {editedUser?.name && (!isCreateMode || isTraineeSetup) && <div className="uem-sub">{editedUser.name}</div>}
                     </div>
                 </div>
                 ) : (
@@ -1335,9 +1338,9 @@ const UserEditModal = ({ isOpen, onClose, userToEdit, svList = [], directions = 
                 <div className="flex flex-col gap-0.5">
                     <h2 id="edit-user-title" className="text-2xl font-bold text-gray-800 flex items-center gap-2">
                     {isCreateMode ?  <FaIcon className="fas fa-user-edit text-blue-600"></FaIcon> : <FaIcon className="fas fa-pen text-blue-600"></FaIcon>}
-                    {isCreateMode ? "Добавить сотрудника" : "Редактировать сотрудника"}
+                    {isTraineeSetup ? "Оформить стажёра" : isCreateMode ? "Добавить сотрудника" : "Редактировать сотрудника"}
                     </h2>
-                    {editedUser?.name && !isCreateMode && (
+                    {editedUser?.name && (!isCreateMode || isTraineeSetup) && (
                     <div className="mt-1 text-lg font-semibold text-blue-700 pl-9">{editedUser.name}</div>
                     )}
                 </div>
@@ -2010,7 +2013,8 @@ const UserEditModal = ({ isOpen, onClose, userToEdit, svList = [], directions = 
                         value={editedUser?.department_id || (isDeptScoped ? requesterScopeDeptId : "")}
                         onChange={handleDepartmentChange}
                         disabled={fieldsLocked || (isDeptScoped && !canPickHeadedDepartment)}
-                        placeholder="По умолчанию (СЗоВ)"
+                        // Справочник отделов СВ сервер не отдаёт, и имени своего отдела в нём нет: «СЗоВ» там вводил в заблуждение.
+                        placeholder={isDeptScoped ? (user?.department_name || "Ваш отдел") : "По умолчанию (СЗоВ)"}
                         options={isDeptScoped
                             ? scopedDepartmentOptions
                             : [
@@ -2167,7 +2171,9 @@ const UserEditModal = ({ isOpen, onClose, userToEdit, svList = [], directions = 
 
                 {activeTab === "account" && !createdCredentials && (
                     <div className="rounded-lg border border-blue-200 bg-blue-50 p-4 text-sm text-blue-900">
-                    Логин и пароль будут сгенерированы автоматически после создания сотрудника и показаны в этой модалке.
+                    {isTraineeSetup
+                        ? `Аккаунт останется прежним: логин ${editedUser.trainee_login || 'стажёра'}, пароль тот же.`
+                        : 'Логин и пароль будут сгенерированы автоматически после создания сотрудника и показаны в этой модалке.'}
                     </div>
                 )}
                 </>
@@ -3005,14 +3011,18 @@ const UserEditModal = ({ isOpen, onClose, userToEdit, svList = [], directions = 
                 {/* Если создали — показываем креды */}
                 {createdCredentials && (
                     <div className="p-4 bg-green-50 border border-green-200 rounded-lg">
-                    <div className="font-medium text-sm text-green-800 mb-2">Данные аккаунта</div>
+                    <div className="font-medium text-sm text-green-800 mb-2">{createdCredentials.fromTrainee ? 'Аккаунт теперь операторский' : 'Данные аккаунта'}</div>
                     <div className="text-sm text-gray-800">Логин: <span className="font-semibold">{createdCredentials.login}</span></div>
-                    <div className="text-sm text-gray-800">Пароль: <span className="font-semibold">{createdCredentials.password}</span></div>
+                    {createdCredentials.fromTrainee
+                        ? <div className="text-sm text-gray-800">Пароль прежний. Если он забыт, задайте новый в карточке сотрудника: «Изменить», раздел «Аккаунт».</div>
+                        : <div className="text-sm text-gray-800">Пароль: <span className="font-semibold">{createdCredentials.password}</span></div>}
 
                     <div className="mt-3 flex gap-2">
                         <button
                         onClick={() => {
-                            copyToClipboard(`Логин: ${createdCredentials.login}\nПароль: ${createdCredentials.password}`);
+                            copyToClipboard(createdCredentials.fromTrainee
+                                ? createdCredentials.login
+                                : `Логин: ${createdCredentials.login}\nПароль: ${createdCredentials.password}`);
                         }}
                         className="px-3 py-1 bg-gray-200 rounded-md hover:bg-gray-300 text-sm"
                         >
@@ -3021,8 +3031,9 @@ const UserEditModal = ({ isOpen, onClose, userToEdit, svList = [], directions = 
 
                         <button
                         onClick={() => {
-                            // Сброс формы для создания ещё одного
-                            resetForCreate();
+                            // Следующий аккаунт снова начинается с окна стажёров; без него — сброс формы
+                            if (onCreateAnother) onCreateAnother();
+                            else resetForCreate();
                         }}
                         className="px-3 py-1 bg-blue-600 text-white rounded-md hover:bg-blue-700 text-sm"
                         >
@@ -3059,7 +3070,7 @@ const UserEditModal = ({ isOpen, onClose, userToEdit, svList = [], directions = 
                         onClick={handleSave}
                         disabled={isLoading || isAvatarProcessing}
                     >
-                        {(isLoading || isAvatarProcessing) ? "Сохранение…" : isCreateMode ? "Создать" : "Сохранить"}
+                        {(isLoading || isAvatarProcessing) ? "Сохранение…" : isTraineeSetup ? "Оформить" : isCreateMode ? "Создать" : "Сохранить"}
                     </button>
                     </div>
                 )}
@@ -3090,7 +3101,7 @@ const UserEditModal = ({ isOpen, onClose, userToEdit, svList = [], directions = 
                             <FaIcon className="fas fa-spinner fa-spin" /> Сохранение...
                         </>
                         ) : isCreateMode ? (
-                        "Создать"
+                        isTraineeSetup ? "Оформить" : "Создать"
                         ) : (
                         "Сохранить"
                         )}
@@ -3098,7 +3109,7 @@ const UserEditModal = ({ isOpen, onClose, userToEdit, svList = [], directions = 
                     </div>
                 ))}
 
-                {createdCredentials && (
+                {createdCredentials && !createdCredentials.fromTrainee && (
                     <p className="mt-2 text-xs text-gray-400">
                     Учетные данные показаны выше — обязательно сохраните их, они видны только сейчас.
                     </p>

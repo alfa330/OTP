@@ -1521,6 +1521,13 @@ class UsersMixin:
         return self.list_active_session_ids_for_users([user_id])
 
     def update_user(self, user_id, field, value, changed_by=None):
+        with self._get_cursor() as cursor:
+            return self._update_user_tx(cursor, user_id, field, value, changed_by=changed_by)
+
+    def _update_user_tx(self, cursor, user_id, field, value, changed_by=None, first_rate=False):
+        """Тело update_user внутри чужой транзакции: нужно операциям, которые правят сотрудника вместе с другими шагами
+        (стажёра оформляют оператором — promote_trainee_to_operator), чтобы всё легло одним коммитом. first_rate — ставку
+        ставят впервые: прежняя стояла по умолчанию, и прошлые месяцы на ней не замораживаются."""
         allowed_fields = [
             'direction_id',
             'supervisor_id',
@@ -1564,103 +1571,206 @@ class UsersMixin:
         ]
         if field not in allowed_fields:
             raise ValueError("Invalid field to update")
+
+        # Fetch old value
+        cursor.execute(f"SELECT role, {field} FROM users WHERE id = %s", (user_id,))
+        row = cursor.fetchone()
+        if not row:
+            return False
+        current_role = str(row[0] or '').strip().lower()
+        old_field_value = row[1]
+        if current_role == 'trainer' and field in ('direction_id', 'supervisor_id'):
+            value = None
+        if current_role == 'trainee' and field in ('has_proxy', 'proxy_card_number'):
+            value = False if field == 'has_proxy' else None
+        if field == 'proxy_status':
+            value = normalize_proxy_status_value(value)
+        if field == 'employment_type':
+            value = str(value).strip().lower() if value is not None else ''
+            value = value or None
+            if value not in (None, 'gph', 'of', 'smz'):
+                raise ValueError("Invalid employment_type")
+        old_value = str(old_field_value) if old_field_value is not None else None
+
+        # When an operator is manually returned from dismissal via "Employees",
+        # close active dismissal schedule period at (change_day - 1) to prevent
+        # automatic schedule status sync from rolling status back to fired.
+        if field == 'status':
+            value = str(value or '').strip().lower()
+            if current_role == 'operator' and value not in ('fired', 'dismissal'):
+                self._interrupt_dismissal_period_by_work_day_tx(
+                    cursor=cursor,
+                    operator_id=user_id,
+                    work_date=datetime.now().date()
+                )
         
+        # Update users table (kept for backward compatibility)
+        cursor.execute(f"UPDATE users SET {field} = %s WHERE id = %s RETURNING id", (value, user_id))
+        updated = cursor.fetchone() is not None
+        
+        # Sync to profile tables
+        if updated:
+            if field in self._OPERATOR_PROFILE_FIELDS and current_role in ('operator', 'trainee'):
+                from psycopg2 import sql as _sql
+                cursor.execute(
+                    _sql.SQL("UPDATE operator_profiles SET {} = %s WHERE user_id = %s").format(
+                        _sql.Identifier(field)
+                    ),
+                    (value, user_id)
+                )
+            elif field in self._HR_PROFILE_FIELDS:
+                from psycopg2 import sql as _sql
+                cursor.execute(
+                    _sql.SQL("UPDATE user_hr_profiles SET {} = %s WHERE user_id = %s").format(
+                        _sql.Identifier(field)
+                    ),
+                    (value, user_id)
+                )
+
+        # Log history if updated
+        if updated:
+            cursor.execute("""
+                INSERT INTO user_history (user_id, changed_by, field_changed, old_value, new_value)
+                VALUES (%s, %s, %s, %s, %s)
+            """, (user_id, changed_by, field, old_value, str(value)))
+
+        # Специальность живёт только вместе с местом учёбы (задача #279).
+        # Стёрли место учёбы — стираем и специальность: в карточке поле
+        # специальности скрывается, и оставленное значение было бы невидимым
+        # для человека, но продолжало бы попадать в выгрузку.
+        if updated and field == 'study_place' and not value:
+            cursor.execute("SELECT study_specialty FROM users WHERE id = %s", (user_id,))
+            specialty_row = cursor.fetchone()
+            old_specialty = specialty_row[0] if specialty_row else None
+            if old_specialty:
+                cursor.execute("UPDATE users SET study_specialty = NULL WHERE id = %s", (user_id,))
+                cursor.execute(
+                    "UPDATE user_hr_profiles SET study_specialty = NULL WHERE user_id = %s",
+                    (user_id,)
+                )
+                cursor.execute("""
+                    INSERT INTO user_history (user_id, changed_by, field_changed, old_value, new_value)
+                    VALUES (%s, %s, 'study_specialty', %s, %s)
+                """, (user_id, changed_by, str(old_specialty), None))
+
+        # При смене ставки фиксируем помесячную ставку (work_hours.rate):
+        # прошлые месяцы без своей ставки замораживаем на прежнем значении,
+        # текущий — по Алматы, не по UTC базы — якорим на новом
+        # (_anchor_rate_change_by_month_tx). norm_hours при этом не трогаем.
+        if updated and field == 'rate':
+            self._anchor_rate_change_by_month_tx(cursor, user_id, None if first_rate else old_value, value)
+
+        # Перевод в другой отдел выводит из групп прежнего отдела — той же
+        # транзакцией (db/groups.py: _end_group_memberships_outside_department_tx).
+        if (updated and field == 'department_id' and value is not None
+                and str(value) != str(old_value) and current_role in ('operator', 'trainee')):
+            self._end_group_memberships_outside_department_tx(cursor, user_id, int(value))
+
+        return updated
+
+    # ── Стажёр → оператор (владелец 17.12.2026) ─────────────────────────────
+    TRAINEE_GONE = 'TRAINEE_GONE'
+    TRAINEE_ALREADY_SET_UP = 'TRAINEE_ALREADY_SET_UP'
+    TRAINEE_NAME_TAKEN = 'TRAINEE_NAME_TAKEN'
+    # Поля формы «Добавить оператора», кроме ФИО, отдела, группы и супервайзера — их ставят отдельными шагами.
+    _PROMOTION_FIELDS = (
+        'hire_date', 'rate', 'direction_id', 'gender', 'birth_date', 'phone', 'email', 'personal_email', 'instagram',
+        'telegram_nick', 'company_name', 'employment_type', 'has_proxy', 'proxy_card_number', 'proxy_status',
+        'has_driver_license', 'sip_number', 'study_place', 'study_specialty', 'study_course', 'study_completed',
+        'study_completion_year', 'close_contact_1_relation', 'close_contact_1_full_name', 'close_contact_1_phone',
+        'close_contact_2_relation', 'close_contact_2_full_name', 'close_contact_2_phone', 'card_number', 'city', 'job_title',
+        'internship_in_company', 'front_office_training', 'front_office_training_date', 'taxipro_id',
+    )
+
+    @staticmethod
+    def _same_user_value(old, new):
+        """Значение поля не меняется: дата из базы и «ГГГГ-ММ-ДД» из формы, 1.00 и 1.0, пусто и NULL, FALSE и NULL — одно и
+        то же. Иначе в «Истории изменений» легло бы по строке на каждое поле формы."""
+        def plain(value):
+            if value is None or value is False or value == '':
+                return None
+            if hasattr(value, 'isoformat'):
+                return value.isoformat()[:10]
+            if isinstance(value, bool):
+                return value
+            try:
+                return float(value) if not isinstance(value, str) else value
+            except (TypeError, ValueError):
+                return str(value)
+        return plain(old) == plain(new)
+
+    def promote_trainee_to_operator(self, user_id, *, name, department_id=None, group_id=None, supervisor_id=None,
+                                    sync_direction=True, changed_by=None, **fields):
+        """Стажёрская учётка становится полноценной операторской (владелец 17.12.2026: «среди них можно было выбрать,
+        дозаполнить данные и перевести его на операторский аккаунт») — окно «Добавить оператора», employees/trainees.py.
+
+        Учётка та же — логин, пароль и id прежние, поэтому смены кандидата, которые воронка считает по ней, не теряются.
+        Одной транзакцией: роль «Оператор» и ФИО; отдел; поля формы — только те, что изменились; группа с даты найма — а с ней
+        супервайзер, направление и дни, отработанные до оформления. Группу можно не выбирать там, где она необязательна, —
+        тогда супервайзер из формы. Берётся стажёрская учётка и операторская, которой ещё никто не дал ни группы, ни
+        супервайзера (тренер отметил «Вышел на линию»).
+
+        ValueError: TRAINEE_GONE — учётки нет или вход закрыт; TRAINEE_ALREADY_SET_UP — уже оформлена; TRAINEE_NAME_TAKEN —
+        оператор с таким ФИО есть. Возвращает {'login', 'was_trainee'}."""
+        unknown = set(fields) - set(self._PROMOTION_FIELDS)
+        if unknown:
+            raise TypeError('promote_trainee_to_operator: незнакомые поля %s' % ', '.join(sorted(unknown)))
+        if not fields.get('study_place'):
+            fields['study_specialty'] = None   # как у create_user: без места учёбы специальность не храним
+        user_id = int(user_id)
         with self._get_cursor() as cursor:
-            # Fetch old value
-            cursor.execute(f"SELECT role, {field} FROM users WHERE id = %s", (user_id,))
+            cursor.execute("""
+                SELECT name, lower(COALESCE(role, '')), lower(COALESCE(status, 'working')), login, supervisor_id IS NOT NULL
+                       OR EXISTS (SELECT 1 FROM group_operator_memberships m WHERE m.operator_id = users.id)
+                FROM users WHERE id = %s FOR UPDATE
+            """, (user_id,))
             row = cursor.fetchone()
-            if not row:
-                return False
-            current_role = str(row[0] or '').strip().lower()
-            old_field_value = row[1]
-            if current_role == 'trainer' and field in ('direction_id', 'supervisor_id'):
-                value = None
-            if current_role == 'trainee' and field in ('has_proxy', 'proxy_card_number'):
-                value = False if field == 'has_proxy' else None
-            if field == 'proxy_status':
-                value = normalize_proxy_status_value(value)
-            if field == 'employment_type':
-                value = str(value).strip().lower() if value is not None else ''
-                value = value or None
-                if value not in (None, 'gph', 'of', 'smz'):
-                    raise ValueError("Invalid employment_type")
-            old_value = str(old_field_value) if old_field_value is not None else None
+            if not row or row[2] in ('fired', 'dismissal'):
+                raise ValueError(self.TRAINEE_GONE)
+            old_name, role, _status, login, settled = row
+            if role not in ('trainee', 'operator') or (role == 'operator' and settled):
+                raise ValueError(self.TRAINEE_ALREADY_SET_UP)
 
-            # When an operator is manually returned from dismissal via "Employees",
-            # close active dismissal schedule period at (change_day - 1) to prevent
-            # automatic schedule status sync from rolling status back to fired.
-            if field == 'status':
-                value = str(value or '').strip().lower()
-                if current_role == 'operator' and value not in ('fired', 'dismissal'):
-                    self._interrupt_dismissal_period_by_work_day_tx(
-                        cursor=cursor,
-                        operator_id=user_id,
-                        work_date=datetime.now().date()
-                    )
-            
-            # Update users table (kept for backward compatibility)
-            cursor.execute(f"UPDATE users SET {field} = %s WHERE id = %s RETURNING id", (value, user_id))
-            updated = cursor.fetchone() is not None
-            
-            # Sync to profile tables
-            if updated:
-                if field in self._OPERATOR_PROFILE_FIELDS and current_role in ('operator', 'trainee'):
-                    from psycopg2 import sql as _sql
-                    cursor.execute(
-                        _sql.SQL("UPDATE operator_profiles SET {} = %s WHERE user_id = %s").format(
-                            _sql.Identifier(field)
-                        ),
-                        (value, user_id)
-                    )
-                elif field in self._HR_PROFILE_FIELDS:
-                    from psycopg2 import sql as _sql
-                    cursor.execute(
-                        _sql.SQL("UPDATE user_hr_profiles SET {} = %s WHERE user_id = %s").format(
-                            _sql.Identifier(field)
-                        ),
-                        (value, user_id)
-                    )
-
-            # Log history if updated
-            if updated:
+            # Роль и ФИО — одним UPDATE: тёзка действующего оператора оформляется, если СВ тут же дополнил ему ФИО.
+            cursor.execute("SAVEPOINT trainee_promotion")
+            try:
+                cursor.execute("UPDATE users SET role = 'operator', name = %s WHERE id = %s", (name, user_id))
+            except psycopg2.IntegrityError as exc:
+                cursor.execute("ROLLBACK TO SAVEPOINT trainee_promotion")
+                if 'unique_name_role' in str(exc):
+                    raise ValueError(self.TRAINEE_NAME_TAKEN)
+                raise
+            cursor.execute("RELEASE SAVEPOINT trainee_promotion")
+            history = [('role', role, 'operator')] if role == 'trainee' else []
+            if old_name != name:
+                history.append(('name', old_name, name))
+            for field, old, new in history:
                 cursor.execute("""
                     INSERT INTO user_history (user_id, changed_by, field_changed, old_value, new_value)
                     VALUES (%s, %s, %s, %s, %s)
-                """, (user_id, changed_by, field, old_value, str(value)))
+                """, (user_id, changed_by, field, old, new))
 
-            # Специальность живёт только вместе с местом учёбы (задача #279).
-            # Стёрли место учёбы — стираем и специальность: в карточке поле
-            # специальности скрывается, и оставленное значение было бы невидимым
-            # для человека, но продолжало бы попадать в выгрузку.
-            if updated and field == 'study_place' and not value:
-                cursor.execute("SELECT study_specialty FROM users WHERE id = %s", (user_id,))
-                specialty_row = cursor.fetchone()
-                old_specialty = specialty_row[0] if specialty_row else None
-                if old_specialty:
-                    cursor.execute("UPDATE users SET study_specialty = NULL WHERE id = %s", (user_id,))
-                    cursor.execute(
-                        "UPDATE user_hr_profiles SET study_specialty = NULL WHERE user_id = %s",
-                        (user_id,)
-                    )
-                    cursor.execute("""
-                        INSERT INTO user_history (user_id, changed_by, field_changed, old_value, new_value)
-                        VALUES (%s, %s, 'study_specialty', %s, %s)
-                    """, (user_id, changed_by, str(old_specialty), None))
-
-            # При смене ставки фиксируем помесячную ставку (work_hours.rate):
-            # прошлые месяцы без своей ставки замораживаем на прежнем значении,
-            # текущий — по Алматы, не по UTC базы — якорим на новом
-            # (_anchor_rate_change_by_month_tx). norm_hours при этом не трогаем.
-            if updated and field == 'rate':
-                self._anchor_rate_change_by_month_tx(cursor, user_id, old_value, value)
-
-            # Перевод в другой отдел выводит из групп прежнего отдела — той же
-            # транзакцией (db/groups.py: _end_group_memberships_outside_department_tx).
-            if (updated and field == 'department_id' and value is not None
-                    and str(value) != str(old_value) and current_role in ('operator', 'trainee')):
-                self._end_group_memberships_outside_department_tx(cursor, user_id, int(value))
-
-            return updated
+            wanted = dict(fields)
+            if department_id is not None:
+                wanted['department_id'] = int(department_id)
+            if group_id is None:
+                wanted['supervisor_id'] = supervisor_id
+            columns = list(wanted)
+            cursor.execute("SELECT %s FROM users WHERE id = %%s" % ', '.join(columns), (user_id,))
+            current = dict(zip(columns, cursor.fetchone()))
+            # Отдел — первым: дальше направление и группа уже его.
+            for field in sorted(columns, key=lambda item: item != 'department_id'):
+                if not self._same_user_value(current[field], wanted[field]):
+                    self._update_user_tx(cursor, user_id, field, wanted[field], changed_by=changed_by, first_rate=True)
+            if group_id is not None:
+                self._add_operator_to_group_tx(cursor, int(group_id), user_id, start_date=fields.get('hire_date'),
+                                               assigned_by=changed_by, sync_direction=sync_direction)
+            # Кто и когда оформил; по этой строке учётка уходит из окна (employees/trainees.py: SETTLED_FIELD).
+            cursor.execute("""
+                INSERT INTO user_history (user_id, changed_by, field_changed, old_value, new_value)
+                VALUES (%s, %s, 'trainee_account', 'стажёр', 'оператор')
+            """, (user_id, changed_by))
+            return {'login': login, 'was_trainee': role == 'trainee'}
 
     def get_user_avatar_storage(self, user_id):
         with self._get_cursor() as cursor:

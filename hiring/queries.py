@@ -547,6 +547,18 @@ def card_of_employee(cursor, user_id, exclude_card_id=None):
     return int(row[0]) if row else None
 
 
+def card_of_trainee(cursor, user_id):
+    """Карточка, которая идёт за учёткой стажёра, — её id или None: открытая, а нет её — «Отработал 7 дней», где смены
+    ещё считают до десятой (та уже закрыта)."""
+    cursor.execute("""
+        SELECT id FROM hiring_cards
+         WHERE employee_user_id = %s AND (NOT is_closed OR (stage = 'hired' AND hired10_at IS NULL))
+         ORDER BY is_closed, id DESC LIMIT 1
+    """, (int(user_id),))
+    row = cursor.fetchone()
+    return int(row[0]) if row else None
+
+
 def drop_last_stage(cursor, card_id, stage):
     """Убрать последнюю строку истории этапов карточки, если это вход в stage (журнал возвращает ошибочный «Вышел на
     обучение»). Возвращает, убрана ли строка."""

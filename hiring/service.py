@@ -3359,6 +3359,61 @@ class HiringService:
         with self._cursor() as cursor:
             return queries.get_card(cursor, card['id'])
 
+    # ─── Стажёра оформили оператором в «Учёте сотрудников» ────────────────────
+    # Владелец 17.12.2026: СВ, добавляя оператора, выбирает стажёра, дозаполняет данные и переводит его учётку в
+    # операторскую (employees/trainees.py, db.promote_trainee_to_operator). Карточка кандидата идёт следом — сама, без
+    # тренера: «Вышел на линию» и операторская учётка — одно событие с 04.12.2026, с какой бы стороны оно ни пришло.
+
+    def trainee_settled(self, user_id, *, line_date, department_id, by, by_name, employee=None, group_name=None):
+        """Стажёра с учёткой user_id оформили сотрудником: его карточка — «Вышел на линию» с line_date (дата найма из
+        формы). Приглашённый, которого тренер ещё не отметил в журнале, проходит и «Вышел на обучение» — иначе отчёт
+        показал бы на линии больше, чем училось. Уже вышедший на линию этап и дату не меняет. department_id — отдел, куда
+        оформили: вакансия карточки была другого отдела — становится вакансией этого (_vacancy_for). employee — {'id',
+        'login'}: у человека уже была учётка сотрудника, карточка переходит на неё, а лишняя закрывается.
+        Возвращает {'card_id', 'moved'} или None — карточки у учётки нет."""
+        now = self._now()
+        ctx = {'user_id': by, 'name': by_name}
+        with self._cursor() as cursor:
+            card_id = queries.card_of_trainee(cursor, user_id)
+            card = queries.get_card(cursor, card_id, lock=True) if card_id else None
+            if card:
+                if employee:
+                    queries.update_card(cursor, card_id, employee_user_id=employee['id'], updated_at=now)
+                vacancy = self._vacancy_for(cursor, card, department_id)
+                if vacancy:
+                    queries.update_card(cursor, card_id, vacancy_id=vacancy['id'], updated_at=now)
+                    self._vacancy_note(cursor, ctx, card, vacancy, now)
+                where = ', группа «%s»' % group_name if group_name else ''
+                text = ('Уже работает под учёткой %s%s — смены считаются по ней, стажёрская закрыта' % (employee['login'], where) if employee
+                        else 'Оформлен оператором%s' % where)
+                queries.add_touch(cursor, card_id, rules.TOUCH_SYSTEM, rules.TOUCH_ACCOUNT, text, by, by_name, now)
+                moved = card['stage'] in (rules.INVITED_TRAINING, rules.ON_TRAINING)
+                if card['stage'] == rules.INVITED_TRAINING:
+                    started = min(day for day in (card.get('training_date') or card.get('group_start_date'), line_date) if day)
+                    queries.update_card(cursor, card_id, stage=rules.ON_TRAINING, substage=None, training_started_at=started)
+                    queries.add_stage(cursor, card_id, rules.ON_TRAINING, None, by, by_name, now)
+                if moved:
+                    fields = {'stage': rules.ON_LINE, 'substage': None, 'line_started_at': line_date, 'updated_at': now}
+                    queries.update_card(cursor, card_id, **fields)
+                    queries.add_stage(cursor, card_id, rules.ON_LINE, None, by, by_name, now)
+                    self._after_move(cursor, card, rules.ON_LINE, fields, ctx, now)
+                elif employee and self._counts_shifts(card):
+                    self._sync_card_shifts(cursor, queries.get_card(cursor, card_id), now)
+        if employee and self._accounts is not None:
+            self._accounts.retire(user_id, by)
+        return {'card_id': card_id, 'moved': moved} if card else None
+
+    @staticmethod
+    def _vacancy_for(cursor, card, department_id):
+        """Вакансия отдела, в который оформили стажёра, если нынешняя — другого: вакансия группы, где он учился, либо
+        единственная действующая вакансия этого отдела. Не из чего выбрать — None, вакансия карточки остаётся."""
+        if not department_id or card.get('department_id') == int(department_id) or card['stage'] not in rules.VACANCY_STAGES:
+            return None
+        group = queries.get_group(cursor, card['group_id']) if card.get('group_id') else None
+        own = [row for row in queries.list_vacancies(cursor, active_only=True) if row['department_id'] == int(department_id)]
+        by_group = [row for row in own if group and row['id'] == group.get('vacancy_id')]
+        return (by_group or (own if len(own) == 1 else [None]))[0]
+
     def _closing_fields(self, cursor, card, target, payload, now):
         initiator = payload.get('initiator')
         reason = queries.get_reason(cursor, _int(payload.get('reason_id')) or 0)

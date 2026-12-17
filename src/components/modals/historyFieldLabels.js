@@ -8,6 +8,8 @@
 export const HISTORY_FIELD_LABELS = {
     name: 'Имя',
     role: 'Роль',
+    // Стажёра оформили оператором в окне «Добавить оператора» (17.12.2026): кто и когда.
+    trainee_account: 'Оформление стажёра',
     status: 'Статус',
     blacklist: 'ЧС',
     rate: 'Ставка',

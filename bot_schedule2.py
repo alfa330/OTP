@@ -19387,6 +19387,53 @@ def add_sv():
         logging.error(f"Error adding SV: {e}")
         return jsonify({"error": f"Internal server error"}), 500
 
+def _trainee_to_operator(trainee_id, fields, *, group, requester_id, requester_name, any_department):
+    """Оператор из стажёрского аккаунта (владелец 17.12.2026: «среди них можно было выбрать, дозаполнить данные и
+    перевести его на операторский аккаунт»): окно «Добавить оператора», employees/trainees.py. Форма уже проверена в
+    add_user; здесь — что это стажёр, ждущий оформления, и что он из отдела, куда его заводят (админ и кадровик берут
+    стажёра любого отдела). Учётка остаётся прежней — с её логином, паролем и сменами; карточка «Воронки найма» уходит
+    «на линию» следом. Возвращает (результат, None) или (None, (текст, HTTP-статус))."""
+    from employees import trainees
+    try:
+        trainee_id = int(str(trainee_id).strip())
+    except (TypeError, ValueError):
+        return None, ("Стажёр указан неверно", 400)
+    if fields['role'] != 'operator':
+        return None, ("Стажёра оформляют оператором — выберите отдел с операторами", 400)
+    with db._get_cursor() as cursor:
+        row = trainees.pending_one(cursor, trainee_id)
+    if row is None:
+        return None, ("Этого стажёра уже оформили, или его учётка закрыта — откройте список заново", 409)
+    department_id = fields['department_id']
+    if not any_department and department_id not in trainees.home_departments(row):
+        return None, ("Этот стажёр не из вашего отдела", 403)
+    values = {key: value for key, value in fields.items() if key not in ('role', 'department_id', 'supervisor_id')}
+    try:
+        result = db.promote_trainee_to_operator(
+            trainee_id, department_id=department_id, group_id=group['id'] if group else None,
+            supervisor_id=fields['supervisor_id'], sync_direction=fields['direction_id'] is None,
+            changed_by=requester_id, **values)
+    except ValueError as exc:
+        if str(exc) == db.TRAINEE_NAME_TAKEN:
+            return None, ("Оператор с таким ФИО уже есть — дополните ФИО, например отчеством", 409)
+        if str(exc) in (db.TRAINEE_GONE, db.TRAINEE_ALREADY_SET_UP):
+            return None, ("Этого стажёра уже оформили, или его учётка закрыта — откройте список заново", 409)
+        raise
+    # Карточка кандидата — своим шагом: учётка уже оформлена, и сбой воронки её назад не возвращает.
+    result['card_moved'] = None
+    service = _HIRING.get('service')
+    if service is not None:
+        try:
+            settled = service.trainee_settled(
+                trainee_id, line_date=datetime.strptime(fields['hire_date'], '%Y-%m-%d').date(), department_id=department_id,
+                by=requester_id, by_name=requester_name, group_name=group.get('name') if group else None)
+            result['card_moved'] = True if settled else None
+        except Exception:  # noqa: BLE001
+            logging.exception('add_user: карточка стажёра %s в «Воронке найма» не обновилась', trainee_id)
+            result['card_moved'] = False
+    return result, None
+
+
 @app.route('/api/admin/add_user', methods=['POST'])
 @require_api_key
 def add_user():
@@ -19811,16 +19858,13 @@ def add_user():
                 return jsonify({"error": hr_office_service.intake_error_text(hr_intake_errors),
                                 "fields": hr_intake_errors}), 400
 
-        user_id = db.create_user(
-            telegram_id=None,
+        user_fields = dict(
             name=name,
             role=role,
             hire_date=hire_date,
             supervisor_id=supervisor_id,
             rate=rate,
             direction_id=direction_id,
-            login=login,
-            password=password,
             gender=gender,
             birth_date=birth_date,
             phone=phone,
@@ -19855,10 +19899,22 @@ def add_user():
             taxipro_id=taxipro_id,
             department_id=department_id
         )
+        from_trainee = None
+        if data.get('trainee_user_id') not in (None, ''):
+            # Стажёра выбрали в окне «Добавить оператора»: новой учётки нет — прежняя становится операторской.
+            from_trainee, trainee_error = _trainee_to_operator(
+                data.get('trainee_user_id'), user_fields, group=target_group, requester_id=requester_id, requester_name=requester[2],
+                any_department=_is_global_admin_requester(requester_role, requester_id) or personnel_manager)
+            if trainee_error:
+                message, status_code = trainee_error
+                return jsonify({"error": message}), status_code
+            user_id, login, password = int(data['trainee_user_id']), from_trainee['login'], None
+        else:
+            user_id = db.create_user(telegram_id=None, login=login, password=password, **user_fields)
 
         # Членство в группе с даты найма; СВ уже проставлен из группы выше,
         # add_operator_to_group синхронизирует его же (идемпотентно).
-        if target_group is not None:
+        if target_group is not None and from_trainee is None:
             # Направление из формы — явный выбор, его не трогаем; без него
             # оператор получает действующее направление группы.
             db.add_operator_to_group(
@@ -19901,11 +19957,14 @@ def add_user():
             role_label = 'Оператор'
         return jsonify({
             "status": "success",
-            "message": f"{role_label} {name} добавлен",
+            "message": f"{role_label} {name} {'оформлен из стажёров' if from_trainee else 'добавлен'}",
             "id": user_id,
             "role": role,
             "login": login,
+            # У бывшего стажёра пароль прежний — тот, с которым он уже входит; сервер его не знает.
             "password": password,
+            "from_trainee": bool(from_trainee),
+            "card_moved": from_trainee['card_moved'] if from_trainee else None,
             "intake_saved": intake_saved,
             "intake_warnings": hr_intake_warnings,
         })
@@ -56855,6 +56914,8 @@ try:
         build_avatar_signed_url=_build_avatar_signed_url,
         back_office_roles=BACK_OFFICE_EMPLOYEE_ROLES,
         proxy_status_labels=PROXY_STATUS_LABELS,
+        # Карточка кандидата «Воронки найма» идёт за учёткой стажёра, когда его оформляют оператором.
+        hiring_service=lambda: _HIRING.get('service'),
     ))
     logging.info("Учет сотрудников: Blueprint подключён на /api/admin/employees/page")
 except Exception:

@@ -79,7 +79,10 @@ _REAL_NAMES = {
 _STUBBED_FUNCTIONS = ('_get_authenticated_requester', '_is_employee_accounting_manager',
                       '_has_full_employee_accounting', '_sees_employee_accounting_lists',
                       '_has_employee_accounting_user_grant',
-                      '_headed_department_id', '_headed_department_ids')
+                      '_headed_department_id', '_headed_department_ids',
+                      # Стажёра из окна «Добавить оператора» оформляет своя функция
+                      # (tests/test_trainee_settlement.py); здесь таких запросов нет.
+                      '_trainee_to_operator')
 
 
 def _segment(node, lines=_BOT_LINES):
@@ -208,6 +211,7 @@ def _add_user(payload, requester=SUPER_ADMIN):
         # Здесь каждый глава возглавляет один отдел — тот же, что в 'headed'.
         '_headed_department_ids': lambda _requester_id: frozenset(
             [requester['headed']] if requester.get('headed') is not None else []),
+        '_trainee_to_operator': lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError('стажёра здесь не оформляют')),
     }
     exec(_PROXY_STATUS_SOURCE, namespace)
     exec(_REAL_DEFINITIONS, namespace)

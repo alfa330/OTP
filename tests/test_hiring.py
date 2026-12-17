@@ -1547,6 +1547,9 @@ class HHTests(unittest.TestCase):
         self.assertIsNone(hh.ask_previous(asked, '1', now))                                  # второй раз — нечего
         self.assertEqual(hh.backfill(asked), {'1': datetime(2026, 12, 3, 15, 0)})
         self.assertEqual(hh.since_by_vacancy(asked)['1'], datetime(2026, 12, 3, 15, 0))      # и обычный опрос — с него же
+        # Выключили или отвязали, пока мост не дочитал, — просить его больше не о чем.
+        for stopped in ({'on': False}, {'vacancy_id': None}):
+            self.assertEqual(hh.backfill(dict(asked, vacancies={'1': dict(asked['vacancies']['1'], **stopped)})), {}, stopped)
         # Мост: чужой момент, мусор и чужая вакансия — не «перенесены»; свой (с поясом) — да, один раз.
         for reported in (None, [], {}, {'1': '2026-12-01T00:00:00+05:00'}, {'1': 'мусор'}, {'2': '2026-12-03T15:00:00+05:00'}):
             self.assertIsNone(hh.previous_done(asked, reported), reported)

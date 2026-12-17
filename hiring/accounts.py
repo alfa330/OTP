@@ -242,6 +242,30 @@ class TraineeAccounts:
         self._db.revoke_all_user_sessions(user_id=current['id'])
         return True
 
+    def retire(self, user_id, by):
+        """Учётка стажёра лишняя: сотрудником он уже работает под другой (СВ узнал его в окне «Добавить оператора»).
+        Стажёрская закрывается, как при отказе. Операторская, которой ещё не дали ни группы, ни супервайзера, перед этим
+        снова становится стажёрской и без телефона — иначе закрытие легло бы в отчёты увольнением оператора, а человека
+        по телефону находили бы дважды. Учётку сотрудника не трогает. True — закрыта."""
+        current = self.get(user_id)
+        if not current or current['status'] in CLOSED_STATUSES:
+            return False
+        if current['role'] == ROLE_OPERATOR:
+            with self._db._get_cursor() as cursor:
+                cursor.execute("""
+                    UPDATE users u SET role = %s
+                     WHERE u.id = %s AND u.supervisor_id IS NULL
+                       AND NOT EXISTS (SELECT 1 FROM group_operator_memberships m WHERE m.operator_id = u.id)
+                """, (ROLE_TRAINEE, int(user_id)))
+                if cursor.rowcount != 1:
+                    return False
+                cursor.execute("""
+                    INSERT INTO user_history (user_id, changed_by, field_changed, old_value, new_value)
+                    VALUES (%s, %s, 'role', %s, %s)
+                """, (int(user_id), by, ROLE_OPERATOR, ROLE_TRAINEE))
+            self._db.update_user(int(user_id), 'phone', None, changed_by=by)
+        return self.close(user_id, by)
+
     def issue_password(self, user_id):
         """Новый пароль стажёрской учётки: прежний перестаёт действовать, открытые входы закрываются. Отдаёт
         {'login', 'password'}. Сотруднику пароль отсюда не меняют."""

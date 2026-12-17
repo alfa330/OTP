@@ -14,6 +14,14 @@
 Ответ: employees (строки в форме полной ручки), total, list_total, offset,
 limit, status_counts, groups (у group=operators), ids (при ids=1).
 
+Окно «Добавить оператора» (владелец 17.12.2026, trainees.py):
+
+    GET  /api/admin/employees/trainees[?department_id=]   стажёры отдела, которых
+                       ещё не оформили операторами: строки окна с черновиком
+                       формы. Оформляет их add_user с полем trainee_user_id.
+    POST /api/admin/employees/trainees/<id>/same          {employee_id} — «это он»:
+                       у стажёра уже есть учётка оператора, стажёрская закрывается.
+
 Фабрика получает зависимости аргументами: обратный импорт из bot_schedule2 был
 бы циклом. Границы видимости повторяют get_admin_users и get_sv_list
 дословно — правило «кого видно» в двух местах сторожат
@@ -21,10 +29,12 @@ tests/test_employees_page.py и tests/test_employees_page_postgres.py.
 """
 
 import logging
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from flask import Blueprint, jsonify, request
 
-from . import page, rows
+from . import page, rows, trainees
 
 
 def users_scope(*, role, requester_id, headed, hr, back_office_roles, roles,
@@ -69,11 +79,27 @@ def supervisors_scope(*, role, requester_id, headed, hr, is_global_admin_request
     return page.Scope(list='supervisors', headed=headed_filter, requester_id=int(requester_id))
 
 
+def trainees_scope(*, role, requester_id, headed, hr, requested, is_admin_role, is_global_admin_requester,
+                   department_scope_id_for_requester):
+    """Для каких отделов открыто окно стажёров — границы те же, что у add_user: кто вправе завести оператора и куда.
+    None — раздел закрыт, False — отделы не ограничены (админ и кадровик без выбранного отдела), иначе — список id.
+    Глава нескольких отделов видит все свои; названный отдел сужает круг, но не расширяет его."""
+    if not (is_admin_role(role) or role == 'sv' or headed or hr):
+        return None
+    if is_global_admin_requester(role, requester_id) or hr:
+        return [requested] if requested else False
+    if headed:
+        mine = sorted(int(item) for item in headed)
+        return [requested] if requested in mine else mine
+    own = department_scope_id_for_requester(requester_id)
+    return [int(own)] if own else []
+
+
 def build_employees_blueprint(*, db, require_api_key, get_authenticated_requester, normalize_role,
                               is_admin_role, is_super_admin_role, is_global_admin_requester,
                               headed_department_ids, department_scope_id_for_requester,
                               has_full_employee_accounting, build_avatar_signed_url,
-                              back_office_roles, proxy_status_labels):
+                              back_office_roles, proxy_status_labels, hiring_service=None):
     bp = Blueprint('employees_page', __name__)
     load_rows = rows.build_row_loader(avatar_url=build_avatar_signed_url, proxy_labels=proxy_status_labels,
                                       normalize_role=normalize_role)
@@ -110,6 +136,78 @@ def build_employees_blueprint(*, db, require_api_key, get_authenticated_requeste
             return jsonify({"status": "success", **result}), 200
         except Exception as exc:  # noqa: BLE001 — как у соседних ручек: 500 без подробностей
             logging.error("Error in employees_page: %s", exc, exc_info=True)
+            return jsonify({"error": "Internal server error"}), 500
+
+    # ─── Окно «Добавить оператора» ───────────────────────────────────────────
+
+    def _scope(requester_id, requester, requested):
+        role = normalize_role(requester[3])
+        return trainees_scope(role=role, requester_id=requester_id, headed=headed_department_ids(requester_id),
+                              hr=has_full_employee_accounting(requester_id), requested=requested,
+                              is_admin_role=is_admin_role, is_global_admin_requester=is_global_admin_requester,
+                              department_scope_id_for_requester=department_scope_id_for_requester)
+
+    def _positive(value):
+        try:
+            number = int(str(value).strip())
+        except (TypeError, ValueError):
+            return None
+        return number if number > 0 and not isinstance(value, (bool, float)) else None
+
+    @bp.route('/api/admin/employees/trainees', methods=['GET', 'OPTIONS'])
+    @require_api_key
+    def employees_trainees():
+        """Стажёры, которых ещё не оформили операторами. Отдел СВ и главы — их собственный."""
+        try:
+            requester_id, requester, auth_error = get_authenticated_requester()
+            if auth_error:
+                message, status_code = auth_error
+                return jsonify({"error": message}), status_code
+            scope = _scope(requester_id, requester, _positive(request.args.get('department_id')))
+            if scope is None:
+                return jsonify({"error": "Forbidden"}), 403
+            departments = None if scope is False else scope
+            with db._get_cursor() as cursor:
+                people = trainees.pending(cursor, departments)
+                same = trainees.find_same(cursor, people)
+                employees = {row['id']: row for row in load_rows(cursor, 'users', [row['id'] for row in people])} if people else {}
+            today = datetime.now(ZoneInfo('Asia/Almaty')).date()
+            items = [trainees.view(row, employees[row['id']], same.get(row['id']), departments=departments, today=today)
+                     for row in people if row['id'] in employees]
+            return jsonify({"status": "success", "items": items}), 200
+        except Exception as exc:  # noqa: BLE001
+            logging.error("Error in employees_trainees: %s", exc, exc_info=True)
+            return jsonify({"error": "Internal server error"}), 500
+
+    @bp.route('/api/admin/employees/trainees/<int:user_id>/same', methods=['POST', 'OPTIONS'])
+    @require_api_key
+    def employees_trainee_same(user_id):
+        """«Это он»: стажёру уже завели учётку оператора вручную. Карточка кандидата переходит на неё, стажёрская
+        закрывается. Учётка — только та, которую нашёл сам сервер: чужого человека так не подставить."""
+        try:
+            requester_id, requester, auth_error = get_authenticated_requester()
+            if auth_error:
+                message, status_code = auth_error
+                return jsonify({"error": message}), status_code
+            scope = _scope(requester_id, requester, None)
+            if scope is None:
+                return jsonify({"error": "Forbidden"}), 403
+            service = hiring_service() if callable(hiring_service) else None
+            if service is None:
+                return jsonify({"error": "«Воронка найма» сейчас недоступна — попробуйте позже"}), 503
+            with db._get_cursor() as cursor:
+                found = [row for row in trainees.pending(cursor, None if scope is False else scope) if row['id'] == user_id]
+                same = trainees.find_same(cursor, found).get(user_id)
+            employee_id = _positive((request.get_json(silent=True) or {}).get('employee_id'))
+            if not found or not same or same['id'] != employee_id:
+                return jsonify({"error": "Список изменился — откройте окно заново", "code": "TRAINEE_STALE"}), 409
+            line_date = trainees.same_line_day(found[0], same, datetime.now(ZoneInfo('Asia/Almaty')).date())
+            settled = service.trainee_settled(user_id, line_date=line_date, department_id=same['department_id'], by=requester_id,
+                                              by_name=requester[2], employee={'id': same['id'], 'login': same['login']},
+                                              group_name=same['group_name'])
+            return jsonify({"status": "success", "card_id": (settled or {}).get('card_id')}), 200
+        except Exception as exc:  # noqa: BLE001
+            logging.error("Error in employees_trainee_same: %s", exc, exc_info=True)
             return jsonify({"error": "Internal server error"}), 500
 
     return bp
