@@ -24,7 +24,8 @@ APP_JSX_PATH = ROOT / "src" / "App.jsx"
 
 # Файл → как он импортирует хук → сколько подложек на нём сидит.
 CONSUMERS = (
-    (TASKS_VIEW_PATH, "import useOverlayDismiss from '../common/useOverlayDismiss';", 5),
+    # Шестая — окно «В неактуальные» (17.12.2026).
+    (TASKS_VIEW_PATH, "import useOverlayDismiss from '../common/useOverlayDismiss';", 6),
     (DISPUTE_PATH, "import useOverlayDismiss from '../common/useOverlayDismiss';", 1),
     (TECHNICAL_PATH, "import useOverlayDismiss from '../common/useOverlayDismiss';", 2),
     (APP_JSX_PATH, "import useOverlayDismiss from './components/common/useOverlayDismiss';", 1),
