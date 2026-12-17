@@ -24,15 +24,21 @@ class OktellRefusalTests(unittest.TestCase):
 
     def test_refusal_is_forgiven_only_after_the_day_of_the_move(self):
         self.assertFalse(merge.oktell_optional(MOVED - timedelta(days=1), MOVED))
-        self.assertFalse(merge.oktell_optional(MOVED, MOVED), 'утро дня переноса — в Oktell: половина дня хуже ошибки')
+        self.assertTrue(merge.oktell_optional(MOVED, MOVED), 'с суток переноса линию ведёт станция')
         self.assertTrue(merge.oktell_optional(MOVED + timedelta(days=1), MOVED))
         self.assertFalse(merge.oktell_optional(MOVED, None), 'переноса ещё не было')
+
+    def test_the_day_of_the_move_is_known_and_can_be_taken_back(self):
+        self.assertEqual(merge.moved_on({}), date(2026, 12, 18))
+        self.assertEqual(merge.moved_on({'SZOV_LINE_MOVED_ON': '2026-12-21'}), date(2026, 12, 21))
+        self.assertIsNone(merge.moved_on({'SZOV_LINE_MOVED_ON': '0'}), 'линию вернули на Oktell')
+        self.assertEqual(merge.moved_on({'SZOV_LINE_MOVED_ON': 'завтра'}), merge.MOVED_ON)
 
 
 class MonolithTests(unittest.TestCase):
     """Обвязка bot_schedule2: настоящие функции, двойники — только базы и Oktell."""
 
-    NAMES = {'_szov_oktell_part', '_szov_oktell_skip', '_SZOV_OKTELL_SKIP_SECONDS', '_szov_line_billing_rows',
+    NAMES = {'_szov_line_refusal', '_szov_oktell_part', '_szov_oktell_skip', '_SZOV_OKTELL_SKIP_SECONDS', '_szov_line_billing_rows',
              '_szov_line_detail_page', '_szov_line_hourly_raw', '_szov_line_resource_hours',
              '_szov_line_operator_rows'}
 
@@ -90,11 +96,22 @@ class MonolithTests(unittest.TestCase):
         rows = ns['_szov_line_billing_rows'](MOVED, MOVED, 0, 1439, 20)
         self.assertEqual([row['arrived'] for row in rows], [5, 2])
 
-    def test_dead_oktell_stops_the_report_of_the_day_of_the_move(self):
+    def test_dead_oktell_stops_a_report_that_starts_before_the_move(self):
+        """Звонки до переноса — только в Oktell: отчёт без них выдал бы часть периода за весь."""
         ns = self.namespace(first_day=MOVED, station={'billing_rows': [{'arrived': 2}]},
                             oktell={'billing': RuntimeError('HTTP 500')})
         with self.assertRaises(RuntimeError):
-            ns['_szov_line_billing_rows'](MOVED, MOVED + timedelta(days=3), 0, 1439, 20)
+            ns['_szov_line_billing_rows'](MOVED - timedelta(days=1), MOVED + timedelta(days=3), 0, 1439, 20)
+        refusal = ns['_szov_line_refusal']({'start_day': MOVED - timedelta(days=1)})
+        self.assertIn('хранятся в Oktell', refusal)
+        self.assertIn('Выберите период с %s' % MOVED.strftime('%d.%m.%Y'), refusal)
+        self.assertNotIn('Oktell', ns['_szov_line_refusal']({'start_day': MOVED}))
+
+    def test_the_day_of_the_move_is_counted_by_the_station(self):
+        """Ночь на 18.12.2026: линии перевели, Oktell выключили — отчёт за эти сутки обязан собраться."""
+        ns = self.namespace(first_day=MOVED, station={'billing_rows': [{'arrived': 2}]},
+                            oktell={'billing': RuntimeError('HTTP 500')})
+        self.assertEqual(ns['_szov_line_billing_rows'](MOVED, MOVED, 0, 1439, 20), [{'arrived': 2}])
 
     def test_dead_oktell_is_skipped_after_the_move_and_not_asked_again_for_a_while(self):
         ns = self.namespace(first_day=MOVED, station={'billing_rows': [{'arrived': 2}]},
@@ -103,9 +120,51 @@ class MonolithTests(unittest.TestCase):
         self.assertEqual(ns['_szov_line_billing_rows'](day, day, 0, 1439, 20), [{'arrived': 2}])
         self.assertEqual(ns['_szov_line_billing_rows'](day, day, 0, 1439, 20), [{'arrived': 2}])
         self.assertEqual(self.oktell_calls, ['billing'], 'второй отчёт не ждёт таймаута Oktell')
-        # А за день переноса Oktell спрашивают и в эти минуты: без него отчёт неполон.
+        # А за дни до переноса Oktell спрашивают и в эти минуты: без него отчёт неполон.
         with self.assertRaises(RuntimeError):
-            ns['_szov_line_billing_rows'](MOVED, day, 0, 1439, 20)
+            ns['_szov_line_billing_rows'](MOVED - timedelta(days=1), day, 0, 1439, 20)
+
+    def wallboard(self, *, board, moved, oktell=None):
+        """Снимок прежнего табло, отбивки и /tablo: board — снимок станции, oktell — Oktell (None — не отвечает)."""
+        tree = source_cache.tree(source_cache.monolith_flat_path())
+        names = {'_szov_line_wallboard_fetch', '_szov_oktell_skip', '_SZOV_OKTELL_SKIP_SECONDS'}
+        body = [node for node in tree.body
+                if getattr(node, 'name', '') in names
+                or (isinstance(node, ast.Assign) and any(getattr(t, 'id', '') in names for t in node.targets))]
+        asked = []
+
+        def fetch():
+            asked.append(1)
+            if oktell is None:
+                raise RuntimeError('Oktell выключен')
+            return oktell
+
+        ns = {'time': time, 'datetime': datetime, 'logging': logging, 'ZoneInfo': __import__('zoneinfo').ZoneInfo,
+              'OKTELL_BILLING_SL_DEFAULT_SECONDS': 20, '_szov_station_first_day': lambda: moved,
+              '_szov_station_read': lambda reader, *a, **k: [], '_szov_wallboard_fetch_snapshot': fetch,
+              '_szov_line_board_snapshot': board}
+        exec(compile(ast.Module(body=body, type_ignores=[]), '<szov-board>', 'exec'), ns)
+        return ns['_szov_line_wallboard_fetch'], asked
+
+    def test_old_wallboard_lives_without_oktell_from_the_day_of_the_move(self):
+        """Первый час после переноса: звонков ещё нет, а табло уже по станции — не последний снимок Oktell."""
+        fetch, asked = self.wallboard(board=lambda: {'now': {}, 'operators': []}, moved=date(2020, 1, 1))
+        for _ in range(2):
+            snapshot = fetch()
+            self.assertEqual((snapshot['station'], snapshot['today']['arrived']), (True, 0))
+        self.assertEqual(len(asked), 1, 'выключенный Oktell не спрашиваем на каждое обновление табло')
+
+    def test_old_wallboard_does_not_show_zeros_when_the_station_is_not_read(self):
+        def broken():
+            raise RuntimeError('база занята')
+        fetch, _asked = self.wallboard(board=broken, moved=date(2020, 1, 1))
+        with self.assertRaises(RuntimeError):
+            fetch()
+
+    def test_old_wallboard_waits_for_the_move(self):
+        fetch, _asked = self.wallboard(board=lambda: {'now': {}, 'operators': []}, moved=date(2099, 1, 1))
+        with self.assertRaises(RuntimeError):
+            fetch()
 
     def test_resource_hours_have_one_row_per_hour(self):
         """Строку часа читатель кладёт по ключу: вторая за тот же час перезаписала бы первую."""

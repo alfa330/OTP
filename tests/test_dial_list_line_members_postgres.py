@@ -149,6 +149,7 @@ def test_binding_is_read_with_the_line_department_config(db):
         'sip_login': 'lg903', 'sip_password': 'pw903', 'provider': 'binotel',
         # Сервер и ярус автоприёма — отдела ЛИНИИ, а не отдела человека.
         'sip_server': 'sip53.binotel.com', 'auto_answer': None, 'auto_answer_delay': 4,
+        'inbound': False,
     }
     svc._unseat_member(GUEST, changed_by=2)
     assert svc.line_member(GUEST) is None

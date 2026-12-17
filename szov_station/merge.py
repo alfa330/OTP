@@ -1,6 +1,14 @@
 # -*- coding: utf-8 -*-
 """Сложение строк Oktell и станции. Ни сети, ни базы."""
 
+import os
+from datetime import date
+
+# Сутки, с которых линию СЗоВ ведёт FreePBX: в ночь на 18.12.2026 линии перевели, Oktell выключили (владелец:
+# «Выключили октелл, переводи статы на pbx»). Другой день — SZOV_LINE_MOVED_ON=ГГГГ-ММ-ДД; 0 — линию вернули.
+MOVED_ON = date(2026, 12, 18)
+MOVED_ON_ENV = 'SZOV_LINE_MOVED_ON'
+
 # Снимок «Детализации» — одно целое на оба источника: момент станции в секундах от этой точки и Id
 # звонка Oktell. Отдельным полем его не передать: экран возвращает ровно одно число. Без звонков
 # станции число равно Id Oktell, как было. Обе части вместе меньше 2^53 — столько JS держит точно.
@@ -8,9 +16,21 @@ SNAPSHOT_EPOCH_YEAR = 2026
 _OKTELL_ID_SPAN = 10_000_000
 
 
-def oktell_optional(day_from, first_station_day):
-    """Можно ли обойтись без Oktell за период, начинающийся в day_from."""
-    return first_station_day is not None and day_from > first_station_day
+def moved_on(environ=None):
+    """Сутки переноса или None — линия в Oktell. Неразборчивое значение переменной — день из кода."""
+    raw = str((os.environ if environ is None else environ).get(MOVED_ON_ENV) or '').strip()
+    if raw == '0':
+        return None
+    try:
+        return date.fromisoformat(raw) if raw else MOVED_ON
+    except ValueError:
+        return MOVED_ON
+
+
+def oktell_optional(day_from, moved):
+    """Можно ли обойтись без Oktell за период, начинающийся в day_from: с суток переноса — да. Звонки ночи
+    переноса, которые принял Oktell, придут, если он ответит; нет — отчёт этих суток начинается со станции."""
+    return moved is not None and day_from >= moved
 
 
 def pack_snapshot(station_seconds, oktell_id):
