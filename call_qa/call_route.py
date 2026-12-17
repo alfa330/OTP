@@ -23,7 +23,7 @@ import logging
 import re
 
 from binotel.client import CALL_TYPE_INCOMING, CALL_TYPE_OUTGOING
-from cdr import touches as cdr_touches
+from cdr import touches as cdr_touches, zones
 
 from . import config
 from .taxi_parks import _conn_id, oktell_connections
@@ -76,6 +76,12 @@ def _cdr_route(cur, linkedid, client):
     cur.execute("SELECT call_type, phone, line_number FROM cdr_touches WHERE linkedid = %s",
                 (str(linkedid),))
     touches = cur.fetchall()
+    if not touches:
+        # СЗоВ на той же станции с 18.12.2026, касания — своей таблицей (cdr/zones.py).
+        cur.execute("SELECT call_type, phone, line_number, queue FROM cdr_touches_szov WHERE linkedid = %s",
+                    (str(linkedid),))
+        touches = [(kind, client_phone, zones.szov_line({"queue": queue, "line_number": line})[0])
+                   for kind, client_phone, line, queue in cur.fetchall()]
     # У перевода касаний несколько (по номеру на плечо) — берём то, что с клиентом
     # этого звонка; единственное касание годится и без сверки номера.
     own = [t for t in touches if client and phone(t[1]) == client]

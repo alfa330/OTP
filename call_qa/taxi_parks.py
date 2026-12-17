@@ -12,7 +12,7 @@ from time import monotonic
 from uuid import UUID
 
 from . import config
-from cdr import lines, oktell_datasets, queries
+from cdr import lines, oktell_datasets, queries, zones
 
 
 _SOURCES = {
@@ -126,18 +126,28 @@ def _oktell_parks(conn_ids, query):
             for conn_id, facts in oktell_connections(conn_ids, query).items()}
 
 
-def _cdr_parks(cur, linkedids):
-    cur.execute("""SELECT linkedid, phone, call_type, queue, line_number
-                     FROM cdr_touches WHERE linkedid = ANY(%s)""", (sorted(linkedids),))
-    touches = [dict(zip(("linkedid", "phone", "call_type", "queue", "line_number"), row))
-               for row in cur.fetchall()]
+def _touches(cur, table, linkedids):
+    cur.execute(f"""SELECT linkedid, phone, call_type, queue, line_number
+                      FROM {table} WHERE linkedid = ANY(%s)""", (sorted(linkedids),))
+    return [dict(zip(("linkedid", "phone", "call_type", "queue", "line_number"), row))
+            for row in cur.fetchall()]
+
+
+def _cdr_parks(cur, linkedids, park_label):
+    touches = _touches(cur, zones.TABLES[zones.OP], linkedids)
+    # Чего нет у отдела продаж, ищем у СЗоВ: с 18.12.2026 он на той же станции, таблица своя.
+    # Парк назван как в Oktell, поэтому и подпись ему — та же, что у звонков Oktell.
+    missing = set(linkedids) - {t["linkedid"] for t in touches}
+    szov = {(t["linkedid"], _phone(t["phone"])): park_label(zones.szov_line(t)[1])
+            for t in (_touches(cur, zones.TABLES[zones.SZOV], missing) if missing else ())
+            if zones.szov_line(t)[1]}
     # Те же правила, что в «Касаниях»: у исходящего парк по линии, а не
     # по очереди кампании автообзвона. Справочник строим только при необходимости.
     needs_lines = any(t["line_number"] and
                       (t["call_type"] == "Исходящий" or not t["queue"]) for t in touches)
     known = lines.line_queues(queries.line_queue_rows(
         cur, queries.today_almaty() - timedelta(days=60))) if needs_lines else {}
-    return {(t["linkedid"], _phone(t["phone"])): lines.park(t, known) for t in touches}
+    return {**szov, **{(t["linkedid"], _phone(t["phone"])): lines.park(t, known) for t in touches}}
 
 
 def attach_taxi_parks(items, *, department=None, oktell_query, wazzup_channels,
@@ -176,7 +186,7 @@ def attach_taxi_parks(items, *, department=None, oktell_query, wazzup_channels,
                         if fact[2] and not _conn_id(fact[2]):
                             cdr_items.append((item, _text(fact[2]), _phone(fact[3])))
             if cdr_items:
-                parks = _cdr_parks(cur, {linkedid for _, linkedid, _ in cdr_items})
+                parks = _cdr_parks(cur, {linkedid for _, linkedid, _ in cdr_items}, park_label)
                 for item, linkedid, phone in cdr_items:
                     item["taxi_park"] = parks.get((linkedid, phone)) or item.get("taxi_park")
         finally:

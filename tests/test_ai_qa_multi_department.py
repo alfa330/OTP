@@ -815,7 +815,7 @@ class RoutesTests(unittest.TestCase):
         node = next(item for item in source_cache.parse(self.api_source).body
                     if isinstance(item, ast.FunctionDef) and item.name == "api_ai_qa_pull_call")
         body = ast.get_source_segment(self.api_source, node)
-        self.assertIn("_oktell_random_call(", body)
+        self.assertIn("_szov_random_call(", body)
         self.assertIn("_binotel_random_call(", body)
         self.assertIn("_ai_qa_guard()", body)
 
@@ -1177,7 +1177,7 @@ class PullCallTests(unittest.TestCase):
                     if isinstance(item, ast.FunctionDef)
                     and item.name == "fetch_random_evaluation_call")
         body = ast.get_source_segment(self.api_source, node)
-        self.assertIn("_oktell_random_call(", body)
+        self.assertIn("_szov_random_call(", body)
         self.assertIn("_binotel_random_call(", body)
         # Журнал не должен задавать маркер раздела.
         self.assertNotIn("AI_QA_PULL_CALL_SOURCE", body)

@@ -1062,7 +1062,7 @@ AUDIO_FAILED_REST_MINUTES = 2
 
 
 def sample_operator_calls(cursor, ext, day_from, day_to, call_types, min_talk=0, max_talk=0,
-                          limit=500, phone_suffix=None):
+                          limit=500, phone_suffix=None, zone=zones.OP):
     """Кандидаты «Случайного звонка»: звонки оператора (по внутреннему номеру) за
     период, с разговором и со ссылкой на запись, в случайном порядке.
 
@@ -1070,23 +1070,26 @@ def sample_operator_calls(cursor, ext, day_from, day_to, call_types, min_talk=0,
     по телефону» в «ИИ-оценке». Сравниваем хвост, потому что в касаниях номер
     лежит десятью цифрами без кода страны, а человек вводит его как привык.
 
+    `zone` — чьи касания (cdr/zones.py): у СЗоВ на станции своя таблица.
+
     Принадлежность записи здесь не проверяется — это правило склейки
     (cdr.touches.recording_belongs_to), и вызывающий применяет его к выборке."""
     if not call_types:
         return []
+    table = zones.TABLES[zone]
     params = {'ext': str(ext), 'day_from': day_from, 'day_to': day_to,
               'types': list(call_types), 'min_talk': int(min_talk or 0), 'limit': int(limit)}
     sql = """
         SELECT linkedid, phone, started_at, call_type, talk_seconds, recording_url,
                hangup_side
-          FROM cdr_touches
+          FROM """ + table + """
          WHERE ext = %(ext)s
            AND call_day BETWEEN %(day_from)s AND %(day_to)s
            AND call_type = ANY(%(types)s)
            AND talk_seconds > 0
            AND talk_seconds >= %(min_talk)s
            AND coalesce(recording_url, '') <> ''
-    """ + "       AND " + test_keys.sql_not_test('cdr_touches.phone', digits=True)
+    """ + "       AND " + test_keys.sql_not_test(table + '.phone', digits=True)
     if max_talk:
         params['max_talk'] = int(max_talk)
         sql += " AND talk_seconds <= %(max_talk)s"
@@ -1102,7 +1105,7 @@ def sample_operator_calls(cursor, ext, day_from, day_to, call_types, min_talk=0,
             for row in cursor.fetchall()]
 
 
-def sample_day_calls(cursor, exts, day, call_types, min_talk=0, max_talk=0, limit=5000):
+def sample_day_calls(cursor, exts, day, call_types, min_talk=0, max_talk=0, limit=5000, zone=zones.OP):
     """Звонки дня у набора внутренних номеров, с разговором и ссылкой на запись, в
     случайном порядке — кандидаты ежедневной выборки «ИИ-оценки»
     (call_qa.daily_sample). Одним запросом на отдел, а не по запросу на оператора,
@@ -1118,23 +1121,26 @@ def sample_day_calls(cursor, exts, day, call_types, min_talk=0, max_talk=0, limi
     назвала. У входящего, чьё плечо оператора CDR не выделил, talk_seconds — это
     billsec плеча очереди вместе с автоинформатором и ожиданием: звонок 7528 от
     06.10.2026 значился на 28 с при разговоре в одну секунду и прошёл окно «от 5 с».
-    Под ключом talk_seconds уходит тот же точный разговор — им подписывается звонок."""
+    Под ключом talk_seconds уходит тот же точный разговор — им подписывается звонок.
+
+    `zone` — чьи касания, как у sample_operator_calls."""
     exts = sorted({str(ext).strip() for ext in (exts or []) if str(ext or '').strip()})
     if not exts or not call_types:
         return []
+    table = zones.TABLES[zone]
     params = {'exts': exts, 'day': day, 'types': list(call_types),
               'min_talk': int(min_talk or 0), 'limit': int(limit)}
     sql = """
         SELECT linkedid, ext, phone, started_at, call_type,
                coalesce(talk_measured_seconds, talk_seconds), recording_url, hangup_side
-          FROM cdr_touches
+          FROM """ + table + """
          WHERE ext = ANY(%(exts)s)
            AND call_day = %(day)s
            AND call_type = ANY(%(types)s)
            AND coalesce(talk_measured_seconds, talk_seconds) > 0
            AND coalesce(talk_measured_seconds, talk_seconds) >= %(min_talk)s
            AND coalesce(recording_url, '') <> ''
-    """ + "       AND " + test_keys.sql_not_test('cdr_touches.phone', digits=True)
+    """ + "       AND " + test_keys.sql_not_test(table + '.phone', digits=True)
     if max_talk:
         params['max_talk'] = int(max_talk)
         sql += " AND coalesce(talk_measured_seconds, talk_seconds) <= %(max_talk)s"
