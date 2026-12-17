@@ -19,11 +19,13 @@ Telegram, которому запись прикладывается к оцен
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
 import posixpath
 import time
+from urllib.parse import urlsplit
 
 from common import gcs_reader
 
@@ -66,13 +68,26 @@ def _cipher():
     return Fernet(base64.urlsafe_b64encode(key))
 
 
+def _own_machine(host):
+    """Стенд на своей машине: localhost или голый IP, без доменного имени."""
+    name = urlsplit('//' + host).hostname or ''
+    try:
+        ipaddress.ip_address(name)
+    except ValueError:
+        return '.' not in name
+    return True
+
+
 def _origin():
-    """Адрес, по которому браузер уже говорит с порталом: запись пойдёт той же дорогой."""
+    """Адрес, по которому браузер уже говорит с порталом: запись пойдёт той же дорогой.
+
+    По доменному имени — всегда https. Из запроса схему не узнать: TLS снимает шлюз, а заголовок
+    X-Forwarded-Proto выбрасывает waitress (посредник не назван доверенным), и приложение видит
+    http. 16.12.2026 прод из-за этого выдавал ссылки http://, а Chrome чинил их сам."""
     from flask import has_request_context, request
     if not has_request_context():
         return PUBLIC_API
-    scheme = (request.headers.get('X-Forwarded-Proto') or request.scheme).split(',')[0].strip()
-    return '%s://%s' % (scheme, request.host)
+    return '%s://%s' % (request.scheme if _own_machine(request.host) else 'https', request.host)
 
 
 def link(audio_path, seconds=LINK_SECONDS):

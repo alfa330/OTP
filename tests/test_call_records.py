@@ -393,14 +393,32 @@ def local(url):
 
 
 def test_link_leads_to_the_portal_the_browser_already_talks_to(app):
-    with app.test_request_context('/api/audio/1', base_url='http://api.icorehub.kz',
-                                  headers={'X-Forwarded-Proto': 'https'}):
+    with app.test_request_context('/api/audio/1', base_url='http://api.icorehub.kz'):
         url = call_records.link(PATH)
     assert url.startswith('https://api.icorehub.kz/api/call_records/') and url.endswith('/record.wav')
-    with app.test_request_context('/', base_url='http://127.0.0.1:5055'):
-        assert call_records.link(PATH).startswith('http://127.0.0.1:5055/api/call_records/')
+    for stand in ('127.0.0.1:5055', 'localhost:5055', '192.168.12.77:5055', '[::1]:5055'):
+        with app.test_request_context('/', base_url='http://' + stand):
+            assert call_records.link(PATH).startswith('http://%s/api/call_records/' % stand)
     # Оценка посчитана в фоне, запроса браузера нет.
     assert call_records.link(PATH).startswith('https://api.icorehub.kz/api/call_records/')
+
+
+def test_link_is_https_behind_the_gateway(app):
+    """Как на проде: шлюз снял TLS и передал заголовок, а waitress этот заголовок выбросил.
+
+    16.12.2026 ссылки уходили с http:// — прежний тест давал заголовок приложению в обход waitress."""
+    from waitress.server import create_server
+    app.add_url_rule('/link', view_func=lambda: call_records.link(PATH))
+    server = create_server(app, host='127.0.0.1', port=0, threads=1)
+    threading.Thread(target=server.run, daemon=True).start()
+    try:
+        conn = http.client.HTTPConnection('127.0.0.1', server.effective_port, timeout=10)
+        conn.request('GET', '/link', headers={'Host': 'api.icorehub.kz', 'X-Forwarded-Proto': 'https'})
+        url = conn.getresponse().read().decode()
+        conn.close()
+    finally:
+        server.close()
+    assert url.startswith('https://api.icorehub.kz/api/call_records/')
 
 
 def test_link_hides_the_file_name(app):
