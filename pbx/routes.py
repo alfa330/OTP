@@ -43,7 +43,7 @@ from functools import wraps
 from flask import Blueprint, Response, g, jsonify, request
 
 from cdr import (agent_auth, config as cdr_config, directory as directory_mod, lines as lines_mod,
-                 pbx_calls, queries as cdr_queries, touches as touches_mod)
+                 pbx_calls, queries as cdr_queries, touches as touches_mod, zones)
 
 from . import access, queries, realtime, schema
 
@@ -323,11 +323,15 @@ def build_pbx_blueprint(*, db, require_api_key, build_cors_preflight_response, r
         return jsonify(reply)
 
     def _queue_allow():
-        """{'exts': номера, которым iCORE разрешает входящие очереди, 'queues': входящие очереди ОП} — кэш
-        процесса на QUEUE_ALLOW_TTL. Разрешены: оператор или стажёр, не уволен, отдел на локальной АТС,
-        действующий вход в FOP2 (своё значение или правило группы — только «Основа»; «Настройки SIP»,
-        то же правило, что получает телефон). Сбой чтения — None: коннектор не получает список и никого
-        по нему не убирает."""
+        """{'exts': номера, которым iCORE разрешает входящие очереди, 'queues': входящие очереди ОП,
+        'zones': то же для очередей СЗоВ} — кэш процесса на QUEUE_ALLOW_TTL. Разрешены: оператор или
+        стажёр, не уволен, отдел на локальной АТС, действующий вход в FOP2 (своё значение или правило
+        группы; «Настройки SIP», то же правило, что получает телефон). Сбой чтения — None: коннектор не
+        получает список и никого по нему не убирает.
+
+        Списки отделов раздельные (перенос СЗоВ, 12.2026): оператору СЗоВ вход в FOP2 нужен, но
+        очереди ОП ему от этого не положены — и наоборот. exts и queues — только ОП: по ним судит и
+        коннектор до 2.3, который zones не читает, и очередей СЗоВ он тогда не касается вовсе."""
         moment = time.monotonic()
         if _allow_cache['value'] is not None and moment - _allow_cache['at'] < QUEUE_ALLOW_TTL:
             return _allow_cache['value']
@@ -338,10 +342,19 @@ def build_pbx_blueprint(*, db, require_api_key, build_cors_preflight_response, r
         except Exception:  # noqa: BLE001
             log.exception('АТС: список разрешённых во входящих очередях не прочитался')
             return None
-        exts = sorted({str(op.get('sip_number') or '').strip() for op in operators
-                       if op.get('fop2_enabled') and (op.get('department_provider') or 'asterisk') == 'asterisk'
-                       and pbx_calls.EXT_RE.match(str(op.get('sip_number') or '').strip())})
-        value = {'exts': exts, 'queues': queues}
+        exts = {zones.OP: set(), zones.SZOV: set()}
+        for op in operators:
+            ext = str(op.get('sip_number') or '').strip()
+            if (not op.get('fop2_enabled') or (op.get('department_provider') or 'asterisk') != 'asterisk'
+                    or not pbx_calls.EXT_RE.match(ext)):
+                continue
+            if str(op.get('department_code') or '').strip().lower() != zones.DEPARTMENT_SZOV:
+                exts[zones.OP].add(ext)
+            elif zones.is_szov_ext(ext):
+                # Логин Oktell, оставшийся в карточке СЗоВ, на станции — номер продавца: мимо обоих списков.
+                exts[zones.SZOV].add(ext)
+        value = {'exts': sorted(exts[zones.OP]), 'queues': queues,
+                 'zones': [{'name': 'СЗоВ', 'exts': sorted(exts[zones.SZOV]), 'queues': sorted(zones.SZOV_LINES)}]}
         _allow_cache.update(at=moment, value=value)
         return value
 
@@ -470,11 +483,16 @@ def build_pbx_blueprint(*, db, require_api_key, build_cors_preflight_response, r
                         'label': park or str((line or {}).get('name') or '') or number})
         return out
 
+    def _own_zone(calls):
+        """Только звонки ОП: раздел и его права (подключиться, положить трубку) — отдела продаж, а
+        на станции с 12.2026 идут и звонки СЗоВ (cdr/zones.py)."""
+        return [call for call in calls if zones.zone_of_live(call) == zones.OP]
+
     @pbx_route('/live')
     def live(ctx, my_ext):
         with db._get_cursor() as cursor:
             state = queries.connector_state(cursor)
-            calls = queries.live_calls(cursor, ENDED_VISIBLE_SECONDS)
+            calls = _own_zone(queries.live_calls(cursor, ENDED_VISIBLE_SECONDS))
             resolve = _resolver(cursor)
             known = _known_lines(cursor)
         return jsonify({
@@ -516,7 +534,8 @@ def build_pbx_blueprint(*, db, require_api_key, build_cors_preflight_response, r
         def visible(calls):
             edge = (datetime.now(_ALMATY).replace(tzinfo=None)
                     - timedelta(seconds=ENDED_VISIBLE_SECONDS)).strftime('%Y-%m-%dT%H:%M:%S')
-            return [c for c in calls if c.get('state') != 'ended' or str(c.get('ended_at') or '') >= edge]
+            return [c for c in _own_zone(calls)
+                    if c.get('state') != 'ended' or str(c.get('ended_at') or '') >= edge]
 
         def generate():
             cursor_seq, calls, _ = live_hub.snapshot()
@@ -556,8 +575,9 @@ def build_pbx_blueprint(*, db, require_api_key, build_cors_preflight_response, r
                     # Слушатель потерял базу: показывать «тишину» вместо данных нельзя.
                     yield realtime.sse('unavailable', {'now': _local_now()})
                     last_write = time.monotonic()
+                fresh = _own_zone(fresh.values())
                 if fresh:
-                    yield realtime.sse('calls', {'calls': views(fresh.values()), 'now': _local_now()})
+                    yield realtime.sse('calls', {'calls': views(fresh), 'now': _local_now()})
                     last_write = time.monotonic()
                 current = live_hub.connector_view()
                 if current != connector:
@@ -623,7 +643,7 @@ def build_pbx_blueprint(*, db, require_api_key, build_cors_preflight_response, r
             raise ValueError('Не назван звонок')
         with db._get_cursor() as cursor:
             target = queries.call_by_linkedid(cursor, linkedid)
-            if not target or target['state'] == 'ended':
+            if not target or target['state'] == 'ended' or zones.zone_of_live(target) != zones.OP:
                 return jsonify({"error": "Звонок уже закончился"}), 409
             if not access.can_hangup(ctx, target, my_ext):
                 return jsonify({"error": "Положить трубку можно только в своём звонке"}), 403
@@ -648,7 +668,8 @@ def build_pbx_blueprint(*, db, require_api_key, build_cors_preflight_response, r
             raise ValueError('Режим: listen, whisper или barge')
         with db._get_cursor() as cursor:
             target = queries.call_by_linkedid(cursor, linkedid)
-            if not target or target['state'] != 'talking' or not target['agent_channel']:
+            if (not target or target['state'] != 'talking' or not target['agent_channel']
+                    or zones.zone_of_live(target) != zones.OP):
                 return jsonify({"error": "Подключиться можно только к идущему разговору"}), 409
             if pbx_calls.ext_of_channel(target['agent_channel']) == my_ext or my_ext == target.get('peer_ext'):
                 return jsonify({"error": "Это ваш собственный разговор"}), 409

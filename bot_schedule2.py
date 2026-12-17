@@ -11445,7 +11445,8 @@ def _oktell_billing_parse_request_args():
     if minute_to < minute_from:
         return None, jsonify({"error": "time_to должен быть не раньше time_from"}), 400
 
-    if not _oktell_api_ready():
+    # Без Oktell отчёт возможен, только когда линия уже на станции: доступы к нему уберут вместе с ним.
+    if not _oktell_api_ready() and _szov_station_first_day() is None:
         return None, jsonify({"error": "Интеграция с Oktell недоступна: OKTELL_IP/OKTELL_API_TOKEN не задан"}), 503
 
     return {
@@ -11503,7 +11504,7 @@ def api_resource_fte_oktell_billing():
         return sl_error
 
     try:
-        raw_rows = _oktell_fetch_billing_rows(
+        raw_rows = _szov_line_billing_rows(
             params['start_day'], params['end_day'],
             params['minute_from'], params['minute_to'], sl_seconds, group_by)
     except Exception:
@@ -11541,7 +11542,7 @@ def api_resource_fte_oktell_billing_operators():
         return error_response, error_status
 
     try:
-        calls_rows, states_rows = _oktell_fetch_billing_operator_rows(
+        calls_rows, states_rows = _szov_line_operator_rows(
             params['start_day'], params['end_day'],
             params['minute_from'], params['minute_to'])
     except Exception:
@@ -11590,7 +11591,7 @@ def api_resource_fte_oktell_billing_details():
             return jsonify({"error": "snapshot_id должен быть больше 0"}), 400
 
     try:
-        raw_rows = _oktell_fetch_billing_detail_page(
+        detail_page = _szov_line_detail_page(
             params['start_day'], params['end_day'],
             params['minute_from'], params['minute_to'],
             page, per_page, snapshot_id,
@@ -11599,7 +11600,6 @@ def api_resource_fte_oktell_billing_details():
         logging.exception("Oktell billing details report failed")
         return jsonify({"error": "Не удалось получить данные из Oktell, попробуйте ещё раз"}), 502
 
-    detail_page = _oktell_billing_build_detail_page(raw_rows, page, per_page, snapshot_id)
     return jsonify({
         "status": "success",
         **_oktell_billing_response_meta(params),
@@ -11625,7 +11625,7 @@ def api_resource_fte_oktell_billing_grouping():
         return sl_error
 
     try:
-        raw_rows = _oktell_fetch_billing_rows(
+        raw_rows = _szov_line_billing_rows(
             params['start_day'], params['end_day'],
             params['minute_from'], params['minute_to'], sl_seconds, 'hour')
     except Exception:
@@ -11763,30 +11763,30 @@ def api_resource_fte_oktell_billing_export():
 
     try:
         if mode == 'operator':
-            calls_rows, states_rows = _oktell_fetch_billing_operator_rows(
+            calls_rows, states_rows = _szov_line_operator_rows(
                 params['start_day'], params['end_day'],
                 params['minute_from'], params['minute_to'])
             report = _oktell_billing_operator_direction_report(
                 _oktell_billing_build_operator_report(calls_rows, states_rows), direction)
         elif mode == 'detail':
-            detail_rows = _oktell_fetch_billing_detail_export_rows(
+            detail_rows = _szov_line_detail_export_rows(
                 params['start_day'], params['end_day'],
                 params['minute_from'], params['minute_to'])
             report = {'rows': detail_rows}
         elif mode == 'grouping':
-            raw_rows = _oktell_fetch_billing_rows(
+            raw_rows = _szov_line_billing_rows(
                 params['start_day'], params['end_day'],
                 params['minute_from'], params['minute_to'], sl_seconds, 'hour')
             report = _oktell_billing_grouping_report(params, raw_rows)
         elif report_type == 'szov_daily':
             # Неделей раньше начала — база плана первых семи дней (поступившие дня D-7).
-            raw_rows = _oktell_fetch_billing_rows(
+            raw_rows = _szov_line_billing_rows(
                 params['start_day'] - timedelta(days=OKTELL_BILLING_SZOV_PLAN_BASE_DAYS_BACK), params['end_day'],
                 params['minute_from'], params['minute_to'], sl_seconds, 'park')
             report = _oktell_billing_szov_daily(
                 _oktell_billing_build_report(raw_rows), params['start_day'], params['end_day'])
         else:
-            raw_rows = _oktell_fetch_billing_rows(
+            raw_rows = _szov_line_billing_rows(
                 params['start_day'], params['end_day'],
                 params['minute_from'], params['minute_to'], sl_seconds, mode)
             report = _oktell_billing_build_report(raw_rows, include_line=(mode == 'line'))
@@ -24164,16 +24164,15 @@ ICORE_PHONE_BUCKET_ENV = ('GOOGLE_CLOUD_STORAGE_BUCKET_AGENTS',
                           'GOOGLE_CLOUD_STORAGE_BUCKET_TASKS',
                           'GOOGLE_CLOUD_STORAGE_BUCKET')
 ICORE_PHONE_PREFIX = 'icore_phone'
-# Кому доступен дистрибутив: отдел продаж (367), Тез КЦ (560) и администраторы.
-# СЗоВ (1) тоже держит SIP-номера, поэтому если телефон поедет и туда, достаточно
-# добавить id сюда И в ICORE_PHONE_DEPARTMENT_IDS на фронте — иначе либо кнопки не
-# будет, либо кнопка будет, а ручка ответит 403.
+# Кому доступен дистрибутив: СЗоВ (1, с переносом линии на FreePBX в 12.2026), отдел продаж
+# (367), Тез КЦ (560) и администраторы. Тот же список — ICORE_PHONE_DEPARTMENT_IDS на фронте:
+# разойдутся — либо кнопки не будет, либо кнопка будет, а ручка ответит 403.
 # Ограничение обязано жить на сервере, а не только в интерфейсе: спрятанная кнопка
 # ничего не ограничивает, подписанную ссылку можно было бы запросить напрямую.
-ICORE_PHONE_DEPARTMENT_IDS = (367, 560)
-# Главы этих отделов получают дистрибутив, хотя сам отдел на телефоне не работает:
+ICORE_PHONE_DEPARTMENT_IDS = (1, 367, 560)
+# Главы этих отделов получают дистрибутив по должности, а не по своему отделу:
 # глава СЗоВ сажает людей на линии удалённого КЦ (раздел «Удаленный КЦ») и раздаёт им
-# программу — решение владельца 07.10.2026. Рядовым сотрудникам СЗоВ это телефон не выдаёт.
+# программу — решение владельца 07.10.2026.
 # Та же константа на фронте (ICORE_PHONE_HEAD_DEPARTMENT_CODES в src/App.jsx).
 ICORE_PHONE_HEAD_DEPARTMENT_CODES = ('szov',)
 # Супервайзеры этих отделов — тоже (решение владельца 10.10.2026: «всем супервайзерам
@@ -24217,8 +24216,8 @@ def _heads_icore_phone_department(requester_id) -> bool:
 
 
 def _can_download_icore_phone(requester_id, role) -> bool:
-    """Дистрибутив телефона: администраторы, отдел продаж и Тез КЦ (см. ICORE_PHONE_DEPARTMENT_IDS),
-    отдел удалённого КЦ, глава и супервайзеры СЗоВ и все, кого посадили на линию в разделе
+    """Дистрибутив телефона: администраторы, СЗоВ, отдел продаж и Тез КЦ (см.
+    ICORE_PHONE_DEPARTMENT_IDS), отдел удалённого КЦ и все, кого посадили на линию в разделе
     «Удаленный КЦ».
 
     Глава разрешённого отдела проходит даже если его собственный department_id пуст —
@@ -30922,7 +30921,7 @@ def sync_oktell_resource_hours(day=None, date_from=None, date_to=None, triggered
     if not force and not _oktell_resource_sync_enabled():
         logging.info("Oktell resource sync skipped: disabled")
         return {'status': 'skipped', 'reason': 'disabled'}
-    if not _oktell_api_ready():
+    if not _oktell_api_ready() and _szov_station_first_day() is None:
         logging.warning("Oktell resource sync skipped: OKTELL_IP/OKTELL_API_TOKEN is not set")
         return {'status': 'skipped', 'reason': 'missing_token'}
 
@@ -30936,7 +30935,7 @@ def sync_oktell_resource_hours(day=None, date_from=None, date_to=None, triggered
 
     started = time.time()
     try:
-        raw_rows = _oktell_fetch_resource_hours(range_from, range_to)
+        raw_rows = _szov_line_resource_hours(range_from, range_to)
         days_map = {}
         for raw in raw_rows:
             rd = str(raw.get('report_date') or '').strip()
@@ -31389,6 +31388,160 @@ def _oktell_fetch_billing_detail_export_rows(range_from, range_to, minute_from, 
     return rows
 
 
+# --- Линия СЗоВ на FreePBX (перенос с Oktell, 12.2026) --------------------------------------------
+# Те же отчёты из двух источников сразу: строки Oktell плюс строки станции (пакет szov_station).
+# Выключателя «откуда брать» нет намеренно — почему, сказано в szov_station/__init__.py.
+_SZOV_STATION_FIRST_DAY_TTL = 300.0
+_szov_station_first_day_cache = {'ts': 0.0, 'value': None, 'known': False}
+# Oktell не ответил там, где он уже не нужен: столько его не спрашиваем, чтобы отчёт не ждал отказа.
+_SZOV_OKTELL_SKIP_SECONDS = 600.0
+_szov_oktell_skip = {'until': 0.0}
+
+
+def _szov_station_read(reader, *args, **kwargs):
+    """Строки станции своей транзакцией. Ошибка идёт наружу: половина отчёта за целый хуже отказа."""
+    with db._get_cursor() as cursor:
+        return reader(cursor, *args, **kwargs)
+
+
+def _szov_station_first_day():
+    """Первый рабочий день линии СЗоВ на станции или None; день не меняется — держим 5 минут."""
+    from szov_station import rows as station_rows
+    cache = _szov_station_first_day_cache
+    if cache['known'] and time.time() - cache['ts'] < _SZOV_STATION_FIRST_DAY_TTL:
+        return cache['value']
+    value = _szov_station_read(station_rows.first_day)
+    cache.update(ts=time.time(), value=value, known=True)
+    return value
+
+
+def _szov_oktell_part(fetch, day_from, empty):
+    """Часть Oktell за период с day_from. Отказ прощается только за сутки после переноса."""
+    from szov_station import merge as station_merge
+    optional = station_merge.oktell_optional(day_from, _szov_station_first_day())
+    if optional and time.time() < _szov_oktell_skip['until']:
+        return empty
+    try:
+        return fetch()
+    except Exception as exc:
+        if not optional:
+            raise
+        _szov_oktell_skip['until'] = time.time() + _SZOV_OKTELL_SKIP_SECONDS
+        logging.warning("Линия СЗоВ: Oktell не ответил за период с %s — он после переноса на "
+                        "FreePBX, считаю по станции: %s", day_from, exc)
+        return empty
+
+
+def _szov_line_billing_rows(range_from, range_to, minute_from, minute_to, sl_seconds, group_by='park'):
+    from szov_station import rows as station_rows
+    station = _szov_station_read(station_rows.billing_rows, range_from, range_to, minute_from, minute_to,
+                                 sl_seconds, group_by)
+    return _szov_oktell_part(
+        lambda: _oktell_fetch_billing_rows(range_from, range_to, minute_from, minute_to, sl_seconds, group_by),
+        range_from, []) + station
+
+
+def _szov_line_operator_rows(range_from, range_to, minute_from, minute_to):
+    """(звонки, состояния) обоих источников. Oktell зовёт людей по-своему, поэтому его имя, если
+    оно однозначно сходится с карточкой, заменяется именем портала: в день переноса человек
+    работал и там и там, и без этого в отчёте стоял бы двумя строками."""
+    from szov_station import rows as station_rows
+    calls, states = _szov_station_read(station_rows.operator_rows, range_from, range_to, minute_from, minute_to,
+                                       datetime.now(ZoneInfo('Asia/Almaty')).replace(tzinfo=None))
+    ok_calls, ok_states = _szov_oktell_part(
+        lambda: _oktell_fetch_billing_operator_rows(range_from, range_to, minute_from, minute_to),
+        range_from, ([], []))
+    if calls or states:
+        lookup, _department_id = _szov_wallboard_operator_lookup()
+        known = {}
+
+        def portal_name(name):
+            if name not in known:
+                matches = _status_import_resolve_operator_matches(name, lookup) if lookup and name else []
+                known[name] = (matches[0].get('name') or name) if len(matches) == 1 else name
+            return known[name]
+
+        ok_calls = [dict(row, operator_name=portal_name(str(row.get('operator_name') or '').strip())) for row in ok_calls]
+        ok_states = [dict(row, operator_name=portal_name(str(row.get('operator_name') or '').strip())) for row in ok_states]
+    return list(ok_calls) + calls, list(ok_states) + states
+
+
+def _szov_line_detail_page(range_from, range_to, minute_from, minute_to, page, per_page, snapshot_id=None):
+    """Страница «Детализации» обоих источников: сначала звонки станции — они новее, — затем Oktell."""
+    from szov_station import merge as station_merge, rows as station_rows
+    station_moment, oktell_snapshot = station_merge.unpack_snapshot(snapshot_id)
+    if snapshot_id and not station_moment:
+        # Снимок сделан, когда звонков станции в периоде не было: страницы — только Oktell.
+        station_total = 0
+    else:
+        station_total, station_moment = _szov_station_read(
+            station_rows.detail_count, range_from, range_to, minute_from, minute_to, station_moment)
+    if not station_total:
+        return _oktell_billing_build_detail_page(
+            _oktell_fetch_billing_detail_page(range_from, range_to, minute_from, minute_to, page, per_page,
+                                              oktell_snapshot),
+            page, per_page, oktell_snapshot)
+
+    def oktell_page(number, size):
+        return _szov_oktell_part(
+            lambda: _oktell_billing_build_detail_page(
+                _oktell_fetch_billing_detail_page(range_from, range_to, minute_from, minute_to, number, size,
+                                                  oktell_snapshot),
+                number, size, oktell_snapshot),
+            range_from, _oktell_billing_build_detail_page([], number, size, oktell_snapshot))
+
+    head = oktell_page(1, 1)
+    oktell_total = head['pagination']['total']
+    oktell_snapshot = head['snapshot_id']
+    source, number, total_pages = station_merge.stacked_page(page, per_page, station_total, oktell_total)
+    if source == 'station':
+        rows = _szov_station_read(station_rows.detail_rows, range_from, range_to, minute_from, minute_to,
+                                  number, per_page, station_moment)
+    else:
+        rows = oktell_page(number, per_page)['rows']
+    return {
+        'rows': rows,
+        'snapshot_id': station_merge.pack_snapshot(station_moment, oktell_snapshot),
+        'pagination': {'page': page, 'per_page': per_page, 'total': station_total + oktell_total,
+                       'total_pages': total_pages},
+    }
+
+
+def _szov_line_detail_export_rows(range_from, range_to, minute_from, minute_to):
+    from szov_station import rows as station_rows
+    station = _szov_station_read(station_rows.detail_rows, range_from, range_to, minute_from, minute_to)
+    return station + _szov_oktell_part(
+        lambda: _oktell_fetch_billing_detail_export_rows(range_from, range_to, minute_from, minute_to),
+        range_from, [])
+
+
+def _szov_line_resource_hours(range_from, range_to):
+    """Почасовые строки «Расчёта ресурсов» — одна на час: в час переноса их две, и складываются
+    суммы, а не средние (средние считает _oktell_resource_row)."""
+    from szov_station import merge as station_merge, rows as station_rows
+    station = _szov_station_read(station_rows.resource_rows, range_from, range_to)
+    oktell = _szov_oktell_part(lambda: _oktell_fetch_resource_hours(range_from, range_to), range_from, [])
+    if not station:
+        return oktell
+    return station_merge.sum_rows(
+        list(oktell) + station, ('report_date', 'hour'),
+        ('received_calls', 'accepted_calls', 'talk_time_seconds', 'success_wait_seconds', 'total_time_seconds',
+         'greeting_abandoned', 'greeting_time_seconds', 'queue_abandoned', 'queue_wait_seconds',
+         'lost_lenqueue_seconds'))
+
+
+def _szov_line_hourly_raw(hour_to=None, day=None):
+    """Почасовые строки отбивки (набор wallboard_hourly) обоих источников."""
+    from szov_station import merge as station_merge, rows as station_rows
+    day_value = day or datetime.now(ZoneInfo(SZOV_BROADCAST_TIMEZONE)).date()
+    station = _szov_station_read(station_rows.hourly_rows, day_value, OKTELL_BILLING_SL_DEFAULT_SECONDS, hour_to)
+    oktell = _szov_oktell_part(
+        lambda: _oktell_query(_oktell_wallboard_hourly_sql(hour_to, day),
+                              timeout=SZOV_WALLBOARD_OKTELL_TIMEOUT_SECONDS) or [],
+        day_value, [])
+    return station_merge.merge_hours(oktell, station) if station else oktell
+
+
 # --- «Биллинг Oktell»: разрез по операторам ------------------------------------------------------
 # Звонки/время разговора — из Call_Systems_hst (как в парковых таблицах, оператор = id_operator);
 # постобработка/удержание/готовность/перерыв — из oktell_cc_temp.dbo.A_Cube_CC_OperatorStates.
@@ -31662,6 +31815,7 @@ _OKTELL_BILLING_LINE_LABELS = {
     '7078931501': 'СТ 2',
     '7080881541': 'Wolt',
     '7003838240': 'iTaxi VIP',
+    '7003332000': 'Достойный',
 }
 
 _OKTELL_BILLING_EXPORT_DUR_FMT = '[h]:mm:ss'
@@ -31838,7 +31992,7 @@ def _oktell_billing_export_values(mode, item, label=None, with_dial_wait=False):
 
 
 def _oktell_billing_export_workbook(mode, params, report, sl_seconds, direction='incoming', note=None,
-                                    title='Биллинг Oktell', source='Oktell', generated_at=None,
+                                    title='Биллинг', source='FreePBX и Oktell', generated_at=None,
                                     drop_columns=()):
     """note, title, source и generated_at — своё пояснение, заголовок, источник звонков и момент
     выгрузки; drop_columns — заголовки колонок, которые у направления всегда пустые (кроме
@@ -33005,6 +33159,35 @@ def _szov_wallboard_fetch_snapshot():
     }
 
 
+# Снимок «Линии» на станции (op_wallboard, /api/szov_line); None — табло не поднялось.
+_szov_line_board_snapshot = None
+
+
+def _szov_line_wallboard_fetch():
+    """Снимок «Линии» в прежней форме — Oktell плюс станция. Им живут отбивка в Telegram, виджет и
+    /tablo: перенос линии не должен ни остановить их, ни занизить цифры дня. Пока на станции у СЗоВ
+    никого, снимок ровно прежний."""
+    from szov_station import merge as station_merge, rows as station_rows
+    board, hours = None, []
+    if _szov_line_board_snapshot is not None:
+        try:
+            board = _szov_line_board_snapshot()
+            today = datetime.now(ZoneInfo('Asia/Almaty')).date()
+            hours = _szov_station_read(station_rows.hourly_rows, today, OKTELL_BILLING_SL_DEFAULT_SECONDS)
+        except Exception:
+            logging.exception("Табло СЗоВ: снимок станции не прочитался — показываю Oktell")
+            board, hours = None, []
+    working = station_merge.board_working(board, hours)
+    try:
+        payload = _szov_wallboard_fetch_snapshot()
+    except Exception as exc:
+        if not working:
+            raise
+        logging.warning("Табло СЗоВ: Oktell не ответил, линия на станции — снимок по ней: %s", exc)
+        payload = station_merge.empty_line_snapshot(int(OKTELL_BILLING_SL_DEFAULT_SECONDS))
+    return station_merge.overlay_line_snapshot(payload, board, hours) if working else payload
+
+
 def _wallboard_restore_cache(cache, direction, stale_max, label='Табло СЗоВ'):
     """Поднять последний снимок направления из БД в пустой кэш процесса. Один раз за жизнь.
 
@@ -33138,7 +33321,7 @@ def _szov_wallboard_snapshot():
     return _wallboard_snapshot_with_cache(
         cache=_szov_wallboard_cache,
         lock=_szov_wallboard_lock,
-        fetch=_szov_wallboard_fetch_snapshot,
+        fetch=_szov_line_wallboard_fetch,
         source='Oktell',
         ttl=SZOV_WALLBOARD_CACHE_TTL_SECONDS,
         stale_max=SZOV_WALLBOARD_STALE_MAX_SECONDS,
@@ -33217,8 +33400,7 @@ def _oktell_wallboard_hourly_sql(hour_to=None, day=None):
 
 def _szov_broadcast_hourly_rows(hour_to=None, day=None):
     """Строки почасовой таблицы. Пустые часы Oktell не отдаёт — их в таблице и не будет."""
-    raw = _oktell_query(_oktell_wallboard_hourly_sql(hour_to, day),
-                        timeout=SZOV_WALLBOARD_OKTELL_TIMEOUT_SECONDS)
+    raw = _szov_line_hourly_raw(hour_to, day)
     rows = []
     for item in raw or []:
         served = _szov_wallboard_int(item.get('served'))
@@ -33513,6 +33695,31 @@ def _szov_break_now():
     return datetime.now(ZoneInfo(SZOV_BROADCAST_TIMEZONE)).replace(tzinfo=None, microsecond=0)
 
 
+def _szov_station_break_episodes(window_from, now):
+    """Перерывы линии СЗоВ из iCORE Phone — у тех, кому выдан номер FreePBX (12.2026).
+
+    Перерыв — та же «зелёная» пауза, что у модели часов отдела; тренинг и технический перерыв сюда
+    не входят, как не входили причины Oktell, кроме «Перерыва». Сбой — без них: журнал по Oktell
+    из-за телефонов пропадать не должен."""
+    try:
+        from oktell_guard import phone as icore_phone_statuses  # noqa: F401 — раздел телефона поднят
+        from szov_station import rows as station_rows
+        people = _szov_station_read(station_rows.people)
+        if not people:
+            return []
+        keys = set(db._status_profile_for_calculation_model('operator')['break'])
+        raw = db.get_phone_break_episodes(set(people), window_from, now + timedelta(minutes=1), status_keys=keys)
+    except Exception:
+        logging.exception("Перерывы вне графика: перерывы линии СЗоВ из iCORE Phone не прочитались")
+        return []
+    return [{
+        'operator_id': int(item['operator_id']),
+        'name': people[int(item['operator_id'])]['name'] or '—',
+        'started_at': item['started_at'],
+        'ended_at': item['ended_at'],
+    } for item in raw if item.get('started_at') is not None and int(item['operator_id']) in people]
+
+
 def _szov_break_violations_scan(now=None):
     """Разобрать перерывы за последние часы и записать те, что не совпали с графиком.
 
@@ -33524,8 +33731,10 @@ def _szov_break_violations_scan(now=None):
     if not lookup:
         logging.warning("Перерывы вне графика: состав отдела СЗоВ пуст, разбор пропущен")
         return 0
-    raw = _oktell_query(_oktell_break_episodes_sql(window_from, now + timedelta(minutes=1)),
-                        timeout=SZOV_WALLBOARD_OKTELL_TIMEOUT_SECONDS) or []
+    raw = _szov_oktell_part(
+        lambda: _oktell_query(_oktell_break_episodes_sql(window_from, now + timedelta(minutes=1)),
+                              timeout=SZOV_WALLBOARD_OKTELL_TIMEOUT_SECONDS) or [],
+        window_from.date(), [])
     if len(raw) >= OKTELL_API_PAGE_SIZE:
         # Прокси режет ответ по 1000 строк молча. За три часа по всей компании перерывов
         # десятки, так что упереться в потолок можно только раздув окно через env — и тогда
@@ -33549,6 +33758,7 @@ def _szov_break_violations_scan(now=None):
             'started_at': started_at,
             'ended_at': _szov_break_parse_time(item.get('ended_at')),
         })
+    episodes += _szov_station_break_episodes(window_from, now)
     if not episodes:
         return 0
     merged = _szov_break_merge_episodes(episodes)
@@ -36896,6 +37106,11 @@ def op_hours_calls_job():
     try:
         with db._get_cursor() as cursor:
             days, counts = op_hours_calls.collect(cursor, span[0], span[1])
+            # Линия СЗоВ на той же станции (12.2026) — тем же прогоном: запись обнуляет часть станции у
+            # каждого, кого в строках нет, и два прогона стирали бы звонки друг друга.
+            from szov_station import rows as station_rows
+            counts = {**counts, **station_rows.call_counts(cursor, span[0], span[1])}
+            days = sorted(set(days) | set(station_rows.covered_days(cursor, span[0], span[1])))
         changed = 0
         for run_from, run_to in op_hours_calls.runs(days):
             low, high = run_from.isoformat(), run_to.isoformat()
@@ -39723,6 +39938,7 @@ app.register_blueprint(build_szov_wallboard_blueprint(
         _szov_render_wallboard_png=_szov_render_wallboard_png,
         _szov_wallboard_department_id=_szov_wallboard_department_id,
         _szov_wallboard_int=_szov_wallboard_int,
+        _szov_station_first_day=_szov_station_first_day,
         _szov_wallboard_snapshot=_szov_wallboard_snapshot,
         _tez_broadcast_deviations=_tez_broadcast_deviations,
         _tez_broadcast_prepare=_tez_broadcast_prepare,
@@ -58898,8 +59114,18 @@ try:
     from dial_list.routes import build_dial_list_blueprint  # noqa: E402
     from dial_list.service import DialListService  # noqa: E402
 
+    def _dial_list_phone_relogin(user_id, requester_id):
+        """Сотруднику СЗоВ посадка на линию обзвона и снятие с неё меняют АТС (FreePBX ↔ Binotel):
+        телефон выходит из аккаунта сам. У остальных отделов своей линии на станции нет — как раньше."""
+        from cdr import zones as cdr_zones
+        from phone_control import relogin as phone_relogin
+        if _department_code_of_user(user_id) != cdr_zones.DEPARTMENT_SZOV:
+            return ''
+        return phone_relogin.request(db, user_id, created_by=requester_id)
+
     _dial_list_bp = build_dial_list_blueprint(
         db=db,
+        phone_relogin=_dial_list_phone_relogin,
         require_api_key=require_api_key,
         build_cors_preflight_response=_build_cors_preflight_response,
         resolve_requester=_resolve_requester,
@@ -60018,8 +60244,11 @@ try:
         return [row for row in rows
                 if str(row.get('role') or '').strip().lower() in ('operator', 'trainee')]
 
+    # Живые каналы соседних табло, открытые адресом «Табло ОП» (?board=код): «Линия» СЗоВ ниже.
+    _op_wallboard_live_boards = {}
     _op_wallboard_bp = op_wallboard_routes.build_op_wallboard_blueprint(
         db=db,
+        live_boards=_op_wallboard_live_boards,
         require_api_key=require_api_key,
         build_cors_preflight_response=_build_cors_preflight_response,
         guard=_op_wallboard_guard,
@@ -60069,6 +60298,150 @@ try:
     logging.info("Табло ОП: Blueprint подключён на /api/op_wallboard")
 except Exception:
     logging.exception("Табло ОП: Blueprint НЕ подключён")
+
+# --- «Табло СЗоВ · Линия» на FreePBX (перенос с Oktell, 12.2026) -------------------------------
+# Владелец 17.12.2026: «сделать табло как у оп». Тот же движок, что у «Табло ОП» (op_wallboard), со
+# своим отделом: звонки — cdr_touches_szov, живые звонки — только очередей СЗоВ, люди — группы
+# супервайзеров линии. Нет сделок amoCRM и чатов верификаторов; потерянным считается каждый, кто дошёл
+# до очереди, — как линия считала по Oktell. Вход — как у «Табло СЗоВ»: админы, глава и СВ отдела.
+try:
+    from op_wallboard import routes as szov_line_routes  # noqa: E402
+    from cdr import zones as _cdr_zones  # noqa: E402
+
+    def _szov_line_people(department_id, day):
+        """Операторы линии с номером станции. Логин Oktell, лежавший в карточке до переноса, на
+        станции — номер человека из ОП, и по нему на табло попал бы чужой звонок."""
+        return [row for row in (db.get_tez_wallboard_operators(department_id, day) or [])
+                if str(row.get('role') or '').strip().lower() in ('operator', 'trainee')
+                and _cdr_zones.is_szov_ext(row.get('sip_number'))]
+
+    # Статусы телефона, в которых человек работает: на линии удалённого КЦ это обзвон, а не
+    # входящая линия СЗоВ.
+    _SZOV_LINE_WORK_KEYS = frozenset({'занят', 'соединение', 'готов', 'автодозвон', 'перезвон', 'исход'})
+
+    def _szov_line_live_statuses(operator_ids):
+        """Статусы iCORE Phone; у сидящих на линиях удалённого КЦ рабочий статус — «Обзвон»: телефон
+        у них на другой АТС, и «Активный» из неё показал бы свободным того, кто звонка не примет."""
+        statuses = dict(db.get_operator_live_statuses(operator_ids) or {})
+        if not statuses:
+            return statuses
+        try:
+            with db._get_cursor() as cursor:
+                cursor.execute("SELECT user_id FROM dial_list_line_members"
+                               " WHERE released_at IS NULL AND user_id = ANY(%s)", (sorted(statuses),))
+                seated = {int(row[0]) for row in cursor.fetchall()}
+        except Exception:
+            logging.exception("Табло СЗоВ · Линия: кто на обзвоне, не прочиталось")
+            seated = set()
+        for operator_id in seated & set(statuses):
+            if statuses[operator_id].get('status_key') in _SZOV_LINE_WORK_KEYS:
+                statuses[operator_id] = dict(statuses[operator_id], status_key='обзвон')
+        return statuses
+
+    def _szov_line_status_entry(status_key):
+        if status_key == 'обзвон':
+            return ('Обзвон', 'outgoing', 30)
+        return _tez_wallboard_status_entry(status_key)
+
+    _szov_line_oktell_hours = {'ts': 0.0, 'day': None, 'value': []}
+
+    def _szov_line_extend_totals(day, payload):
+        """Сбросы на приветствии и итоги утра в Oktell — вторые нужны в день переноса. Итоги — из
+        снимка, который коннектор и так присылает каждые 10 с; часы — отдельным запросом раз в 5
+        минут и только когда звонки есть с обеих сторон."""
+        from oktell_live import store as oktell_live_store
+        from szov_station import merge as station_merge, rows as station_rows
+        try:
+            greet = sum(int(row.get('greet_drop') or 0) for row in _szov_station_read(
+                station_rows.hourly_rows, day, int(OKTELL_BILLING_SL_DEFAULT_SECONDS)))
+            payload = dict(payload, totals=dict(payload.get('totals') or {}, greet_drop=greet))
+        except Exception:
+            logging.exception("Табло СЗоВ · Линия: сбросы на приветствии не посчитались")
+        try:
+            pushed = oktell_live_store.wallboard_rows(int(OKTELL_BILLING_SL_DEFAULT_SECONDS))
+            totals = ((pushed or {}).get('rows') or [{}])[0] or {}
+            if not _szov_wallboard_int(totals.get('arrived')) or not (payload.get('totals') or {}).get('arrived'):
+                return payload
+            cache = _szov_line_oktell_hours
+            if cache['day'] != day or time.time() - cache['ts'] > 300:
+                cache.update(ts=time.time(), day=day, value=_oktell_query(
+                    _oktell_wallboard_hourly_sql(None, None), timeout=SZOV_WALLBOARD_OKTELL_TIMEOUT_SECONDS) or [])
+            return station_merge.extend_board(payload, {'totals': totals, 'hours': cache['value']})
+        except Exception:
+            logging.exception("Табло СЗоВ · Линия: часть суток из Oktell не приложилась")
+            return payload
+
+    _szov_line_department = szov_line_routes.make_department_resolver(db, code='szov')
+    _szov_line_guard = szov_line_routes.make_guard(
+        db=db,
+        department_id=_szov_line_department,
+        get_authenticated_requester=_get_authenticated_requester,
+        normalize_user_role=_normalize_user_role,
+        is_global_admin_requester=_is_global_admin_requester,
+        headed_department_id=_headed_department_id,
+        is_supervisor_role=_is_supervisor_role,
+    )
+    _szov_line_bp = szov_line_routes.build_op_wallboard_blueprint(
+        db=db,
+        require_api_key=require_api_key,
+        build_cors_preflight_response=_build_cors_preflight_response,
+        guard=_szov_line_guard,
+        department_id=_szov_line_department,
+        snapshot_with_cache=_wallboard_snapshot_with_cache,
+        restore_cache=_wallboard_restore_cache,
+        persist_cache=_wallboard_persist_cache,
+        status_entry=_szov_line_status_entry,
+        load_people=_szov_line_people,
+        live_statuses=_szov_line_live_statuses,
+        ttl_seconds=_env_int('SZOV_LINE_WALLBOARD_CACHE_TTL_SECONDS', 10, minimum=3, maximum=120),
+        sl_seconds=int(OKTELL_BILLING_SL_DEFAULT_SECONDS),
+        ar_min_percent=SZOV_AR_MIN_PERCENT,
+        ar_max_percent=SZOV_AR_MAX_PERCENT,
+        listen_connect=lambda: psycopg2.connect(**_build_postgres_connection_params()),
+        live_stream_limit=_env_int('SZOV_LINE_WALLBOARD_LIVE_STREAM_LIMIT', 10, minimum=2, maximum=WAITRESS_THREADS),
+        zone=_cdr_zones.SZOV,
+        name='szov_line',
+        url_prefix='/api/szov_line',
+        board_label='Табло СЗоВ · Линия',
+        cache_direction='szov_line',
+        with_leads=False,
+        with_chat=False,
+        skip_short_drops=False,
+        extend_totals=_szov_line_extend_totals,
+    )
+    _szov_line_board_snapshot = _szov_line_bp.snapshot
+    _op_wallboard_live_boards['szov_line'] = _szov_line_bp.live_view
+
+    # Столько звонков за сегодня на станции — линия переехала, а не пробный звонок перед переносом.
+    _SZOV_LINE_MOVED_CALLS = 10
+
+    @_szov_line_bp.route('/state', methods=['GET', 'OPTIONS'])
+    @require_api_key
+    def api_szov_line_state():
+        """Где сейчас линия: {'station': true} — на FreePBX, и «Линия» табло открывается по ней;
+        false — ещё в Oktell. Экран спрашивает при открытии и раз в минуту, пока показывает Oktell:
+        в день переноса стены переключаются сами."""
+        if request.method == 'OPTIONS':
+            return _build_cors_preflight_response()
+        _, refusal = _szov_line_guard()
+        if refusal is not None:
+            return refusal
+        try:
+            moved = _szov_station_first_day() is not None
+            if not moved:
+                board = _szov_line_board_snapshot() or {}
+                own = int((board.get('totals') or {}).get('arrived') or 0) - int(
+                    (board.get('oktell_part') or {}).get('arrived') or 0)
+                moved = own >= _SZOV_LINE_MOVED_CALLS
+        except Exception as exc:
+            logging.warning("Табло СЗоВ · Линия: где линия, не определилось: %s", exc)
+            return jsonify({"error": "Состояние линии сейчас недоступно"}), 503
+        return jsonify({"station": bool(moved)})
+
+    app.register_blueprint(_szov_line_bp)
+    logging.info("Табло СЗоВ · Линия (FreePBX): Blueprint подключён на /api/szov_line")
+except Exception:
+    logging.exception("Табло СЗоВ · Линия (FreePBX): Blueprint НЕ подключён")
 
 # --- «Активность операторов» (#392): вкладка «Отчёт» табло ОП ----------------------------------
 # Завершённые смены операторов ОП за месяц — те же события iCORE Phone и касания FreePBX, что у

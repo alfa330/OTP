@@ -203,6 +203,18 @@ class PhoneRuleTest(unittest.TestCase):
         self.assertEqual(phone.status_group_for('trainee', '', 'op_yandex_reg'), 'yar')
         self.assertIsNone(phone.status_group_for('sv', 'op_potok', ''))
 
+    def test_szov_line_starts_ready_for_calls(self):
+        """Перенос СЗоВ на FreePBX (12.2026): без группы телефон стартует в «Исходе», а в нём входящие
+        не идут — вся линия начала бы смену с молчащих телефонов. «Исхода» в наборе нет: обзвон — на
+        линии удалённого КЦ, там телефон берёт другой набор. Чат-менеджеры звонков не принимают."""
+        self.assertEqual(phone.status_group_for('operator', 'operator', None), 'szov')
+        self.assertEqual(phone.status_group_for('trainee', '', 'operator'), 'szov')
+        self.assertIsNone(phone.status_group_for('operator', 'chat_manager', 'operator'))
+        profile = phone.STATUS_PROFILES['szov']
+        self.assertEqual(profile['start'], 'active')
+        self.assertNotIn('outbound', profile['statuses'])
+        self.assertNotIn('szov', phone.IDLE_OFFLINE_GROUPS, '«Офлайн» за простой — правило «Исхода» продаж')
+
     def test_kick_detection_and_key(self):
         self.assertTrue(phone.is_kick_event(' Офлайн ', 'АВТО'))
         self.assertFalse(phone.is_kick_event('офлайн', ''))

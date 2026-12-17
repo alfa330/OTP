@@ -118,6 +118,11 @@ class PbxQueueRoutesTests(unittest.TestCase):
             {'sip_number': '925', 'fop2_enabled': True, 'department_provider': 'binotel'},     # Тез — не АТС
             {'sip_number': '', 'fop2_enabled': True, 'department_provider': 'asterisk'},
             {'sip_number': '6661', 'fop2_enabled': True, 'department_provider': 'asterisk'},
+            # Линия СЗоВ на той же станции (12.2026): в очереди ОП её номерам нельзя — и наоборот.
+            {'sip_number': '1001', 'fop2_enabled': True, 'department_provider': 'asterisk', 'department_code': 'szov'},
+            {'sip_number': '1002', 'fop2_enabled': False, 'department_provider': 'asterisk', 'department_code': 'szov'},
+            # Логин Oktell, оставшийся в карточке: на станции это номер продавца.
+            {'sip_number': '6726', 'fop2_enabled': True, 'department_provider': 'asterisk', 'department_code': 'szov'},
         ]
         self.sip_reads = 0
         self.sip_error = None
@@ -192,8 +197,20 @@ class PbxQueueRoutesTests(unittest.TestCase):
     def test_sync_names_who_may_stand_in_the_inbound_queues(self):
         """Владелец 07.12.2026: «для всех кроме основы рег в очереди входа полностью должен быть закрыт».
         Разрешённые — у кого действует вход в FOP2 и номер на локальной АТС."""
-        reply = self.sync({'events': []}).get_json()
-        self.assertEqual(reply['queue_allow'], {'exts': ['6661', '6739', '6766'], 'queues': ['3010', '3034']})
+        allow = self.sync({'events': []}).get_json()['queue_allow']
+        self.assertEqual(allow['exts'], ['6661', '6739', '6766'])
+        self.assertEqual(allow['queues'], ['3010', '3034'])
+
+    def test_szov_numbers_get_their_own_queues_only(self):
+        """Перенос СЗоВ: список ОП судит только очереди ОП, у СЗоВ — свой. Коннектор до 2.3 знает один
+        список и по нему очередей СЗоВ не трогает: их в нём нет."""
+        allow = self.sync({'events': []}).get_json()['queue_allow']
+        self.assertNotIn('1001', allow['exts'])
+        self.assertFalse([queue for queue in allow['queues'] if queue.startswith('31')])
+        zone = allow['zones'][0]
+        self.assertEqual(zone['name'], 'СЗоВ')
+        self.assertEqual(zone['exts'], ['1001'])
+        self.assertEqual((zone['queues'][0], zone['queues'][-1], len(zone['queues'])), ('3101', '3127', 27))
 
     def test_allow_list_is_read_once_a_minute_and_failure_sends_nothing(self):
         clock = [500.0]

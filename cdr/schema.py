@@ -313,6 +313,10 @@ CDR_SCHEMA_MIGRATIONS = (
     "ALTER TABLE cdr_audio_jobs ADD COLUMN IF NOT EXISTS priority SMALLINT NOT NULL DEFAULT 0",
     # «Касания» ищут запись звонка по его linkedid — и среди заказов журнала тоже.
     "CREATE INDEX IF NOT EXISTS idx_cdr_audio_jobs_linkedid ON cdr_audio_jobs(linkedid)",
+    # Звонки СЗоВ с той же станции (перенос с Oktell, 12.2026) — своей таблицей, чтобы разделы ОП
+    # их не видели (cdr/zones.py). Последней: копирует колонки cdr_touches вместе со всеми, что
+    # добавлены выше. Новую колонку cdr_touches добавлять и сюда — сторожит test_cdr_zones.py.
+    "CREATE TABLE IF NOT EXISTS cdr_touches_szov (LIKE cdr_touches INCLUDING DEFAULTS INCLUDING CONSTRAINTS INCLUDING INDEXES)",
 )
 
 

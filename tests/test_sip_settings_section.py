@@ -2467,9 +2467,9 @@ class SipEndpointTests(unittest.TestCase):
         gate = self._function('_can_download_icore_phone')
         self.assertIn('_is_admin_role', gate)
         self.assertIn('ICORE_PHONE_DEPARTMENT_IDS', gate)
-        # Отдел продаж (367) и Тез КЦ (560); расширяется добавлением id, а не
+        # СЗоВ (1), отдел продаж (367) и Тез КЦ (560); расширяется добавлением id, а не
         # правкой условий — потому список и сверяется здесь литералом.
-        self.assertIn('ICORE_PHONE_DEPARTMENT_IDS = (367, 560)', self.source)
+        self.assertIn('ICORE_PHONE_DEPARTMENT_IDS = (1, 367, 560)', self.source)
 
     def test_phone_department_ids_are_the_same_on_both_sides(self):
         """Список отделов продублирован на фронте, и разъехаться он не имеет права.
@@ -3398,7 +3398,8 @@ class OktellCabinetFrontendTests(unittest.TestCase):
 
 
 class OktellCabinetOnlyDepartmentTests(unittest.TestCase):
-    """Отдел, чья телефония — кабинет Oktell (СЗоВ).
+    """Отдел, чья телефония — только кабинет Oktell: таким был СЗоВ до переноса линии на
+    FreePBX (12.2026). Сейчас таких отделов нет, и ветка спит до выключения Oktell.
 
     Оператор такого отдела работает в клиенте Oktell: по SIP он не
     регистрируется, автодозвона, очередей FOP2 и автопринятия у него нет вовсе,
@@ -3424,7 +3425,8 @@ class OktellCabinetOnlyDepartmentTests(unittest.TestCase):
     def test_the_department_list_lives_in_the_shared_module(self):
         """Признак — свойство отдела, а не деталь одного экрана: копия в разделе
         разъехалась бы с карточкой сотрудника при первой же правке."""
-        self.assertIn("const OKTELL_CABINET_DEPARTMENTS = new Set(['szov']);",
+        # СЗоВ здесь больше нет: номер, вход в FOP2 и автоприём ему нужны, как отделу продаж.
+        self.assertIn("const OKTELL_CABINET_DEPARTMENTS = new Set();",
                       self.department_views)
         self.assertIn("export const departmentCodeUsesOktellCabinet", self.department_views)
         self.assertIn("import { departmentCodeUsesOktellCabinet } from '../../utils/departmentViews';",

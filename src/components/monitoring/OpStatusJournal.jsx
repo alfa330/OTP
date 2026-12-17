@@ -22,7 +22,7 @@ import { OP_JOURNAL_PATH, opStatusChip } from './opWallboardShared';
 // Ближе этого к низу — «человек смотрит на текущий статус»: новый отрезок прокручивает список сам.
 const STICK_TO_BOTTOM_PX = 80;
 
-function useStatusJournal({ apiBaseUrl, withAccessTokenHeader, operatorId, refreshKey, direction }) {
+function useStatusJournal({ apiBaseUrl, withAccessTokenHeader, operatorId, refreshKey, direction, path }) {
     const [state, setState] = useState({ data: null, error: null, loading: false, fetchedAt: 0 });
     const headersRef = useRef(withAccessTokenHeader);
     headersRef.current = withAccessTokenHeader;
@@ -39,7 +39,7 @@ function useStatusJournal({ apiBaseUrl, withAccessTokenHeader, operatorId, refre
         const build = headersRef.current;
         // Верификатор со стены «Чата»: на линии его нет, и сервер ищет его в снимке чатов.
         const board = direction === 'chat' ? '&direction=chat' : '';
-        fetch(`${apiBaseUrl}${OP_JOURNAL_PATH}?operator_id=${encodeURIComponent(operatorId)}${board}`, {
+        fetch(`${apiBaseUrl}${path}?operator_id=${encodeURIComponent(operatorId)}${board}`, {
             headers: build ? build({ Accept: 'application/json' }) : { Accept: 'application/json' },
             credentials: 'include',
             signal: controller?.signal,
@@ -55,7 +55,7 @@ function useStatusJournal({ apiBaseUrl, withAccessTokenHeader, operatorId, refre
                 setState((prev) => ({ ...prev, loading: false, error: error?.message || 'Журнал недоступен' }));
             });
         return () => controller?.abort?.();
-    }, [apiBaseUrl, operatorId, refreshKey, direction]);
+    }, [apiBaseUrl, operatorId, refreshKey, direction, path]);
 
     return state;
 }
@@ -97,7 +97,7 @@ const formatDay = (day) => {
 };
 
 export default function OpStatusJournalPanel({
-    operator, refreshKey, apiBaseUrl, withAccessTokenHeader, onClose, z = 85, direction = 'line',
+    operator, refreshKey, apiBaseUrl, withAccessTokenHeader, onClose, z = 85, direction = 'line', path = OP_JOURNAL_PATH,
 }) {
     const open = Boolean(operator?.id);
     // Имя держим и после закрытия: панель ещё полсекунды уезжает, и шапка не должна пустеть.
@@ -107,7 +107,7 @@ export default function OpStatusJournalPanel({
     const isNarrowShell = useIsMobileShell();
     useScreenBackGesture(isNarrowShell && open, onClose);
     const { data, error, loading, fetchedAt } = useStatusJournal({
-        apiBaseUrl, withAccessTokenHeader, operatorId: operator?.id, refreshKey, direction,
+        apiBaseUrl, withAccessTokenHeader, operatorId: operator?.id, refreshKey, direction, path,
     });
     const segments = data?.segments || [];
     const scrollRef = useRef(null);

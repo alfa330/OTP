@@ -335,10 +335,12 @@ def icore_conn():
         cursor.execute("""
             CREATE TABLE users (id integer PRIMARY KEY, name text, sip_number text, department_id integer,
                                 status text);
+            CREATE TABLE departments (id integer PRIMARY KEY, code text);
             CREATE TABLE sip_department_config (department_id integer PRIMARY KEY, provider text);
             CREATE TABLE operator_status_events (id bigserial PRIMARY KEY, operator_id integer,
                                                  event_at timestamp, status_key text, client_event_id text);
-            INSERT INTO sip_department_config VALUES (367, 'asterisk'), (560, 'binotel'), (999, NULL);
+            INSERT INTO departments VALUES (367, 'op'), (560, 'tez'), (1, 'szov');
+            INSERT INTO sip_department_config VALUES (367, 'asterisk'), (560, 'binotel'), (999, NULL), (1, 'asterisk');
             INSERT INTO users VALUES
                 (1, 'ОП, перерыв после старта', '6752', 367, 'working'),
                 (2, 'ОП, готов', '6739', 367, 'working'),
@@ -347,7 +349,9 @@ def icore_conn():
                 (5, 'статус старше 16 часов', '6740', 367, 'working'),
                 (6, 'тот же номер, событие новее', '6739', 367, 'fired'),
                 (7, 'отдел без провайдера — локальная АТС', '6800', 999, 'working'),
-                (8, 'только импорт, без события телефона', '6801', 367, 'working');
+                (8, 'только импорт, без события телефона', '6801', 367, 'working'),
+                (9, 'СЗоВ, номер станции', '1001', 1, 'working'),
+                (10, 'СЗоВ, в карточке ещё логин Oktell — на станции это номер продавца', '6752', 1, 'working');
             INSERT INTO operator_status_events (operator_id, event_at, status_key, client_event_id) VALUES
                 (1, '2026-12-07 00:53:01', 'готов', 'a1'), (1, '2026-12-07 00:53:04', 'Перерыв', 'a2'),
                 (2, '2026-12-07 00:30:00', 'готов', 'b1'),
@@ -357,6 +361,8 @@ def icore_conn():
                 (6, '2026-12-07 00:59:00', 'тренинг', 'f1'),
                 (7, '2026-12-07 00:40:00', 'исход', 'g1'),
                 (8, '2026-12-07 00:58:00', 'перерыв', NULL),
+                (9, '2026-12-07 00:50:00', 'готов', 'h1'),
+                (10, '2026-12-07 00:59:30', 'исход', 'i1'),
                 (2, '2026-12-07 02:00:00', 'выключен', 'b2');
         """)
     yield conn
@@ -373,7 +379,9 @@ def test_icore_statuses_for_the_queue_guard(icore_conn):
         '6752': ['перерыв', 416],      # последнее событие телефона, ключ — строчными
         '6739': ['тренинг', 60],       # один номер у двоих — самое свежее событие
         '6800': ['исход', 1200],       # отдел без провайдера — локальная АТС
-    }, 'Binotel, без номера, старше 16 ч, импорт без события телефона и будущее время — не в счёт'
+        '1001': ['готов', 600],        # СЗоВ на станции (12.2026)
+    }, ('Binotel, без номера, старше 16 ч, импорт без события телефона и будущее время — не в счёт; логин Oktell '
+        'из карточки СЗоВ (6752) статус продавца не подменяет')
 
 
 def test_inbound_queues_for_the_allow_list(icore_conn):

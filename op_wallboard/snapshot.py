@@ -388,8 +388,12 @@ def _incoming_hour(touch, started):
     return moment.hour
 
 
-def aggregate(touches, sl_seconds=DEFAULT_SL_SECONDS):
+def aggregate(touches, sl_seconds=DEFAULT_SL_SECONDS, skip_short_drops=True):
     """Итоги, разрез по часам, счётчики по внутренним номерам.
+
+    skip_short_drops — короткие сбросы вне счёта (IC-377, решение по отделу продаж). Линия СЗоВ
+    считает потерянным каждого, кто дошёл до очереди, — как считала по Oktell: её коридор AR
+    задан для такого счёта, и другое правило сдвинуло бы AR в день переноса.
 
     Час разреза считается теми же правилами, что итоги дня (AR, SL, ожидание, разговор):
     отбивка шлёт показатели последнего часа рядом с итогами дня (владелец, 17.09.2026).
@@ -407,7 +411,7 @@ def aggregate(touches, sl_seconds=DEFAULT_SL_SECONDS):
         started = _parse(touch.get('started_at'))
         if started is None:
             continue
-        if touches_mod.is_short_drop(touch):
+        if skip_short_drops and touches_mod.is_short_drop(touch):
             # Короткий сброс (IC-377): ни в итогах и часах, ни у оператора — ни звонком, ни
             # последним звонком. Отдельного счётчика на табло нет: он живёт в «Касаниях» и
             # в «Отчёте по входу» (столбец «Сбросы на ожидании до 5 сек»).
@@ -722,7 +726,8 @@ def assemble(*, day, touches, people, live_statuses, status_entry, resolve_name,
              bridge_state, now, sl_seconds=DEFAULT_SL_SECONDS,
              ar_min_percent=DEFAULT_AR_MIN_PERCENT, ar_max_percent=DEFAULT_AR_MAX_PERCENT,
              announce_seconds=None, memberships=None, queue_owners=None, phone_events=None,
-             lead_speed=None, live_calls=None, live_online=False, station_queues=None):
+             lead_speed=None, live_calls=None, live_online=False, station_queues=None,
+             skip_short_drops=True):
     """Снимок целиком. `bridge_state` — строка `cdr_agent_state` (live_at, last_seen_at);
     `announce_seconds` — {очередь: длина автоинформатора}, по которой касаниям уже поставлен
     `queued_at` (отдаётся в снимке для прозрачности: видно, от чего отсчитано ожидание).
@@ -739,14 +744,15 @@ def assemble(*, day, touches, people, live_statuses, status_entry, resolve_name,
 
     `station_queues` — кто стоит в очередях станции и кому положено (`attach_station_queues`):
     у строки людей появляется пометка «нет в очередях»; без него пометок нет."""
-    parts = aggregate(touches, sl_seconds)
+    parts = aggregate(touches, sl_seconds, skip_short_drops)
     rows = build_people(people, live_statuses, status_entry, parts['by_ext'], resolve_name)
     catalog = group_catalog(memberships)
     attach_groups(rows, memberships, catalog)
     attach_entry_times(rows, phone_events, day, status_entry)
     attach_station_queues(rows, station_queues)
     apply_live(rows, live_overlay(live_calls) if live_online else {})
-    groups = group_breakdown(touches, rows, people, memberships, catalog, queue_owners, sl_seconds)
+    groups = group_breakdown(touches, rows, people, memberships, catalog, queue_owners, sl_seconds,
+                             skip_short_drops)
     queue_groups = {str(queue): group_id for queue, group_id in (queue_owners or {}).items()}
     waiting = waiting_calls(live_calls) if live_online else []
     now_block = count_now(rows)
@@ -759,6 +765,7 @@ def assemble(*, day, touches, people, live_statuses, status_entry, resolve_name,
         'day': day.isoformat(),
         'captured_at': now.strftime('%Y-%m-%dT%H:%M:%S'),
         'sl_threshold_seconds': sl_seconds,
+        'short_drops_counted': not skip_short_drops,
         'announcement_seconds': dict(announce_seconds or {}),
         'ar_min_percent': ar_min_percent,
         'ar_max_percent': ar_max_percent,
@@ -794,7 +801,8 @@ GROUP_MODEL_ORDER = ('op_osnova', 'op_yandex_reg', 'op_potok')
 # Верификаторы работают в чатах Wazzup, на линии их нет: за 14 дней до 17.09.2026 у всех
 # четырнадцати ни звонка, ни события телефона. На телефонном табло они были четырнадцатью
 # строками «Нет событий», а в фильтре ТЗ их нет.
-OFF_BOARD_GROUP_MODELS = ('op_verificator',)
+# Чат-менеджеры СЗоВ — то же самое: их работа на вкладке «Чат» своего табло.
+OFF_BOARD_GROUP_MODELS = ('op_verificator', 'chat_manager')
 
 _GROUP_HOURLY_FIELDS = ('hour', 'arrived', 'answered', 'missed', 'outgoing')
 
@@ -807,6 +815,14 @@ def on_board(people, memberships):
     """Состав табло без групп, которых на линии нет (верификаторы)."""
     return [person for person in people or []
             if _membership(memberships, person.get('id')).get('model') not in OFF_BOARD_GROUP_MODELS]
+
+
+def short_group_name(name):
+    """«Иванова Анна группа Основа» → «Иванова Анна»: у групп СЗоВ модель одна на всех, и на
+    кнопке фильтра их различает только супервайзер."""
+    text = str(name or '').strip()
+    head = text.split(' группа', 1)[0].strip()
+    return head or text
 
 
 def group_catalog(memberships):
@@ -822,7 +838,7 @@ def group_catalog(memberships):
     by_base = defaultdict(list)
     for group_id, item in groups.items():
         base = (GROUP_MODEL_LABELS.get(item.get('model'))
-                or str(item.get('group_name') or '').strip() or 'Группа %d' % group_id)
+                or short_group_name(item.get('group_name')) or 'Группа %d' % group_id)
         by_base[base].append(group_id)
     order = {model: index for index, model in enumerate(GROUP_MODEL_ORDER)}
     out = []
@@ -920,7 +936,7 @@ def touches_of_group(touches, people, memberships, queue_answer_rows, group_id):
 
 
 def group_breakdown(touches, rows, people, memberships, catalog, queue_owners,
-                    sl_seconds=DEFAULT_SL_SECONDS):
+                    sl_seconds=DEFAULT_SL_SECONDS, skip_short_drops=True):
     """Разрезы по группам: [{id, label, totals, hourly, now}] — те же правила, что у отдела.
 
     Час отдаётся только полями графика: полный набор показателей на каждую группу и каждый час
@@ -935,7 +951,7 @@ def group_breakdown(touches, rows, people, memberships, catalog, queue_owners,
             split[group_id].append(touch)
     out = []
     for group in catalog:
-        parts = aggregate(split[group['id']], sl_seconds)
+        parts = aggregate(split[group['id']], sl_seconds, skip_short_drops)
         out.append({
             'id': group['id'],
             'label': group['label'],

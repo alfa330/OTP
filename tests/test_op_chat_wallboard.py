@@ -939,20 +939,22 @@ class FrontendTests(unittest.TestCase):
 
     def test_only_the_open_direction_is_polled(self):
         """Хук линии живёт в компоненте линии, хук чатов — в компоненте чатов; монтируется один."""
-        line = self.view[self.view.index('function OpLineWallboard('):
+        line = self.view[self.view.index('export function StationLineBoard('):
                          self.view.index('// ── Направление «Чат»')]
-        self.assertIn('useOpWallboardSnapshot({ apiBaseUrl, withAccessTokenHeader })', line)
+        # Хук называет табло (board): «Линия» ОП и, с 12.2026, «Линия» СЗоВ — один экран.
+        self.assertIn('const { useSnapshot } = board;', line)
+        self.assertIn('useSnapshot({ apiBaseUrl, withAccessTokenHeader })', line)
         chat = self.view[self.view.index('function OpChatBoard('):
                          self.view.index('export default function OpWallboardView(')]
         self.assertIn('useOpChatWallboardSnapshot({ apiBaseUrl, withAccessTokenHeader })', chat)
         root = self.view[self.view.index('export default function OpWallboardView('):]
-        self.assertNotIn('useOpWallboardSnapshot', root)
+        self.assertNotIn('useSnapshot', root)
         self.assertNotIn('useOpChatWallboardSnapshot', root)
         # Выбор одного направления: чат ИЛИ линия, второе не монтируется. С #392 рядом с ними в
         # корне живёт окно «Отчёт по сменам» — одно на оба направления, поэтому выбор тернарный.
         self.assertIn("{direction === 'chat'\n                ? <OpChatBoard", root)
         self.assertIn("\n                : <OpLineWallboard", root)
-        self.assertEqual(self.view.count('useOpWallboardSnapshot({'), 1)
+        self.assertEqual(self.view.count(' useSnapshot({'), 1)
         self.assertEqual(self.view.count('useOpChatWallboardSnapshot({'), 1)
 
     def test_chat_board_has_export_broadcast_and_widget(self):

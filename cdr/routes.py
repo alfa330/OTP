@@ -63,7 +63,7 @@ from flask import Blueprint, g, jsonify, request, send_file
 from . import (access, agent_auth, config, directory as directory_mod, inbound_report,
                inbound_staffing, lead_queries, lead_report, leads as leads_mod, lines as lines_mod,
                missed_config, no_operator, queries, queue_facts, recordings, report, schema,
-               staffing_queries, sync, touches as touches_mod)
+               staffing_queries, sync, touches as touches_mod, zones)
 
 log = logging.getLogger(__name__)
 
@@ -1153,13 +1153,13 @@ def build_cdr_blueprint(*, db, require_api_key, build_cors_preflight_response,
         clean = _dedupe(_clean_touch(item, day_value) for item in touches)
         complete = day_value < queries.today_almaty()
         with db._get_cursor() as cursor:
-            queries.replace_day_touches(cursor, day_value, clean)
+            stored = queries.store_day(cursor, day_value, clean)
             queries.mark_day_done(cursor, day_value, rows_fetched, len(clean), complete)
             queries.agent_seen(cursor, days_sent=1, rows_read=rows_fetched)
             if not complete:
                 _poke_wallboard(cursor)
-        log.info('Касания: мост прислал %s — строк CDR %d, касаний %d',
-                 day_value, rows_fetched, len(clean))
+        log.info('Касания: мост прислал %s — строк CDR %d, касаний %d (СЗоВ %d)',
+                 day_value, rows_fetched, len(clean), stored[zones.SZOV])
         _share_call_end_parties(day_value)
         return jsonify({'status': 'ok', 'stored': len(clean), 'complete': complete})
 
@@ -1213,11 +1213,12 @@ def build_cdr_blueprint(*, db, require_api_key, build_cors_preflight_response,
         if queue_calls is not None:
             if not isinstance(queue_calls, list) or len(queue_calls) > MAX_QUEUE_CALLS:
                 raise ValueError('Поле queue_calls должно быть небольшим списком звонков')
+            # Список читает только робот пропущенных ОП: звонок в очереди СЗоВ ему не ответ.
             queue_calls = [call for call in (_clean_queue_call(item) for item in queue_calls)
-                           if call]
+                           if call and not zones.is_szov_queue(call.get('queue'))]
         with db._get_cursor() as cursor:
-            stored = queries.upsert_touches(cursor, day_value, clean)
-            dropped = queries.delete_touches(
+            stored = queries.store_live(cursor, day_value, clean)
+            dropped = queries.delete_everywhere(
                 cursor, day_value, [k for k in removed if isinstance(k, dict)])
             queries.agent_seen(cursor, live=True, agent_key=g.get('cdr_agent_key'))
             if queue_calls is not None:

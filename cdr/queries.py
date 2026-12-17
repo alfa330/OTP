@@ -20,7 +20,7 @@ from psycopg2.extras import Json, execute_values
 from common import marketing_access
 from test_numbers import keys as test_keys
 
-from . import access, queue_facts, sync, touches as touches_mod
+from . import access, queue_facts, sync, touches as touches_mod, zones
 from .schema import RETENTION_DAYS
 
 # Смещение Алматы от UTC. Render живёт в UTC, и «сегодня» у него до 06:00 по
@@ -263,7 +263,53 @@ STATION_SWITCHES = {
 }
 
 
-def replace_day_touches(cursor, day, touches):
+def _insert_sql(table):
+    """Вставка в таблицу отдела: имя — только из zones.TABLES, из запроса сюда не приходит."""
+    if table not in zones.TABLES.values():
+        raise ValueError('Неизвестная таблица касаний: %r' % (table,))
+    return _TOUCH_INSERT_SQL.replace('cdr_touches', table)
+
+
+def store_day(cursor, day, touches):
+    """Сутки от моста — по отделам: звонки ОП в cdr_touches, СЗоВ в cdr_touches_szov. Обе
+    таблицы в одной транзакции вызывающего: звонок, сменивший отдел при перечитке (появилась
+    очередь), из прежней уходит вместе с её сутками."""
+    parts = zones.split(touches)
+    parts[zones.SZOV] = [szov_touch(touch) for touch in parts[zones.SZOV]]
+    for zone, table in zones.TABLES.items():
+        replace_day_touches(cursor, day, parts[zone], table=table)
+    return {zone: len(rows) for zone, rows in parts.items()}
+
+
+def store_live(cursor, day, touches):
+    """Живое приращение — по отделам. Звонок, который раньше лежал у другого отдела (очередь
+    станция назвала позже), оттуда убирается."""
+    parts = zones.split(touches)
+    parts[zones.SZOV] = [szov_touch(touch) for touch in parts[zones.SZOV]]
+    for zone, table in zones.TABLES.items():
+        if not parts[zone]:
+            continue
+        upsert_touches(cursor, day, parts[zone], table=table)
+        for other, other_table in zones.TABLES.items():
+            if other != zone:
+                delete_touches(cursor, day, parts[zone], table=other_table)
+    return sum(len(rows) for rows in parts.values())
+
+
+def szov_touch(touch):
+    """Касание СЗоВ как его хранить. У очередей СЗоВ приветствие — часть самой очереди
+    («Join Announcement»), поэтому звонок, брошенный на приветствии, приходит уже с номером
+    очереди и выглядит непринятым. Вход в очередь станция пишет после приветствия: нет ни входа,
+    ни ожидания — клиент до очереди не дошёл, и потерянным звонок не считается (как «Бросили
+    трубку на приветствии» у Oktell). За 12–17.12.2026 у всех 821 непринятых ОП вход был."""
+    if (touch.get('call_type') == touches_mod.TYPE_IN_MISSED and not touch.get('queued_at')
+            and touch.get('wait_seconds') in (None, '')):
+        return dict(touch, call_type=touches_mod.TYPE_IN_BEFORE_QUEUE,
+                    result=touches_mod.RESULT_BEFORE_QUEUE)
+    return touch
+
+
+def replace_day_touches(cursor, day, touches, table='cdr_touches'):
     """Кладёт касания суток, снеся прежние.
 
     DELETE + INSERT, а не UPSERT: у звонка мог поменяться linkedid-состав
@@ -272,16 +318,17 @@ def replace_day_touches(cursor, day, touches):
 
     Сутки смены станции (`STATION_SWITCHES`) сносятся только с момента смены.
     """
+    insert_sql = _insert_sql(table)
     switched_at = STATION_SWITCHES.get(day)
     if switched_at is None:
-        cursor.execute("DELETE FROM cdr_touches WHERE call_day = %s", (day,))
+        cursor.execute("DELETE FROM " + table + " WHERE call_day = %s", (day,))
     else:
-        cursor.execute("DELETE FROM cdr_touches WHERE call_day = %s AND started_at >= %s",
+        cursor.execute("DELETE FROM " + table + " WHERE call_day = %s AND started_at >= %s",
                        (day, switched_at))
     if not touches:
         return 0
     payload = _touch_values(day, touches)
-    execute_values(cursor, _TOUCH_INSERT_SQL + """
+    execute_values(cursor, insert_sql + """
         ON CONFLICT (linkedid, phone) DO UPDATE SET
             call_day = EXCLUDED.call_day, started_at = EXCLUDED.started_at,
             answered_at = EXCLUDED.answered_at, ext = EXCLUDED.ext,
@@ -365,24 +412,33 @@ def _touch_values(day, touches):
     ) for touch in touches]
 
 
-def upsert_touches(cursor, day, touches):
+def upsert_touches(cursor, day, touches, table='cdr_touches'):
     """Живое приращение сегодняшних суток: только присланные касания, без сноса
     остальных. Так мост каждые двадцать секунд досылает то, что изменилось, а
     ночной полный проход по суткам (`replace_day_touches`) потом кладёт
     окончательную версию поверх — он остаётся истиной, приращение — черновиком."""
     if not touches:
         return 0
-    execute_values(cursor, _TOUCH_UPSERT_SQL, _touch_values(day, touches))
+    if table not in zones.TABLES.values():
+        raise ValueError('Неизвестная таблица касаний: %r' % (table,))
+    execute_values(cursor, _TOUCH_UPSERT_SQL.replace('cdr_touches', table), _touch_values(day, touches))
     return len(touches)
 
 
-def delete_touches(cursor, day, keys):
+def delete_everywhere(cursor, day, keys):
+    """Убрать касания у обоих отделов: мост отдела не знает и присылает только ключи."""
+    return sum(delete_touches(cursor, day, keys, table=table) for table in zones.TABLES.values())
+
+
+def delete_touches(cursor, day, keys, table='cdr_touches'):
     """Убрать касания, которых в живом снимке моста больше нет (станция переписала
     плечи, и звонок сменил linkedid). Единицы в сутки, поэтому построчно."""
+    if table not in zones.TABLES.values():
+        raise ValueError('Неизвестная таблица касаний: %r' % (table,))
     removed = 0
     for key in keys or ():
         cursor.execute(
-            "DELETE FROM cdr_touches WHERE call_day = %s AND linkedid = %s AND phone = %s",
+            "DELETE FROM " + table + " WHERE call_day = %s AND linkedid = %s AND phone = %s",
             (day, str(key.get('linkedid') or '')[:64], str(key.get('phone') or '')[:16]))
         removed += cursor.rowcount or 0
     return removed
@@ -498,8 +554,10 @@ def drop_expired(cursor, retention_days=RETENTION_DAYS):
     """Убирает кэш старше срока хранения. Это кэш: понадобится — мост принесёт
     заново. Зовётся не чаще раза в сутки (см. `cleanup_due`)."""
     edge = today_almaty() - timedelta(days=int(retention_days))
-    cursor.execute("DELETE FROM cdr_touches WHERE call_day < %s", (edge,))
-    removed = cursor.rowcount or 0
+    removed = 0
+    for table in zones.TABLES.values():
+        cursor.execute("DELETE FROM " + table + " WHERE call_day < %s", (edge,))
+        removed += cursor.rowcount or 0
     cursor.execute("DELETE FROM cdr_sync_days WHERE day < %s", (edge,))
     cursor.execute("""
         INSERT INTO cdr_agent_state (id, cleaned_at) VALUES (1, NOW())
@@ -869,7 +927,7 @@ def _compact_touch(row):
     }
 
 
-def day_touches_compact(cursor, day):
+def day_touches_compact(cursor, day, table='cdr_touches'):
     """Касания одних суток без телефона и ссылки на запись — ровно то, что нужно
     табло для итогов, разрезов по линиям, часам и операторам. Один SELECT по
     индексу call_day, тысячи строк, считается в памяти за миллисекунды.
@@ -878,9 +936,9 @@ def day_touches_compact(cursor, day):
     очереди (решение владельца 21.09.2026), и строки без оператора ему не нужны."""
     cursor.execute("""
         SELECT """ + _COMPACT_COLUMNS + """
-          FROM cdr_touches
+          FROM """ + table + """
          WHERE call_day = %s AND call_type <> %s
-           AND """ + test_keys.sql_not_test('cdr_touches.phone', digits=True) + """
+           AND """ + test_keys.sql_not_test(table + '.phone', digits=True) + """
     """, (day, touches_mod.TYPE_IN_BEFORE_QUEUE))
     return [_compact_touch(row) for row in cursor.fetchall()]
 

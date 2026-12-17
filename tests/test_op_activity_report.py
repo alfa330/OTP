@@ -720,13 +720,14 @@ class FrontendWiringTests(unittest.TestCase):
 
     def test_button_next_to_broadcast_in_both_headers_and_one_lazy_sheet(self):
         """Кнопка — рядом с «Отбивкой» и «Виджетом» в шапке любого направления; окно одно на табло."""
-        line = self.view[self.view.index('function OpLineWallboard('):self.view.index('// ── Направление «Чат»')]
+        line = self.view[self.view.index('export function StationLineBoard('):self.view.index('// ── Направление «Чат»')]
         chat = self.view[self.view.index('function OpChatBoard('):self.view.index('export default function OpWallboardView(')]
         root = self.view[self.view.index('export default function OpWallboardView('):]
         for header in (line, chat):
             self.assertEqual(header.count('{reportButton}'), 1)
-            # Сразу за «Отбивкой» и до «Виджета».
-            self.assertLess(header.index('<BroadcastControls'), header.index('{reportButton}'))
+            # Сразу за «Отбивкой» (у «Линии» её даёт отдел — actions) и до «Виджета».
+            broadcast = '{actions}' if header is line else '<BroadcastControls'
+            self.assertLess(header.index(broadcast), header.index('{reportButton}'))
             self.assertLess(header.index('{reportButton}'), header.index('<WidgetButton'))
         self.assertIn('Отчёт по сменам', root)
         self.assertIn('onClick={openReport}', root)

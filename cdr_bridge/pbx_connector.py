@@ -98,7 +98,7 @@ from cdr import pbx_calls  # noqa: E402
 from cdr_bridge import ami as ami_mod, queue_guard  # noqa: E402
 from cdr_bridge.agent import Bridge, _env_file_values  # noqa: E402
 
-VERSION = 'pbx/2.2.1'
+VERSION = 'pbx/2.3.0'
 log = logging.getLogger('cdr_bridge.pbx_connector')
 
 PORTAL_TIMEOUT = (10, 30)
@@ -1114,10 +1114,10 @@ class Connector:
         return verdict
 
     def _remove_unallowed(self, members, removed, queue_names, now, moment, mode):
-        """Входящие очереди ОП — только номерам, которым iCORE их разрешает (2.2.0). Участник с номером не
-        из списка портала две проверки подряд — QueueRemove из входящих очередей ОП; статичный — сообщение
-        «правка в FreePBX». removed пополняется на месте: составу для портала и паузе по iCORE убранные
-        уже не видны."""
+        """Входящие очереди отдела — только номерам, которым iCORE их разрешает (2.2.0; с 2.3.0 у каждого
+        отдела станции свой список). Участник с номером не из списка две проверки подряд — QueueRemove из
+        входящих очередей; статичный — сообщение «правка в FreePBX». removed пополняется на месте: составу
+        для портала и паузе по iCORE убранные уже не видны."""
         with self.lock:
             allow = queue_guard.normalize_queue_allow(self.allow_raw, self.allow_received_at, now)
         candidates = [m for m in members if (m['queue'], m['interface']) not in removed]
@@ -1130,12 +1130,11 @@ class Connector:
             if self.guard.should_notice(queue_guard.ACTION_BLOCKED, 'allow', '', now):
                 events.append(queue_guard.event(queue_guard.ACTION_BLOCKED, message=verdict['blocked'], at=moment))
                 log.warning('сторож очередей: %s', verdict['blocked'])
-            return events
         by_ext = {}
         for member in verdict['remove']:
             by_ext.setdefault((member['ext'], member['interface']), []).append(member)
-        what = 'номера нет среди тех, кому iCORE разрешает входящие очереди (только «Основа» и кому включён вход в FOP2)'
         for (ext, interface), rows in sorted(by_ext.items()):
+            what = queue_guard.unallowed_reason(rows[0])
             static = [m for m in rows if m['membership'] != 'dynamic']
             dynamic = [m for m in rows if m['membership'] == 'dynamic']
             name = (rows[0].get('name') or '')[:80]

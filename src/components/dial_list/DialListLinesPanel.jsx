@@ -4,7 +4,7 @@ import {
     iosCard, iosGroupLabel, iosBtnPrimary, iosBtnSecondary, iosBtnGhost, iosInput, IosBadge, IosHint, IosSegmented,
 } from '../ui/ios';
 import CustomSelect from '../ui/CustomSelect';
-import { assignedToast, buildLinePickerOptions, canAssignLine, canReleaseHolder, defaultPickedUser, isRobotLine } from './linePicker';
+import { assignedToast, buildLinePickerOptions, canAssignLine, canReleaseHolder, defaultPickedUser, isRobotLine, releasedToast } from './linePicker';
 import {
     MODE_HOST, allModeOptions, lineModeOptions, lineModeRequestText, lineModeValue, modeCounts, modeCountsText, modeRequest,
     modeResultToast,
@@ -100,7 +100,7 @@ const DialListLinesPanel = ({ apiBaseUrl, authHeaders, departmentId, departmentN
             const name = pickerOptions.find((o) => o.value === String(pickedUser))?.name || '';
             const result = await post('assign', { user_id: Number(pickedUser), internal_number: line.internal_number });
             // guest — сервер посадил сотрудника другого отдела (см. assignedToast).
-            toast(assignedToast(line.internal_number, name, result?.guest === true), 'success');
+            toast(assignedToast(line.internal_number, name, result?.guest === true, result?.phone), 'success');
             setPicking(null);
             setPickedUser('');
             await load();
@@ -150,8 +150,8 @@ const DialListLinesPanel = ({ apiBaseUrl, authHeaders, departmentId, departmentN
         if (!line.icore_user) return;
         setBusyLine(line.internal_number);
         try {
-            await post('release', { user_id: line.icore_user.id });
-            toast(`Линия ${line.internal_number} освобождена`, 'success');
+            const result = await post('release', { user_id: line.icore_user.id });
+            toast(releasedToast(line.internal_number, result?.phone), 'success');
             await load();
         } catch (e) {
             toast(e.message || 'Не удалось снять линию', 'error');

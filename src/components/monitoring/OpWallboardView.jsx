@@ -16,6 +16,7 @@ import { OP_GROUP_ALL, opEntryTime, opGroupOptions, opGroupView, opHourRange, op
 import { opStatusElapsed } from './opWallboardLive';
 import {
     OP_CHAT_STATUS_PATH,
+    OP_LINE_BOARD,
     OP_METRIC_MAP,
     OP_WALLBOARD_VIEWS,
     formatCount,
@@ -31,8 +32,8 @@ import {
     OP_NOT_IN_QUEUES_HINT,
     opNotInQueues,
     readOpMetric,
+    szovOktellPartNotice,
     useOpChatWallboardSnapshot,
-    useOpWallboardSnapshot,
 } from './opWallboardShared';
 
 // «Отчёт по сменам» (ТЗ #392 — линия, SALES-1 — чат) — завершённые смены за месяц, полноэкранным
@@ -57,6 +58,10 @@ const OpActivityReportSheet = lazy(loadActivityReport);
  * Задача #367: у раздела два направления, как у табло СЗоВ, — «Линия» (всё, что выше) и «Чат»
  * (чаты верификаторов: Syntony, раньше Wazzup — OpChatWallboard.jsx). Переключатель в шапке; монтируется только
  * выбранное направление, поэтому скрытое не опрашивает свой источник.
+ *
+ * «Линия» — общий экран двух отделов на одной станции: с переносом СЗоВ с Oktell (12.2026) она же
+ * стоит на «Табло СЗоВ» (владелец 17.12.2026: «сделать табло как у оп»). Чем табло отличаются — в
+ * OP_LINE_BOARD и SZOV_LINE_BOARD (opWallboardShared.js).
  */
 
 const FULLSCREEN_Z = 150;
@@ -66,11 +71,9 @@ const SOURCE_LABEL = 'мост «Касаний»';
 
 // Выбранная группа — удобство зрителя (стена ОП утром включается на своей группе), а не общая
 // настройка: живёт в браузере и молча отступает на «Все», если хранилище недоступно.
-const GROUP_STORAGE_KEY = 'otp.opWallboard.group';
-
-const readStoredGroup = () => {
+const readStoredGroup = (storageKey) => {
     try {
-        return window.localStorage.getItem(GROUP_STORAGE_KEY) || OP_GROUP_ALL;
+        return window.localStorage.getItem(storageKey) || OP_GROUP_ALL;
     } catch (storageError) {
         return OP_GROUP_ALL;
     }
@@ -311,7 +314,7 @@ const OperatorsTable = ({ snapshot, scale = 1, showGroup = false, selectedId = n
 };
 
 /** Тело табло — одно и то же встроенным и на весь экран, различается только масштабом. */
-function OpWallboardBody({ snapshot, hourRange = null, scale = 1, showGroup = false, selectedId = null, onOpenJournal = null, control = null }) {
+function OpWallboardBody({ snapshot, hourRange = null, scale = 1, showGroup = false, selectedId = null, onOpenJournal = null, control = null, dayTile = OP_LINE_BOARD.dayTile }) {
     return (
         <div className="space-y-4" style={{ fontFamily: APPLE_FONT }}>
             <Section icon="fa-bolt" title="Ключевые показатели · сейчас">
@@ -343,7 +346,7 @@ function OpWallboardBody({ snapshot, hourRange = null, scale = 1, showGroup = fa
                     {/* Уже lg сетка в две колонки (на телефоне — и в оболочке): девятая плитка там
                         во всю строку, а не одна рядом с пустой ячейкой. */}
                     <div className="col-span-2 grid lg:col-span-1">
-                        <MetricStatTile metricKey="op_lead_take" snapshot={snapshot} scale={scale} />
+                        <MetricStatTile metricKey={dayTile} snapshot={snapshot} scale={scale} />
                     </div>
                 </Grid>
             </Section>
@@ -369,14 +372,16 @@ const BROADCAST_HINT = (
     </>
 );
 
-/** Направление «Линия»: звонки на FreePBX и статусы iCORE Phone. */
-function OpLineWallboard({
-    apiBaseUrl, withAccessTokenHeader, showToast, canManageBroadcast = false, widgetOpen, onToggleWidget,
+/** «Линия» на станции: звонки FreePBX и статусы iCORE Phone. Отдел — в board; actions — кнопки отдела
+ *  в шапке (отбивка, нарушения перерывов). */
+export function StationLineBoard({
+    apiBaseUrl, withAccessTokenHeader, showToast, board = OP_LINE_BOARD, actions = null, widgetOpen, onToggleWidget,
     directionSwitch = null, reportButton = null,
 }) {
-    const { snapshot, error, loading, refresh } = useOpWallboardSnapshot({ apiBaseUrl, withAccessTokenHeader });
+    const { useSnapshot } = board;
+    const { snapshot, error, loading, refresh } = useSnapshot({ apiBaseUrl, withAccessTokenHeader });
     const [fullscreen, setFullscreen] = useState(false);
-    const [groupKey, setGroupKey] = useState(readStoredGroup);
+    const [groupKey, setGroupKey] = useState(() => readStoredGroup(board.groupStorageKey));
     const [journalOperatorId, setJournalOperatorId] = useState(null);
     // Меню iCORE Phone сотрудника — от статуса в списке (как на «Табло Тез КЦ»); права решает сервер. Исполненная
     // команда — табло перечитывается, не дожидаясь своего опроса.
@@ -386,11 +391,11 @@ function OpLineWallboard({
     const chooseGroup = useCallback((value) => {
         setGroupKey(value);
         try {
-            window.localStorage.setItem(GROUP_STORAGE_KEY, value);
+            window.localStorage.setItem(board.groupStorageKey, value);
         } catch (storageError) {
             // Приватное окно или запрет хранилища: фильтр работает, просто не запомнится.
         }
-    }, []);
+    }, [board.groupStorageKey]);
 
     // Группа, которой больше нет в снимке, читается как «Все» — без эффекта и без мигания.
     const group = useMemo(() => opSelectedGroup(snapshot, groupKey), [groupKey, snapshot]);
@@ -418,6 +423,7 @@ function OpLineWallboard({
     // Список сделок amoCRM замер, а мост жив: плитка «Принятие лида» считает по старым сделкам.
     // По виду группы: у ЯР и «Потока» плитка — прочерк, предупреждать про неё там нечего.
     const leadSync = useMemo(() => opLeadSyncNotice(view), [view]);
+    const oktellPart = useMemo(() => szovOktellPartNotice(snapshot), [snapshot]);
 
     const groupSwitch = groupOptions.length > 1 ? (
         <IosSegmented
@@ -433,10 +439,10 @@ function OpLineWallboard({
             <div>
                 <div className="flex items-center gap-2 text-[17px] font-semibold text-slate-900">
                     <FaIcon className="fas fa-tachometer-alt text-blue-600"></FaIcon>
-                    Табло ОП
+                    {board.title}
                 </div>
                 <div className="text-[13px] text-slate-500">
-                    Отдел продаж в реальном времени{clockLabel(snapshot) ? ` · ${clockLabel(snapshot)}` : ''}
+                    {board.subtitle}{clockLabel(snapshot) ? ` · ${clockLabel(snapshot)}` : ''}
                 </div>
                 {notice ? (
                     <div className="mt-1 inline-flex items-center gap-2 rounded-full bg-amber-50 px-2.5 py-0.5 text-[12px] text-amber-800 ring-1 ring-amber-200">
@@ -456,22 +462,19 @@ function OpLineWallboard({
                         {leadSync}
                     </div>
                 ) : null}
+                {oktellPart ? (
+                    <div className="mt-1 inline-flex items-center gap-2 rounded-full bg-slate-100 px-2.5 py-0.5 text-[12px] text-slate-600">
+                        <FaIcon className="fas fa-circle-info"></FaIcon>
+                        {oktellPart}
+                    </div>
+                ) : null}
             </div>
             <div className="flex flex-wrap items-center justify-end gap-2">
                 {directionSwitch}
                 {/* Фильтр — в одной строке с действиями, как сегменты в тулбаре macOS; на узком
                     экране строка переносится сама. */}
                 {groupSwitch ? <div className="mr-2">{groupSwitch}</div> : null}
-                {canManageBroadcast ? (
-                    <BroadcastControls
-                        direction="op"
-                        directionLabel="ОП"
-                        deviationHint={BROADCAST_HINT}
-                        apiBaseUrl={apiBaseUrl}
-                        withAccessTokenHeader={withAccessTokenHeader}
-                        showToast={showToast}
-                    />
-                ) : null}
+                {actions}
                 {reportButton}
                 <button type="button" className={`${iosBtnGhost} disabled:opacity-40`} disabled={loading} onClick={() => refresh()}>
                     <FaIcon className={`fas fa-rotate ${loading ? 'animate-spin' : ''}`}></FaIcon>
@@ -479,7 +482,7 @@ function OpLineWallboard({
                 </button>
                 {/* Виджет — окно поверх других программ, как у СЗоВ: остаётся открытым после
                     ухода из раздела, набор показателей выбирается в самом окне. */}
-                {onToggleWidget ? <WidgetButton direction="op" widgetOpen={widgetOpen}
+                {onToggleWidget ? <WidgetButton direction={board.widgetDirection} widgetOpen={widgetOpen}
                                                 onToggleWidget={onToggleWidget} /> : null}
                 <button type="button" className={iosBtnGhost} onClick={() => setFullscreen(true)} title="На весь экран — для вывода на стену">
                     <FaIcon className="fas fa-expand"></FaIcon>
@@ -504,14 +507,15 @@ function OpLineWallboard({
         <div className="space-y-5" style={{ fontFamily: APPLE_FONT }}>
             {header}
             <OpWallboardBody snapshot={view} hourRange={hourRange} scale={1} showGroup={showGroupColumn}
-                             selectedId={journalRow?.id ?? null} onOpenJournal={openJournal} control={control} />
+                             selectedId={journalRow?.id ?? null} onOpenJournal={openJournal} control={control}
+                             dayTile={board.dayTile} />
             {fullscreen ? createPortal(
                 <FullscreenSheet
                     open
                     wide
                     z={FULLSCREEN_Z}
                     icon="fa-tachometer-alt"
-                    title={group ? `Табло ОП · ${group.label}` : 'Табло ОП'}
+                    title={group ? `${board.title} · ${group.label}` : board.title}
                     subtitle={`${clockLabel(snapshot) ? `${clockLabel(snapshot)} · ` : ''}Esc чтобы выйти`}
                     actions={groupSwitch}
                     // Esc при открытом журнале закрывает журнал, а не всю стену разом.
@@ -519,7 +523,8 @@ function OpLineWallboard({
                     onClose={() => setFullscreen(false)}
                 >
                     <OpWallboardBody snapshot={view} hourRange={hourRange} scale={1.5} showGroup={showGroupColumn}
-                                     selectedId={journalRow?.id ?? null} onOpenJournal={openJournal} control={control} />
+                                     selectedId={journalRow?.id ?? null} onOpenJournal={openJournal} control={control}
+                                     dayTile={board.dayTile} />
                 </FullscreenSheet>,
                 document.body,
             ) : null}
@@ -530,10 +535,28 @@ function OpLineWallboard({
                 withAccessTokenHeader={withAccessTokenHeader}
                 onClose={closeJournal}
                 z={fullscreen ? FULLSCREEN_Z + 10 : JOURNAL_Z}
+                path={board.journalPath}
             />
         </div>
     );
 }
+
+/** Направление «Линия» отдела продаж. */
+const OpLineWallboard = ({ canManageBroadcast = false, ...props }) => (
+    <StationLineBoard
+        {...props}
+        actions={canManageBroadcast ? (
+            <BroadcastControls
+                direction="op"
+                directionLabel="ОП"
+                deviationHint={BROADCAST_HINT}
+                apiBaseUrl={props.apiBaseUrl}
+                withAccessTokenHeader={props.withAccessTokenHeader}
+                showToast={props.showToast}
+            />
+        ) : null}
+    />
+);
 
 // ── Направление «Чат»: чаты верификаторов (задача #367; с 26.11.2026 — Syntony) ────────────────
 

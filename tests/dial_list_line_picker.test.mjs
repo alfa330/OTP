@@ -14,7 +14,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 import {
-    NO_DEPARTMENT_GROUP, assignedToast, buildLinePickerOptions, canAssignLine, canReleaseHolder, defaultPickedUser,
+    NO_DEPARTMENT_GROUP, assignedToast, buildLinePickerOptions, canAssignLine, canReleaseHolder, defaultPickedUser, releasedToast,
     isRobotLine, operatorsForFilter, sameSectionTitle,
 } from '../src/components/dial_list/linePicker.js';
 
@@ -176,7 +176,7 @@ test('название отдела, совпавшее с названием р
 
 test('вкладка «Линии» берёт право и список с сервера и раскладывает их этим модулем', () => {
     const panel = read('../src/components/dial_list/DialListLinesPanel.jsx');
-    assert.ok(panel.includes("import { assignedToast, buildLinePickerOptions, canAssignLine, canReleaseHolder, defaultPickedUser, isRobotLine } from './linePicker';"));
+    assert.ok(panel.includes("import { assignedToast, buildLinePickerOptions, canAssignLine, canReleaseHolder, defaultPickedUser, isRobotLine, releasedToast } from './linePicker';"));
     assert.ok(panel.includes('const canSeatAnyone = data?.can_seat_anyone === true;'));
     assert.ok(panel.includes('users: data?.users, candidates: data?.candidates, canSeatAnyone, departmentName,'));
     assert.ok(panel.includes('options={pickerOptions}'));
@@ -190,7 +190,8 @@ test('вкладка «Линии» берёт право и список с с�
     assert.ok(panel.includes('{line.icore_user.guest && line.icore_user.department_name && ('));
     // Сообщение: имя без логина и признак сотрудника другого отдела — из ответа сервера.
     assert.ok(panel.includes("const name = pickerOptions.find((o) => o.value === String(pickedUser))?.name || '';"));
-    assert.ok(panel.includes('toast(assignedToast(line.internal_number, name, result?.guest === true), \'success\');'));
+    assert.ok(panel.includes('toast(assignedToast(line.internal_number, name, result?.guest === true, result?.phone), \'success\');'));
+    assert.ok(panel.includes('toast(releasedToast(line.internal_number, result?.phone), \'success\');'));
     // Своей копии правила «кто вправе» на фронте нет: ни ролей, ни кодов отделов.
     assert.equal(/super_admin|szov/i.test(panel), false);
     const view = read('../src/components/dial_list/DialListView.jsx');
@@ -256,4 +257,15 @@ test('вкладка «Линии»: линия робота серая, с по
     // Иконка робота есть в наборе FaIcon (без неё — пустой кружок).
     const icons = read('../src/components/common/FaIcon.jsx');
     assert.ok(icons.includes("'fa-robot': 'Bot',"));
+});
+
+test('сотруднику СЗоВ линия обзвона меняет АТС: тост говорит, что с его телефоном (12.2026)', () => {
+    assert.equal(assignedToast('905', 'Гостев Глеб', true, 'logout'),
+        'Линия 905 назначена: Гостев Глеб. Телефон вышел из аккаунта — сотруднику нужно войти заново');
+    assert.ok(assignedToast('905', 'Гостев Глеб', true, 'busy').includes('в разговоре'));
+    assert.ok(releasedToast('905', 'session').includes('При следующем запуске телефон попросит войти'));
+    // Телефона у человека нет или отдел другой — прежние слова.
+    assert.equal(releasedToast('905', ''), 'Линия 905 освобождена');
+    assert.equal(releasedToast('905', 'незнакомое'), 'Линия 905 освобождена');
+    assert.ok(assignedToast('905', 'Гостев Глеб', true, '').includes('Скачать iCore Phone'));
 });

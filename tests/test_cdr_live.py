@@ -640,11 +640,11 @@ class _Recorder:
     def today_almaty(self):
         return TODAY
 
-    def upsert_touches(self, cursor, day, touches):
+    def store_live(self, cursor, day, touches):
         self.upserts.append((day, touches))
         return len(touches)
 
-    def delete_touches(self, cursor, day, keys):
+    def delete_everywhere(self, cursor, day, keys):
         self.deleted.append((day, keys))
         return len(keys)
 
@@ -737,6 +737,16 @@ class LiveRouteTests(unittest.TestCase):
         self.assertEqual(self.recorder.queue_calls, [[{
             'linkedid': '3.3', 'phone': '7015550001', 'queue': '3010',
             'queued_at': '2026-09-15 09:02:10', 'answered_at': '', 'ended': False}]])
+
+    def test_szov_queues_never_reach_the_op_missed_calls_robot(self):
+        # Снимок очередей читает только робот пропущенных ОП: клиент, ждущий в очереди СЗоВ,
+        # не ответ на его потерянный звонок в ОП.
+        response = self._live({'day': '2026-09-15', 'touches': [], 'queue_calls': [
+            {'linkedid': '3.3', 'phone': '77015550001', 'queue': '3101', 'queued_at': '2026-09-15 09:02:10'},
+            {'linkedid': '4.4', 'phone': '77015550002', 'queue': '3010', 'queued_at': '2026-09-15 09:02:10'},
+        ]})
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        self.assertEqual([call['queue'] for call in self.recorder.queue_calls[0]], ['3010'])
 
     def test_empty_list_is_stored_but_unknown_is_not(self):
         # Пустой список — «в очередях никого», его надо записать; нет поля или None —

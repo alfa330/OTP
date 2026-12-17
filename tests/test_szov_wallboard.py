@@ -506,8 +506,11 @@ class _SnapshotHarness:
             'db': db if db is not None else _FakeDb(members={1: {10, 11}}),
             '_status_import_build_operator_lookup': lambda restrict_to_ids=None: {'lookup': True},
             '_status_import_resolve_operator_matches': lambda name, lookup: [],
+            # Линия ещё в Oktell: табло станции не поднято, и снимок обязан быть ровно прежним.
+            '_szov_line_board_snapshot': None,
         }
         _load_names(source, {
+            '_szov_line_wallboard_fetch',
             'SZOV_WALLBOARD_DEPARTMENT_CODE',
             'SZOV_WALLBOARD_CACHE_TTL_SECONDS',
             'SZOV_WALLBOARD_STALE_MAX_SECONDS',
@@ -1263,6 +1266,9 @@ class SzovBroadcastTests(unittest.TestCase):
             '_env_int': lambda name, default, minimum=None, maximum=None: default,
             '_oktell_query': fake_oktell,
             'SZOV_WALLBOARD_OKTELL_TIMEOUT_SECONDS': 20,
+            # Линия ещё в Oktell: у станции звонков СЗоВ нет, первого рабочего дня — тоже.
+            '_szov_station_read': lambda reader, *args, **kwargs: [],
+            '_szov_station_first_day': lambda: None,
             '_szov_wallboard_snapshot': (lambda: snapshot) if snapshot is not None else no_snapshot,
             # смены считает отдельный серверный расчёт — в этих тестах он не участвует
             '_szov_broadcast_shift_rows': lambda day_iso: (shift_rows or {}),
@@ -1281,6 +1287,7 @@ class SzovBroadcastTests(unittest.TestCase):
             '_szov_wallboard_int', '_szov_wallboard_asa', '_wallboard_format_asa',
             '_szov_render_wallboard_png', '_szov_render_hour_png',
             '_oktell_wallboard_hourly_sql', '_szov_broadcast_hourly_rows',
+            '_szov_line_hourly_raw', '_szov_oktell_part', '_szov_oktell_skip', '_SZOV_OKTELL_SKIP_SECONDS',
             '_szov_broadcast_collect', 'OKTELL_BILLING_SL_DEFAULT_SECONDS',
             '_szov_broadcast_hour_block', '_szov_broadcast_safe_hour_block',
             'SZOV_BROADCAST_HOUR_MIN_CALLS', '_szov_broadcast_ar_notes', '_szov_broadcast_sl_note',
@@ -2025,8 +2032,9 @@ class SzovBroadcastWiringTests(unittest.TestCase):
         manage = app[app.index("const canManageSzovBroadcastForUser = "):]
         manage = manage[:manage.index("};")]
         self.assertNotIn("isSupervisorRole", manage)
-        # Оба направления закрыты одним и тем же пропом, а модалка идёт через портал.
-        self.assertEqual(self.view.count("{canManageBroadcast ? ("), 2)
+        # Линия Oktell, линия FreePBX (12.2026) и чат закрыты одним и тем же пропом, а модалка идёт
+        # через портал.
+        self.assertEqual(self.view.count("{canManageBroadcast ? ("), 3)
         controls = self.view[self.view.index("const BroadcastControls = "):
                              self.view.index("/** Само табло.")]
         self.assertIn("createPortal(", controls)

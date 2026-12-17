@@ -296,7 +296,7 @@ class SzovDailyRouteTest(unittest.TestCase):
                  "minute_to": 1439}, None, None),
             _oktell_billing_parse_direction=lambda: ("incoming", None),
             _oktell_billing_parse_sl_seconds=lambda: (20, None),
-            _oktell_fetch_billing_rows=fetch,
+            _szov_line_billing_rows=fetch,
             _oktell_billing_export_workbook=lambda *args: BytesIO(b"general"),
             jsonify=lambda body: body,
             send_file=lambda output, **kwargs: ("файл", kwargs["download_name"], output),

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import FaIcon from '../common/FaIcon';
 import FullscreenSheet from '../common/FullscreenSheet';
@@ -23,6 +23,8 @@ import {
     wallboardStaleNotice,
     WALLBOARD_DIRECTION_LIST,
 } from './szovWallboardShared';
+import { SZOV_LINE_BOARD } from './opWallboardShared';
+import { LINE_SOURCES, useSzovLineSource } from './szovLineSource';
 import SzovChatWallboardBody from './SzovChatWallboard';
 import { useChatStatusControl } from './chatStatusMenu';
 import { IosDateRangeCalendar, isoDate, rangeLabel } from '../ui/DateRangePicker';
@@ -967,10 +969,10 @@ const WallboardPlaceholder = ({ header, message, tone = 'muted' }) => (
     </div>
 );
 
-/** Направление «Линия»: входящая линия Oktell. */
+/** Направление «Линия»: входящая линия Oktell. sourceSwitch — выбор источника на время переноса. */
 const LineWallboard = ({
     apiBaseUrl, withAccessTokenHeader, showToast, canManageBroadcast, widgetOpen, onToggleWidget,
-    direction, onDirectionChange,
+    direction, onDirectionChange, sourceSwitch = null,
 }) => {
     // Снимок и опрос общие с виджетом: один запрос к Oktell на оба экрана, одни цифры в обоих.
     const { snapshot, error, loading, refresh } = useSzovWallboardSnapshot({ apiBaseUrl, withAccessTokenHeader });
@@ -991,6 +993,7 @@ const LineWallboard = ({
             widgetOpen={widgetOpen}
             onToggleWidget={onToggleWidget}
         >
+            {sourceSwitch}
             <BreakViolationsControls
                 direction="line"
                 apiBaseUrl={apiBaseUrl}
@@ -1311,6 +1314,65 @@ const ChatWallboard = ({ apiBaseUrl, withAccessTokenHeader, showToast, canManage
     );
 };
 
+// Экран «Линии» на станции — общий с «Табло ОП» (владелец 17.12.2026: «сделать табло как у оп»). Грузится
+// отдельно: OpWallboardView сам берёт отсюда отбивку и виджет.
+const StationLineBoard = lazy(() => import('./OpWallboardView').then((module) => ({ default: module.StationLineBoard })));
+
+/**
+ * «Линия» СЗоВ: до переноса — по Oktell, с первых звонков на станции — табло FreePBX (szovLineSource.js).
+ * Монтируется одно: прежнее табло, пока не на экране, Oktell не опрашивает.
+ */
+const LineDirection = (props) => {
+    const { apiBaseUrl, withAccessTokenHeader, showToast, canManageBroadcast, direction, onDirectionChange } = props;
+    const { source, pick } = useSzovLineSource({ apiBaseUrl, withAccessTokenHeader });
+    const directionSwitch = <SegmentedSwitch value={direction} options={DIRECTIONS} onChange={onDirectionChange} />;
+    const sourceSwitch = <SegmentedSwitch value={source} options={LINE_SOURCES} onChange={pick} />;
+    const placeholder = (
+        <WallboardPlaceholder
+            header={(
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                    <h1 className="text-[26px] font-semibold text-slate-900">Табло СЗоВ</h1>
+                    {directionSwitch}
+                </div>
+            )}
+            message="Загружаем табло…"
+        />
+    );
+    if (source === null) return placeholder;
+    if (source === 'oktell') return <LineWallboard {...props} sourceSwitch={sourceSwitch} />;
+    return (
+        <Suspense fallback={placeholder}>
+            <StationLineBoard
+                apiBaseUrl={apiBaseUrl}
+                withAccessTokenHeader={withAccessTokenHeader}
+                showToast={showToast}
+                board={SZOV_LINE_BOARD}
+                widgetOpen={props.widgetOpen}
+                onToggleWidget={props.onToggleWidget}
+                directionSwitch={<>{directionSwitch}{sourceSwitch}</>}
+                actions={(
+                    <>
+                        <BreakViolationsControls
+                            direction="line"
+                            apiBaseUrl={apiBaseUrl}
+                            withAccessTokenHeader={withAccessTokenHeader}
+                            showToast={showToast}
+                        />
+                        {canManageBroadcast ? (
+                            <BroadcastControls
+                                direction={direction}
+                                apiBaseUrl={apiBaseUrl}
+                                withAccessTokenHeader={withAccessTokenHeader}
+                                showToast={showToast}
+                            />
+                        ) : null}
+                    </>
+                )}
+            />
+        </Suspense>
+    );
+};
+
 export default function SzovWallboardView(props) {
     const { user, apiBaseUrl, withAccessTokenHeader, showToast, canManageBroadcast, widgetOpen, onToggleWidget } = props;
     const userId = user?.id;
@@ -1337,7 +1399,7 @@ export default function SzovWallboardView(props) {
         );
     }
     return (
-        <LineWallboard
+        <LineDirection
             apiBaseUrl={apiBaseUrl}
             withAccessTokenHeader={withAccessTokenHeader}
             showToast={showToast}

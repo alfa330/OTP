@@ -43,7 +43,7 @@ from zoneinfo import ZoneInfo
 
 from flask import Blueprint, Response, jsonify, request, send_file
 
-from cdr import directory as directory_mod, leads as cdr_leads_mod, queries, touches as touches_mod
+from cdr import directory as directory_mod, leads as cdr_leads_mod, queries, touches as touches_mod, zones
 from syntony_chats import statuses as syntony_statuses_mod
 from syntony_chats import verifiers as verifiers_mod
 from syntony_inbox import status as status_push_mod
@@ -140,18 +140,18 @@ def load_group_memberships(cursor, operator_ids, day):
             for row in cursor.fetchall()}
 
 
-def load_queue_answers(cursor, day, days=snapshot_mod.QUEUE_OWNER_LOOKBACK_DAYS):
+def load_queue_answers(cursor, day, days=snapshot_mod.QUEUE_OWNER_LOOKBACK_DAYS, table='cdr_touches'):
     """Тройки (очередь, внутренний номер, принятых) за неделю — сырьё для
     `snapshot.queue_owner_groups`. Тот же проход по call_day, что у длин автоинформаторов."""
     cursor.execute("""
         SELECT queue, ext, count(*)
-          FROM cdr_touches
+          FROM """ + table + """
          WHERE call_day BETWEEN %s AND %s
            AND call_type = %s
            AND talk_seconds > 0
            AND queue <> ''
            AND ext <> ''
-           AND """ + test_keys.sql_not_test('cdr_touches.phone', digits=True) + """
+           AND """ + test_keys.sql_not_test(table + '.phone', digits=True) + """
          GROUP BY 1, 2
     """, (day - timedelta(days=days), day, snapshot_mod.touches_mod.TYPE_IN))
     return [(row[0], row[1], int(row[2])) for row in cursor.fetchall()]
@@ -445,7 +445,11 @@ def build_op_wallboard_blueprint(*, db, require_api_key, build_cors_preflight_re
                                  lead_ttl_seconds=60, listen_connect=None, live_stream_limit=10,
                                  live_hub=None, live_loader=None,
                                  status_push=status_push_mod,
-                                 status_push_configured=syntony_window_client.is_configured):
+                                 status_push_configured=syntony_window_client.is_configured,
+                                 zone=zones.OP, name='op_wallboard', url_prefix='/api/op_wallboard',
+                                 board_label='Табло ОП', cache_direction='op', with_leads=True,
+                                 with_chat=True, skip_short_drops=True, extend_totals=None,
+                                 live_boards=None):
     """`live_loader()` → (идущие звонки станции, на связи ли коннектор) для сборки снимка;
     по умолчанию — из таблиц раздела «АТС» (pbx/). Подменяется в тестах.
 
@@ -455,11 +459,32 @@ def build_op_wallboard_blueprint(*, db, require_api_key, build_cors_preflight_re
     каналы верификаторов}. Без matcher — Wazzup, как до переезда.
 
     `status_push` — статусы в Syntony (syntony_inbox/status.py), `status_push_configured()` — есть ли
-    у сервера ключ окна Syntony: меню статуса верификатора на стене «Чата» (10.12.2026)."""
-    bp = Blueprint('op_wallboard', __name__, url_prefix='/api/op_wallboard')
+    у сервера ключ окна Syntony: меню статуса верификатора на стене «Чата» (10.12.2026).
+
+    `zone` и всё после него — второе табло того же движка: «Линия» СЗоВ с переносом на FreePBX
+    (12.2026). Отдел берёт свои звонки из своей таблицы (cdr/zones.py), сделок и чатов
+    верификаторов у него нет. `extend_totals(day, parts)` — дополнить итоги суток звонками другого
+    источника: в день переноса утро линии ещё в Oktell.
+
+    `live_boards` — {код: живой канал другого табло}: он открывается по адресу этого с `?board=код`.
+    На проде долгие соединения ходят особым маршрутом, и каждый адрес в нём прописан поимённо —
+    новый адрес рвался бы каждые две с половиной минуты."""
+    bp = Blueprint(name, __name__, url_prefix=url_prefix)
     cache = {'ts': 0.0, 'payload': None}
     lock = threading.Lock()
-    label = 'Табло ОП'
+    label = board_label
+    touches_table = zones.TABLES[zone]
+    # Таблица касаний ОП — умолчание слоя запросов; называем её, только когда она другая.
+    touches_from = {} if zone == zones.OP else {'table': touches_table}
+    # Места под живые каналы у каждого табло свои: стены СЗоВ не должны занять места отдела продаж.
+    stream_kind = 'wallboard' if zone == zones.OP else 'wallboard:' + name
+
+    def chat_route(*args, **kwargs):
+        """Ручки «Чата» верификаторов — только у табло ОП."""
+        return bp.route(*args, **kwargs) if with_chat else (lambda fn: fn)
+
+    def own_calls(calls):
+        return [call for call in calls or [] if zones.zone_of_live(call) == zone]
     from pbx import realtime as pbx_realtime
     hub = live_hub or pbx_realtime.hub
     live_schema = {'ok': False}
@@ -489,6 +514,9 @@ def build_op_wallboard_blueprint(*, db, require_api_key, build_cors_preflight_re
     announce_cache = {'ts': 0.0, 'day': None, 'value': {}}
 
     def _announcement_seconds(cursor, day, now_ts):
+        if zone != zones.OP:
+            # Длина приветствия нужна суткам без журнала очередей станции, а у СЗоВ он с первого звонка.
+            return {}
         if announce_cache['day'] == day and now_ts - announce_cache['ts'] < 3600:
             return announce_cache['value']
         try:
@@ -518,7 +546,7 @@ def build_op_wallboard_blueprint(*, db, require_api_key, build_cors_preflight_re
         События телефонов снимок читает сам (ему нужно окно шире) и передаёт сюда."""
         ext_by_operator = {p['id']: str(p['sip_number']) for p in people
                            if p.get('id') is not None and p.get('sip_number')}
-        touches = queries.day_touches_compact(cursor, day)
+        touches = queries.day_touches_compact(cursor, day, **touches_from)
         if phone_events is None:
             phone_events = _phone_events(cursor, people, day)
         touches = snapshot_mod.attach_queue_entry(touches, announce_seconds)
@@ -544,7 +572,7 @@ def build_op_wallboard_blueprint(*, db, require_api_key, build_cors_preflight_re
         with db._get_cursor() as cursor:
             try:
                 announce_seconds = snapshot_mod.announcement_seconds_from_deltas(
-                    load_announcement_deltas(cursor, day))
+                    load_announcement_deltas(cursor, day)) if zone == zones.OP else {}
             except Exception:  # noqa: BLE001
                 log.exception('%s: длины автоинформаторов за %s не посчитались', label, day)
                 announce_seconds = {}
@@ -553,8 +581,9 @@ def build_op_wallboard_blueprint(*, db, require_api_key, build_cors_preflight_re
                 memberships = _memberships(cursor, people, day)
             if group_id is not None:
                 touches = snapshot_mod.touches_of_group(
-                    touches, people, memberships, load_queue_answers(cursor, day), int(group_id))
-        parts = snapshot_mod.aggregate(touches, sl_seconds)
+                    touches, people, memberships, load_queue_answers(cursor, day, **touches_from),
+                    int(group_id))
+        parts = snapshot_mod.aggregate(touches, sl_seconds, skip_short_drops)
         out = {'day': day.isoformat(), 'totals': parts['totals'], 'hourly': parts['hourly']}
         if with_leads:
             block = _lead_past_day(day, snapshot_mod.on_board(people, memberships), memberships)
@@ -571,7 +600,7 @@ def build_op_wallboard_blueprint(*, db, require_api_key, build_cors_preflight_re
         if queue_answers_cache['day'] == day and now_ts - queue_answers_cache['ts'] < 3600:
             return queue_answers_cache['value']
         try:
-            value = load_queue_answers(cursor, day)
+            value = load_queue_answers(cursor, day, **touches_from)
         except Exception:  # noqa: BLE001
             # Без хозяев очередей брошенные до звонка человеку видны только в «Все» —
             # остальное в разрезах по группам верно.
@@ -660,7 +689,7 @@ def build_op_wallboard_blueprint(*, db, require_api_key, build_cors_preflight_re
                         return [], False
                 state = pbx_queries.connector_state(cursor)
                 online = pbx_routes._connector_alive(state) and bool(state.get('ami_connected'))
-                return (pbx_queries.active_calls(cursor) if online else []), online
+                return (own_calls(pbx_queries.active_calls(cursor)) if online else []), online
         except Exception:  # noqa: BLE001
             log.exception('%s: живые звонки станции не прочитались', label)
             return [], False
@@ -728,20 +757,24 @@ def build_op_wallboard_blueprint(*, db, require_api_key, build_cors_preflight_re
             log.exception('%s: статусы iCORE Phone не прочитались', label)
             statuses = {}
         try:
-            lead_speed = _lead_speed(day, now, people, memberships, time.time())
+            lead_speed = _lead_speed(day, now, people, memberships, time.time()) if with_leads else None
         except Exception:  # noqa: BLE001
             log.exception('%s: принятие лида в работу не посчиталось', label)
             lead_speed = None
         live_calls, live_online = (live_loader or _live_calls)()
         station_queues = _station_queues(people, time.time())
-        return snapshot_mod.assemble(
+        payload = snapshot_mod.assemble(
             day=day, touches=touches, people=people, live_statuses=statuses,
             status_entry=status_entry, resolve_name=_resolve_name(),
             bridge_state=bridge_state, now=now, sl_seconds=sl_seconds,
             ar_min_percent=ar_min_percent, ar_max_percent=ar_max_percent,
             announce_seconds=announce_seconds, memberships=memberships,
             queue_owners=queue_owners, phone_events=phone_events, lead_speed=lead_speed,
-            live_calls=live_calls, live_online=live_online, station_queues=station_queues)
+            live_calls=live_calls, live_online=live_online, station_queues=station_queues,
+            skip_short_drops=skip_short_drops)
+        if extend_totals is not None:
+            payload = extend_totals(day, payload)
+        return payload
 
     def _snapshot():
         """Снимок из общего кэша — один на всех зрителей и на отбивку. Бросает, если
@@ -750,8 +783,8 @@ def build_op_wallboard_blueprint(*, db, require_api_key, build_cors_preflight_re
             cache=cache, lock=lock, fetch=_fetch, source='мост «Касаний»',
             ttl=ttl_seconds, stale_max=stale_max_seconds, retry_after=retry_after_seconds,
             lock_wait=lock_wait_seconds, label=label,
-            before=lambda: restore_cache(cache, 'op', stale_max_seconds, label),
-            after=lambda data, at: persist_cache(cache, 'op', persist_interval_seconds,
+            before=lambda: restore_cache(cache, cache_direction, stale_max_seconds, label),
+            after=lambda data, at: persist_cache(cache, cache_direction, persist_interval_seconds,
                                                  data, at, label))
 
     # Отбивка в Telegram берёт снимок отсюда же, чтобы картинка не расходилась с экраном,
@@ -803,7 +836,7 @@ def build_op_wallboard_blueprint(*, db, require_api_key, build_cors_preflight_re
 
     def _make_patch(payload):
         online = hub.connector_view()['online']
-        calls = hub.active_calls() if online else []
+        calls = own_calls(hub.active_calls()) if online else []
         return snapshot_mod.live_patch(payload, calls, online,
                                        datetime.now(_ALMATY).replace(tzinfo=None))
 
@@ -851,12 +884,16 @@ def build_op_wallboard_blueprint(*, db, require_api_key, build_cors_preflight_re
         """SSE: кадр `live` сразу и при каждом изменении, `refresh` — пора перечитать снимок."""
         if request.method == 'OPTIONS':
             return build_cors_preflight_response()
+        other = (live_boards or {}).get(str(request.args.get('board') or ''))
+        return other() if other is not None else live_view()
+
+    def live_view():
         _, refusal = guard()
         if refusal is not None:
             return refusal
         if listen_connect is None:
             return jsonify({"error": "Живой канал выключен на сервере", "code": "OP_LIVE_OFF"}), 503
-        if not hub.acquire('wallboard', live_stream_limit):
+        if not hub.acquire(stream_kind, live_stream_limit):
             response = jsonify({"status": "busy"})
             response.headers['Retry-After'] = '120'
             return response, 503
@@ -865,7 +902,7 @@ def build_op_wallboard_blueprint(*, db, require_api_key, build_cors_preflight_re
             pbx_realtime.wait_ready(hub, timeout=5.0)
             _snapshot()
         except Exception as exc:  # noqa: BLE001
-            hub.release('wallboard')
+            hub.release(stream_kind)
             log.warning('%s: живой канал не открылся: %s', label, exc)
             return jsonify({"error": str(exc)[:200]}), 503
 
@@ -925,8 +962,10 @@ def build_op_wallboard_blueprint(*, db, require_api_key, build_cors_preflight_re
         response = Response(generate(), mimetype='text/event-stream')
         response.headers['Cache-Control'] = 'no-cache'
         response.headers['X-Accel-Buffering'] = 'no'
-        response.call_on_close(lambda: hub.release('wallboard'))
+        response.call_on_close(lambda: hub.release(stream_kind))
         return response
+
+    bp.live_view = live_view
 
     @bp.route('/journal', methods=['GET', 'OPTIONS'])
     @require_api_key
@@ -947,7 +986,7 @@ def build_op_wallboard_blueprint(*, db, require_api_key, build_cors_preflight_re
             operator_id = int(str(request.args.get('operator_id') or '').strip())
         except ValueError:
             return jsonify({"error": "Не указан сотрудник"}), 400
-        chat_board = request.args.get('direction') == 'chat'
+        chat_board = with_chat and request.args.get('direction') == 'chat'
         try:
             payload = _chat_snapshot() if chat_board else _snapshot()
         except Exception as exc:  # noqa: BLE001
@@ -1257,7 +1296,7 @@ def build_op_wallboard_blueprint(*, db, require_api_key, build_cors_preflight_re
             log.exception('%s: статусы, поставленные в iCORE, не наложились на снимок', chat_label)
             return payload
 
-    @bp.route('/chat_snapshot', methods=['GET', 'OPTIONS'])
+    @chat_route('/chat_snapshot', methods=['GET', 'OPTIONS'])
     @require_api_key
     def api_chat_snapshot():
         if request.method == 'OPTIONS':
@@ -1279,7 +1318,7 @@ def build_op_wallboard_blueprint(*, db, require_api_key, build_cors_preflight_re
                 payload = dict(payload, status_control=control)
         return jsonify(payload)
 
-    @bp.route('/chat_status', methods=['POST', 'OPTIONS'])
+    @chat_route('/chat_status', methods=['POST', 'OPTIONS'])
     @require_api_key
     def api_chat_status():
         """Стена «Чат»: поставить верификатору статус — он уходит в Syntony.
@@ -1324,7 +1363,7 @@ def build_op_wallboard_blueprint(*, db, require_api_key, build_cors_preflight_re
             'problem': status_push.problem(row, outcome, whose='учётку этого верификатора'),
         })
 
-    @bp.route('/chat_export', methods=['GET', 'OPTIONS'])
+    @chat_route('/chat_export', methods=['GET', 'OPTIONS'])
     @require_api_key
     def api_chat_export():
         """Показатели чатов за период файлом .xlsx. Считает тот же расчёт, что экран, прямо из

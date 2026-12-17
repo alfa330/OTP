@@ -22,7 +22,7 @@ from datetime import datetime, timedelta, timezone
 
 from psycopg2.extras import Json, execute_values
 
-from cdr import queries as cdr_queries, pbx_calls, touches as touches_mod
+from cdr import queries as cdr_queries, pbx_calls, touches as touches_mod, zones
 
 from .schema import (COMMAND_TTL_SECONDS, PBX_CALLS_RETENTION_DAYS, PBX_COMMANDS_RETENTION_DAYS,
                      PBX_QUEUE_LOG_RETENTION_DAYS)
@@ -619,10 +619,14 @@ def icore_statuses(cursor, now=None):
 
     Только события самого телефона (client_event_id), только сотрудники отделов на локальной АТС
     (провайдер asterisk): у Binotel очередей станции нет. Один номер у двоих (номер передали, а
-    прежний ещё числится) — берётся самое свежее событие. Время событий — местное без пояса."""
+    прежний ещё числится) — берётся самое свежее событие. Время событий — местное без пояса.
+
+    У СЗоВ — только номера его диапазона (cdr/zones.py): логин Oktell, оставшийся в карточке, на
+    станции — номер продавца, и чужой «перерыв» поставил бы на паузу его."""
     now = now or now_almaty().replace(tzinfo=None)
     cursor.execute("""
-        SELECT DISTINCT ON (e.operator_id) u.sip_number, LOWER(e.status_key), e.event_at
+        SELECT DISTINCT ON (e.operator_id) u.sip_number, LOWER(e.status_key), e.event_at,
+               (SELECT LOWER(TRIM(d.code)) FROM departments d WHERE d.id = u.department_id)
           FROM operator_status_events e
           JOIN users u ON u.id = e.operator_id
          WHERE e.event_at >= %s AND e.event_at <= %s
@@ -633,9 +637,11 @@ def icore_statuses(cursor, now=None):
          ORDER BY e.operator_id, e.event_at DESC, e.id DESC
     """, (now - timedelta(hours=ICORE_STATUS_LOOKBACK_HOURS), now + timedelta(minutes=5)))
     out = {}
-    for sip_number, status, event_at in cursor.fetchall():
+    for sip_number, status, event_at, department_code in cursor.fetchall():
         ext = str(sip_number or '').strip()
         if not pbx_calls.EXT_RE.match(ext) or not status or event_at is None:
+            continue
+        if department_code == zones.DEPARTMENT_SZOV and not zones.is_szov_ext(ext):
             continue
         age = max(0, int((now - event_at).total_seconds()))
         if ext not in out or age < out[ext][1]:

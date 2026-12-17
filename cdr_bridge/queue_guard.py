@@ -90,6 +90,14 @@ FOP2) или восстановленный после перезапуска, �
 FreePBX». Предохранители: список старше ALLOW_MAX_AGE или меньше ALLOW_MIN_EXTS номеров — не судим;
 больше ALLOW_MAX_REMOVALS номеров разом — только сообщение (похоже на сбой списка).
 
+Два отдела на станции (2.3.0)
+-----------------------------
+С переносом СЗоВ с Oktell (12.2026) у каждого отдела свои очереди и свои номера. Портал присылает
+рядом со списком ОП списки остальных отделов (`zones`). Вход в FOP2 ставит номер во все очереди,
+которые ему видны, и ошибка прав FOP2 поставила бы продавцов в очереди водителей, а операторов
+СЗоВ — в очереди ОП. Номер из списка ДРУГОГО отдела опознан наверняка — это не сбой списка, поэтому
+предел «не больше десяти разом» на него не действует: после перечитки FOP2 таких бывает полсотни.
+
 Модуль чистый: ни сети, ни базы. Станцию спрашивает коннектор (cdr_bridge/pbx_connector.py).
 """
 
@@ -613,32 +621,59 @@ class NoAnswerWatch:
 
 # ── входящие очереди — только разрешённым ───────────────────────────────────
 
+def _allow_rule(raw):
+    return {
+        'exts': {str(e).strip() for e in (raw.get('exts') or []) if pbx_calls.EXT_RE.match(str(e or '').strip())},
+        'queues': {str(q).strip() for q in (raw.get('queues') or []) if _QUEUE_NAME_RE.match(str(q or '').strip())},
+    }
+
+
 def normalize_queue_allow(raw, received_at, now):
     """Список от портала → {'exts': номера, 'queues': входящие очереди ОП} или None (нет, старый,
-    подозрительно мал — не судим)."""
+    подозрительно мал — не судим). С 2.3.0 рядом бывает 'zones' — [{'name', 'exts', 'queues'}]
+    остальных отделов станции; отдел без имени или без очередей пропускается."""
     if not isinstance(raw, dict) or received_at is None or now - received_at > ALLOW_MAX_AGE:
         return None
-    exts = {str(e).strip() for e in (raw.get('exts') or []) if pbx_calls.EXT_RE.match(str(e or '').strip())}
-    queues = {str(q).strip() for q in (raw.get('queues') or []) if _QUEUE_NAME_RE.match(str(q or '').strip())}
-    if len(exts) < ALLOW_MIN_EXTS or not queues:
+    allow = _allow_rule(raw)
+    if len(allow['exts']) < ALLOW_MIN_EXTS or not allow['queues']:
         return None
-    return {'exts': exts, 'queues': queues}
+    zones = [dict(_allow_rule(item), name=str(item.get('name') or '').strip()[:24])
+             for item in raw.get('zones') or [] if isinstance(item, dict)]
+    zones = [zone for zone in zones if zone['name'] and zone['queues']]
+    if zones:
+        allow['zones'] = zones
+    return allow
 
 
 def unallowed(members, allow, queue_names=()):
-    """Участники входящих очередей ОП с номером не из списка разрешённых. Только вида «агент FreePBX
+    """Участники входящих очередей отдела с номером не из его списка. Только вида «агент FreePBX
     / телефон с номером станции» (removable): внешние номера и чужие схемы сторож не судит; в
-    разговоре — не сейчас."""
+    разговоре — не сейчас. Номер из списка другого отдела получает foreign — {'queue_of', 'ext_of'}.
+    У отдела с подозрительно коротким списком судим только таких: его людей мы ещё не знаем."""
     if not allow:
         return []
+    rules = [dict(allow, name='ОП')] + list(allow.get('zones') or [])
     out = []
     for member in members:
-        if member['queue'] not in allow['queues'] or member.get('in_call'):
+        if member.get('in_call') or not removable(member, queue_names):
             continue
-        if not removable(member, queue_names) or member['ext'] in allow['exts']:
+        rule = next((item for item in rules if member['queue'] in item['queues']), None)
+        if rule is None or member['ext'] in rule['exts']:
             continue
-        out.append(member)
+        other = next((item for item in rules if item is not rule and member['ext'] in item['exts']), None)
+        if other is not None:
+            out.append(dict(member, foreign={'queue_of': rule['name'], 'ext_of': other['name']}))
+        elif len(rule['exts']) >= ALLOW_MIN_EXTS:
+            out.append(member)
     return out
+
+
+def unallowed_reason(member):
+    """Почему номеру в этой очереди не место — словами для журнала «Очереди»."""
+    foreign = member.get('foreign')
+    if foreign:
+        return 'это номер отдела «%s», в очередях «%s» он не принимает' % (foreign['ext_of'], foreign['queue_of'])
+    return 'номера нет среди тех, кому iCORE разрешает входящие очереди (вход в FOP2 в «Настройках SIP»)'
 
 
 class AllowWatch:
@@ -656,11 +691,15 @@ class AllowWatch:
         for key in keys:
             self.streak[key] = self.streak.get(key, 0) + 1
         confirmed = [m for m in found if self.streak[(m['queue'], m['interface'])] >= self.confirm_runs]
-        numbers = sorted({m['ext'] for m in confirmed})
+        # Номер другого отдела опознан его списком — предел массовой уборки не про него.
+        known = [m for m in confirmed if m.get('foreign')]
+        unknown = [m for m in confirmed if not m.get('foreign')]
+        numbers = sorted({m['ext'] for m in unknown})
         if len(numbers) > self.max_removals:
-            self.streak = {}
-            return {'remove': [], 'blocked': 'в входящих очередях %d номеров не из списка iCORE (%s…) — похоже на '
-                                             'сбой списка, ничего не трогаю' % (len(numbers), ', '.join(numbers[:10]))}
+            for member in unknown:
+                self.forget(member)
+            return {'remove': known, 'blocked': 'в входящих очередях %d номеров не из списка iCORE (%s…) — похоже на '
+                                                'сбой списка, ничего не трогаю' % (len(numbers), ', '.join(numbers[:10]))}
         return {'remove': confirmed, 'blocked': ''}
 
     def forget(self, member):

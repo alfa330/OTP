@@ -33,8 +33,13 @@ STATUS_GROUP_BY_MODEL = {
     'op_osnova': 'osnova',
     'op_yandex_reg': 'yar',
     'op_potok': 'potok',
+    # Линия СЗоВ на FreePBX (перенос с Oktell, 12.2026). Без группы телефон стартует в «Исходе», а в
+    # нём входящие не идут: смена началась бы с молчащих телефонов у всей линии.
+    'operator': 'szov',
 }
-STATUS_GROUP_LABELS = {'osnova': 'Основа', 'yar': 'ЯР', 'potok': 'Поток'}
+STATUS_GROUP_LABELS = {'osnova': 'Основа', 'yar': 'ЯР', 'potok': 'Поток', 'szov': 'Линия СЗоВ'}
+# Экран правила простоя — отдела продаж: чужая группа была бы в его фильтре пустой строкой.
+SALES_STATUS_GROUPS = ('osnova', 'yar', 'potok')
 # Статусы по группам получают только те, кто сидит на телефоне. СВ, тренер или
 # админ с SIP-номером остаются на прежнем наборе.
 STATUS_GROUP_ROLES = frozenset({'operator', 'trainee'})
@@ -52,6 +57,7 @@ STATUS_PROFILES = {
     'yar': {'statuses': ('outbound', 'break', 'tech_break', 'training'), 'start': 'outbound'},
     'potok': {'statuses': ('outbound', 'autodial', 'break', 'tech_break', 'training'),
               'start': 'outbound'},
+    'szov': {'statuses': ('active', 'break', 'tech_break', 'training'), 'start': 'active'},
 }
 
 # Автоофлайн считается только в «Исходе». У «Основы» «Исхода» нет, поэтому
@@ -88,7 +94,7 @@ def normalize_key(value) -> str:
 
 
 def status_group_for(role, group_model, direction_model):
-    """Группа статусов ('osnova' | 'yar' | 'potok') или None — прежний набор.
+    """Группа статусов ('osnova' | 'yar' | 'potok' | 'szov') или None — прежний набор.
 
     Действующее на дату членство в группе решает всегда, даже если это группа
     не ОП (тогда None): направление — только когда членства нет вовсе.

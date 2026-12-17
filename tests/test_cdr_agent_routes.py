@@ -100,9 +100,9 @@ class _Recorder:
         self.cleaned = True
         return 0
 
-    def replace_day_touches(self, cursor, day, touches):
+    def store_day(self, cursor, day, touches):
         self.days_stored.append((day, touches))
-        return len(touches)
+        return {'op': len(touches), 'szov': 0}
 
     def mark_day_done(self, cursor, day, rows_fetched, touches, complete):
         self.days_done.append({'day': day, 'rows': rows_fetched,

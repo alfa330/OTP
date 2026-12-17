@@ -914,8 +914,8 @@ class BillingExportLabelsTests(unittest.TestCase):
     def test_line_workbook_keeps_its_title_and_source(self):
         _cells, workbook = self._cells(self.ns['_oktell_billing_export_workbook']('park', self.params, self.report, 20))
         sheet = workbook['Итого за период']
-        self.assertEqual(sheet['A1'].value, 'Биллинг Oktell — Таксопарки')
-        self.assertTrue(sheet['A4'].value.startswith('Источник: Oktell (входящие звонки), сформировано '))
+        self.assertEqual(sheet['A1'].value, 'Биллинг — Таксопарки')
+        self.assertTrue(sheet['A4'].value.startswith('Источник: FreePBX и Oktell (входящие звонки), сформировано '))
 
     def test_osnova_workbook_names_its_own_source(self):
         output = self.ns['_oktell_billing_export_workbook'](
