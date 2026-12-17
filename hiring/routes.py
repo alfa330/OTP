@@ -42,6 +42,8 @@ Blueprint собирается фабрикой и получает зависи
     …/people, /sources, /vacancies, /reasons, /plans, /integrations — настройки; у источника — цвет (каналы слиты
                                              с источниками 20.11.2026, своих ручек у каналов больше нет)
     PUT    /integrations/hh/settings         вакансии hh.kz: какие отслеживать и с какой вакансией iCORE
+    POST   /integrations/hh/vacancies/<вакансия hh>/previous|clear   перенести отклики, пришедшие до включения / убрать из
+                                             «Откликов» нетронутые карточки выключенной вакансии
     GET    /hh/base                          вкладка «База hh»: вакансии кабинета с поиском по базе резюме, мост
     GET    /hh/base/<вакансия hh>/resumes    найденные резюме вакансии по баллу ИИ (view=new|screened|taken|rejected)
     GET    /hh/base/resume/<id>[?refresh=1]  резюме целиком; refresh — мост перечитывает его на hh (рекрутер открыл)
@@ -1346,8 +1348,9 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
                 # Мост hh.kz: кто вошёл в кабинет, какие вакансии видит, с какого момента переносит, когда был на связи.
                 # Вакансия hh, закреплённая за нелинейной вакансией, подписана ею — связь с вакансией iCORE у неё не
                 # выбирается (её отклики идут в нелинейную вакансию).
+                # У каждой вакансии — сколько её карточек в «Откликах» можно убрать: у выключенной на это есть кнопка.
                 row['hh'] = _json(hh.view(queries.get_integration(cursor, 'hh'), rules.now_almaty(),
-                                          nl_links=service.nonlinear.hh_links(cursor)))
+                                          nl_links=service.nonlinear.hh_links(cursor), pool=queries.hh_pool_counts(cursor)))
         return rows
 
     @hiring_route('/integrations')
@@ -1381,14 +1384,30 @@ def build_hiring_blueprint(*, db, require_api_key, build_cors_preflight_response
 
     @hiring_route('/integrations/hh/settings', methods=('PUT',))
     def hiring_hh_settings(ctx):
-        """Вакансии hh.kz: какие отслеживать и с какой вакансией iCORE (владелец 23.11.2026: новые вакансии hh идут сами;
-        «Добавь в настройки возможность выбрать какие вакансии отслеживать»). Включённая после выключения — с этой
-        минуты. Тело: {"vacancies": {"<id вакансии hh>": {"on": bool, "vacancy_id": id}}}."""
+        """Вакансии hh.kz: какие отслеживать и с какой вакансией iCORE (владелец 23.11.2026: «Добавь в настройки
+        возможность выбрать какие вакансии отслеживать»; 17.12.2026: новые — «только после включения и выбора вакансии»).
+        Пошла — с этой минуты. Тело: {"vacancies": {"<id вакансии hh>": {"on": bool, "vacancy_id": id}}}."""
         _manage_only(ctx)
         service.hh_settings(_body().get('vacancies'))
         with db._get_cursor() as cursor:
             rows = _integrations_payload(cursor)
         return jsonify({'items': rows})
+
+    @hiring_route('/integrations/hh/vacancies/<vacancy_key>/previous', methods=('POST',))
+    def hiring_hh_previous(vacancy_key, ctx):
+        """Перенести отклики включённой вакансии, пришедшие на hh до включения."""
+        service.hh_previous(ctx, vacancy_key)
+        with db._get_cursor() as cursor:
+            rows = _integrations_payload(cursor)
+        return jsonify({'items': rows})
+
+    @hiring_route('/integrations/hh/vacancies/<vacancy_key>/clear', methods=('POST',))
+    def hiring_hh_clear(vacancy_key, ctx):
+        """Убрать из «Откликов» нетронутые карточки выключенной вакансии hh. Ответ — сколько убрано и оставлено."""
+        result = service.hh_clear_pool(ctx, vacancy_key)
+        with db._get_cursor() as cursor:
+            rows = _integrations_payload(cursor)
+        return jsonify(dict(result, items=rows))
 
     # ─── Поиск по базе резюме hh.kz (владелец 25.11.2026, hiring/hh_base.py) ──
 

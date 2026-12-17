@@ -630,7 +630,8 @@ class HiringService:
         в воронку найма»): вход в кабинет, вакансии и новые отклики. Отклик принимается, как отклики всех площадок, через
         _intake_one: карточка в «Отклики» пула с источником HeadHunter, телефон открытой карточки — повторный отклик. Тема
         hh принимается один раз (hiring_hh_topics). В ответ — исход по каждой теме и настройки: с какого момента отклики
-        нужны и какие вакансии выключены."""
+        нужны, какие вакансии нужны (владелец 17.12.2026: новые — только после включения и выбора вакансии iCORE) и какие
+        выключены."""
         payload = payload if isinstance(payload, dict) else {}
         session, detail = hh.clean_session(payload)
         raw_items = payload.get('items') if isinstance(payload.get('items'), list) else []
@@ -650,6 +651,11 @@ class HiringService:
             icore_vacancies = queries.hh_vacancy_ids(cursor)
             # Вакансии hh, закреплённые за нелинейными вакансиями: их отклики идут туда, а не в общий пул.
             nl_links = self.nonlinear.hh_links(cursor)
+            # «Перенести прежние»: мост сообщил, что дочитал, — «переносим» в «Интеграциях» становится «перенесены».
+            brought = hh.previous_done(settings, payload.get('backfilled'))
+            if brought is not None:
+                queries.hh_save_settings(cursor, now, brought)
+                settings = dict(settings, vacancies=brought)
             for raw in raw_items:
                 item = hh.clean_item(raw)
                 if item is None:
@@ -694,25 +700,31 @@ class HiringService:
         taken = {key: value for key, value in counts.items() if key != 'known'}
         if taken:
             log.info('Воронка найма: мост hh принёс откликов %s', taken)
+        seen_ids = [item.get('id') for item in report['vacancies'] if isinstance(item, dict)]
+        # Чьи прежние отклики мосту дочитать: у «Нелинейных вакансий» — со дня открытия, у остальных — по «Перенести прежние».
+        backfill = dict(hh.backfill(settings), **self.nonlinear.backfill(nl_links))
         return {'results': results,
                 'settings': {'since': since.replace(tzinfo=rules.ALMATY).isoformat(timespec='seconds'),
-                             'off': hh.off_ids(settings),
+                             # Только их мост hh/1.12.0 и читает: новая вакансия, пока её не включили, остаётся нетронутой и
+                             # на hh (отклики не становятся «Просмотрен»). Прежний мост ключ не знает — ему список off.
+                             'on': hh.tracked_ids(settings, nl_links),
+                             'off': hh.off_ids(settings, seen_ids, nl_links),
                              # Вакансии, чьи автоотклики не переносятся: мост hh/1.9.0 не открывает их резюме. С
                              # 11.12.2026 не переносятся по умолчанию — в списке и вакансии кабинета, которых руководитель
                              # ещё не трогал (владелец: «у новых вакансий были отключены автоотклики дефолтно»).
-                             'auto_off': hh.auto_off_ids(settings, [item.get('id') for item in report['vacancies']
-                                                                    if isinstance(item, dict)]),
+                             'auto_off': hh.auto_off_ids(settings, seen_ids),
                              # Где автоотклики переносятся — только здесь: мост hh/1.11.0 у остальных, и у новой вакансии
                              # с первого же взгляда, резюме автоотклика не открывает. Прежний мост ключ не читает.
                              'auto_on': hh.auto_on_ids(settings),
                              'since_by_vacancy': {key: moment.replace(tzinfo=rules.ALMATY).isoformat(timespec='seconds')
                                                   for key, moment in hh.since_by_vacancy(settings).items()},
                              'carried': carried,
-                             # Закреплённые за нелинейными вакансиями: с какого момента мосту дочитать их отклики —
-                             # со дня открытия вакансии (владелец 07.12.2026: «И прежние, со дня открытия»). Мост
-                             # hh/1.10.0 проходит их рабочие папки один раз на момент; прежний мост ключ не читает.
+                             # С какого момента мосту дочитать прежние отклики: закреплённых за нелинейными вакансиями —
+                             # со дня открытия вакансии (владелец 07.12.2026: «И прежние, со дня открытия»), включённых —
+                             # по кнопке «Перенести прежние». Мост hh/1.10.0 проходит их рабочие папки один раз на момент;
+                             # прежний мост ключ не читает.
                              'backfill': {key: moment.replace(tzinfo=rules.ALMATY).isoformat(timespec='seconds')
-                                          for key, moment in self.nonlinear.backfill(nl_links).items()}},
+                                          for key, moment in backfill.items()}},
                 'next_poll_sec': next_poll}
 
     def _hh_take(self, cursor, item, settings, since, source, icore_vacancies, now, nl_links=None):
@@ -726,7 +738,8 @@ class HiringService:
             return self._hh_take_nonlinear(cursor, item, rule, linked, now)
         card_id = None
         phone = rules.normalize_phone(item['phone'])
-        if not rule['on']:
+        if not rule['active']:
+            # Вакансию не включили или не выбрали ей вакансию iCORE (владелец 17.12.2026) — карточки нет.
             outcome = 'vacancy_off'
         elif item['responded_at'] < (rule['since'] or since):
             outcome = 'before_since'
@@ -792,7 +805,7 @@ class HiringService:
 
     def hh_settings(self, vacancies_raw):
         """Правка руководителя: какие вакансии hh отслеживать и с какой вакансией iCORE (права проверяет ручка).
-        Включённая после выключения — с этой минуты (hh.merge_vacancy_settings)."""
+        Пошла — с этой минуты (hh.merge_vacancy_settings)."""
         now = self._now()
         with self._cursor() as cursor:
             row = queries.hh_lock_integration(cursor, now)
@@ -803,6 +816,42 @@ class HiringService:
             vacancies = hh.merge_vacancy_settings((row.get('settings') or {}).get('vacancies'), vacancies, now)
             queries.hh_save_settings(cursor, now, vacancies)
         return vacancies
+
+    def hh_previous(self, ctx, hh_vacancy_id):
+        """«Перенести прежние» у включённой вакансии: отклики, которые пришли на hh до включения (не старше
+        hh.PREVIOUS_DAYS дней), мост дочитает при следующем опросе."""
+        if not access.can_manage(ctx):
+            raise _forbidden('Интеграции ведёт руководитель рекрутинга')
+        key = self._hh_vacancy_key(hh_vacancy_id)
+        now = self._now()
+        with self._cursor() as cursor:
+            row = queries.hh_lock_integration(cursor, now)
+            vacancies = hh.ask_previous(row.get('settings') or {}, key, now)
+            if vacancies is None:
+                raise HiringError('HIRING_HH_NO_PREVIOUS', 'Прежние отклики этой вакансии уже переносятся, или она выключена — '
+                                                           'обновите страницу', 409)
+            queries.hh_save_settings(cursor, now, vacancies)
+        return vacancies
+
+    def hh_clear_pool(self, ctx, hh_vacancy_id):
+        """«Убрать» у выключенной вакансии hh: карточки её откликов, которые лежат в «Откликах» и никому не понадобились,
+        удаляются (владелец 17.12.2026: «то что по водителю и маркетинг менеджеру упало в воронку надо убрать»).
+        Остаются те, кто откликался ещё куда-то или с кем уже работали (queries.hh_cards_in_use). Удалённое лежит в
+        резерве. Вакансия ещё идёт — отказ: её отклики вернулись бы новыми карточками. → {'removed', 'kept'}."""
+        if not access.can_manage(ctx):
+            raise _forbidden('Интеграции ведёт руководитель рекрутинга')
+        key = self._hh_vacancy_key(hh_vacancy_id)
+        now = self._now()
+        with self._cursor() as cursor:
+            row = queries.hh_lock_integration(cursor, now)
+            if key in hh.tracked_ids(row.get('settings') or {}, self.nonlinear.hh_links(cursor)):
+                raise HiringError('HIRING_HH_STILL_ON', 'Сначала выключите вакансию — иначе её отклики придут снова', 409)
+            found = queries.hh_pool_lock(cursor, key)
+            used = queries.hh_cards_in_use(cursor, found, key)
+            removed = queries.hh_purge_cards(cursor, [card_id for card_id in found if card_id not in used],
+                                             'hh %s: убрано из «Откликов» — %s (id %s)' % (key, ctx['name'], ctx['user_id']))
+        log.info('Воронка найма: вакансия hh %s — из «Откликов» убрано карточек %d, оставлено %d', key, removed, len(used))
+        return {'removed': removed, 'kept': len(used)}
 
     # ─── Поиск по базе резюме hh.kz (hiring/hh_base.py, hh_ai.py) ────────────
 

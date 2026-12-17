@@ -326,6 +326,11 @@ def test_hh_link_counts_previous_and_brings_them_only_after_confirmation(nlw):
     assert (backlog['state'], backlog['count']) == ('ready', 3)
 
     # До подтверждения: мосту не говорим дочитать; пришедший до закрепления (страховка) не принимается, новый — да.
+    # SMM-менеджера включили для общего пула: сама новая вакансия hh не идёт никуда (владелец 17.12.2026).
+    with nlw['db']._get_cursor() as cur:
+        stored = queries.get_integration(cur, 'hh')['settings']['vacancies']
+        icore = queries.create_vacancy(cur, 'SMM', 367, False, SUPER, NOW)
+        queries.hh_save_settings(cur, NOW, dict(stored, **{HH_SMM: {'on': True, 'vacancy_id': icore}}))
     reply = service.hh_agent_push(hh_payload(
         hh_item(9001, '+7 (701) 111-22-33', at='2026-12-07T10:30:00+03:00'),        # после закрепления — в вакансию
         hh_item(9002, '+7 (701) 111-22-55', at='2026-12-01T10:00:00+03:00'),        # до закрепления — без подтверждения нет
@@ -333,6 +338,7 @@ def test_hh_link_counts_previous_and_brings_them_only_after_confirmation(nlw):
     ))
     assert [row['outcome'] for row in reply['results']] == ['nl_created', 'before_since', 'created']
     assert reply['settings']['backfill'] == {} and HH_LAWYER not in reply['settings']['off']
+    assert reply['settings']['on'] == [HH_LAWYER, HH_SMM]          # закреплённая нужна мосту и без вакансии iCORE
 
     # «Перенести» — мосту дочитать с того момента, с которого считали.
     backlog = svc.backlog_action(hr, vacancy['id'], 'import')['vacancy']['hh_backlog']
@@ -379,6 +385,22 @@ def test_hh_link_counts_previous_and_brings_them_only_after_confirmation(nlw):
         assert nl_queries.hh_links(cur) == {}
     assert rule == {'on': False}
     assert service.hh_agent_push(hh_payload())['settings']['backfill'] == {}
+
+
+def test_hh_link_of_a_new_vacancy_starts_now(nlw):
+    """Вакансия hh, которую в «Интеграциях» ещё не трогали, сама не включена (владелец 17.12.2026): закрепили — мост читает
+    её с этой минуты, прежние отклики ждут «Перенести», а в общий пул не падает ничего."""
+    svc, service = nlw['nl'], nlw['service']
+    hr = ctx(nlw, HR_HEAD)
+    reply = service.hh_agent_push(hh_payload(hh_item(9301, '+7 (701) 111-33-01', vacancy=HH_SMM)))
+    assert [row['outcome'] for row in reply['results']] == ['vacancy_off'] and HH_SMM not in reply['settings']['on']
+    svc.create(hr, vacancy_body(title='SMM', hh_vacancy_id=HH_SMM))
+    with nlw['db']._get_cursor() as cur:
+        rule = queries.get_integration(cur, 'hh')['settings']['vacancies'][HH_SMM]
+    assert rule == {'on': True, 'since': NOW.isoformat(timespec='seconds')}
+    reply = service.hh_agent_push(hh_payload(hh_item(9302, '+7 (701) 111-33-02', vacancy=HH_SMM, at='2026-12-07T10:30:00+03:00')))
+    assert [row['outcome'] for row in reply['results']] == ['nl_created'] and HH_SMM in reply['settings']['on']
+    assert reply['settings']['since_by_vacancy'][HH_SMM] == '2026-12-07T12:00:00+05:00'
 
 
 def test_hh_backlog_skip_and_failed_count_recount(nlw):

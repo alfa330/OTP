@@ -1231,6 +1231,9 @@ def test_hh_bridge_is_signed_and_vacancies_are_lead_only(client, monkeypatch):
                           'first_name': 'Алия', 'phone': '+7 (705) 555-90-01', 'city': 'Алматы', 'resume_hash': 'b' * 38,
                           'resume': {'title': 'Оператор', 'employment': ['full']}, 'letter': 'Хочу у вас работать'}]}
     body = _json_mod.dumps(payload).encode('utf-8')
+    with client.world['db']._get_cursor() as cur:          # оператора включили и связали с вакансией iCORE заранее
+        queries.hh_save_settings(cur, rules.now_almaty(), {'139079696': {'on': True, 'vacancy_id': client.world['vacancy_id']},
+                                                           '139508734': {'on': False}})
     assert client.post(push, json=payload).status_code == 401
     tampered = signer.headers('POST', push, body)
     assert client.post(push, data=body.replace(b'9001', b'9002'), content_type='application/json',
@@ -1248,7 +1251,9 @@ def test_hh_bridge_is_signed_and_vacancies_are_lead_only(client, monkeypatch):
     assert hh_row['hh']['account']['employer'] == 'Ресурс Плюс KZ' and hh_row['hh']['since'] == '2026-11-23T12:08'
     # Автоотклики у новых вакансий по умолчанию не переносятся (владелец 11.12.2026).
     assert [(v['id'], v['on'], v['vacancy_id'], v['auto_responses']) for v in hh_row['hh']['vacancies']] == [
-        ('139079696', True, None, False), ('139508734', False, None, False)]
+        ('139079696', True, client.world['vacancy_id'], False), ('139508734', False, None, False)]
+    assert [(v['active'], v['pool'], v['previous']) for v in hh_row['hh']['vacancies']] == [(True, 1, None), (False, 0, None)]
+    assert hh_row['hh']['previous_days'] == 14
     assert client.post('/api/hiring/integrations/hh/run', headers=lead).status_code == 404
     # Карточка отклика несёт резюме и письмо (вкладка «Резюме»; владелец 23.11.2026) — тому, кому карточка видна.
     with client.world['db']._get_cursor() as cur:
@@ -1271,6 +1276,27 @@ def test_hh_bridge_is_signed_and_vacancies_are_lead_only(client, monkeypatch):
     assert [(v['id'], v['on'], v['vacancy_id'], v['auto_responses']) for v in hh_row['hh']['vacancies']] == [
         ('139079696', True, vacancy_id, True), ('139508734', False, None, False)]
     assert hh_row['settings']['vacancies']['139079696'] == {'on': True, 'vacancy_id': vacancy_id, 'auto_responses': True}
+
+    # «Перенести прежние» и «Убрать» (17.12.2026) — руководителю; ответ — те же «Интеграции», у «Убрать» ещё и счёт.
+    base = '/api/hiring/integrations/hh/vacancies/139079696/'
+    for action in ('previous', 'clear'):
+        assert client.post(base + action, headers=recruiter).status_code == 403, action
+        assert client.post('/api/hiring/integrations/hh/vacancies/abc/' + action, headers=lead).status_code == 404
+    refused = client.post(base + 'clear', headers=lead)
+    assert refused.status_code == 409 and refused.get_json()['code'] == 'HIRING_HH_STILL_ON'
+    assert client.post(base + 'previous', headers=lead).get_json()['code'] == 'HIRING_HH_NO_PREVIOUS'     # идёт с общей отсечки
+    turn = lambda on: client.put('/api/hiring/integrations/hh/settings', headers=lead, json={  # noqa: E731
+        'vacancies': {'139079696': {'on': on, 'vacancy_id': vacancy_id}, '139508734': {'on': False}}})
+    assert turn(False).status_code == 200
+    cleared = client.post(base + 'clear', headers=lead).get_json()
+    assert (cleared['removed'], cleared['kept']) == (1, 0)
+    row = next(item for item in cleared['items'] if item['code'] == 'hh')['hh']['vacancies'][0]
+    assert (row['id'], row['active'], row['pool']) == ('139079696', False, 0)
+    assert client.get('/api/hiring/cards/%s' % card_id, headers=lead).status_code == 404
+    assert turn(True).status_code == 200
+    asked = client.post(base + 'previous', headers=lead).get_json()
+    row = next(item for item in asked['items'] if item['code'] == 'hh')['hh']['vacancies'][0]
+    assert (row['active'], row['previous']) == (True, 'asked')
 
 
 def test_chats_live_stream(client, monkeypatch):

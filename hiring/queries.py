@@ -1418,6 +1418,79 @@ def hh_vacancy_ids(cursor):
     return {int(row[0]) for row in cursor.fetchall()}
 
 
+# Карточки откликов hh, которые лежат в «Откликах»: завёл их отклик этой вакансии (исход темы created), никто не взял.
+_HH_POOL_CARDS = """
+      FROM hiring_cards c
+      JOIN hiring_hh_topics t ON t.card_id = c.id AND t.outcome = 'created'
+     WHERE c.stage = 'responses' AND NOT c.is_closed AND c.recruiter_id IS NULL
+"""
+
+
+def hh_pool_counts(cursor):
+    """{номер вакансии hh: сколько карточек её откликов в «Откликах» можно убрать} — столько и уберёт кнопка у выключенной
+    вакансии: те, что нужны не только ей (hh_cards_in_use), в число не входят."""
+    cursor.execute("SELECT t.hh_vacancy_id, c.id" + _HH_POOL_CARDS)
+    cards = {}
+    for vacancy_id, card_id in cursor.fetchall():
+        cards.setdefault(str(vacancy_id), set()).add(int(card_id))
+    return {key: len(ids - hh_cards_in_use(cursor, ids, key)) for key, ids in cards.items()}
+
+
+def hh_pool_lock(cursor, hh_vacancy_id):
+    """Карточки откликов вакансии hh в «Откликах» — под блокировкой: взять их в работу, пока их убирают, нельзя."""
+    cursor.execute("SELECT c.id" + _HH_POOL_CARDS + " AND t.hh_vacancy_id = %s ORDER BY c.id FOR UPDATE OF c", (int(hh_vacancy_id),))
+    return list(dict.fromkeys(int(row[0]) for row in cursor.fetchall()))
+
+
+def hh_cards_in_use(cursor, card_ids, hh_vacancy_id):
+    """Какие из карточек нужны не только этой вакансии hh: кандидат откликался ещё куда-то (другая вакансия hh, повтор из
+    другого источника), карточку брали в работу, по ней звонили, писали, оставили комментарий, на неё ссылается другая
+    карточка. Такие кнопка «Убрать» не трогает."""
+    ids = _ids(card_ids)
+    if not ids:
+        return set()
+    cursor.execute("""
+        SELECT card_id FROM hiring_hh_topics WHERE card_id = ANY(%(ids)s) AND hh_vacancy_id <> %(vacancy)s
+        UNION SELECT card_id FROM hiring_touches
+               WHERE card_id = ANY(%(ids)s) AND kind <> 'system' AND NOT (kind = 'repeat_response' AND result = 'hh')
+        UNION SELECT card_id FROM hiring_assignments WHERE card_id = ANY(%(ids)s)
+        UNION SELECT card_id FROM hiring_calls WHERE card_id = ANY(%(ids)s)
+        UNION SELECT card_id FROM hiring_wa_chats WHERE card_id = ANY(%(ids)s)
+        UNION SELECT card_id FROM hiring_wa_outbox WHERE card_id = ANY(%(ids)s)
+        UNION SELECT card_id FROM hiring_hh_resumes WHERE card_id = ANY(%(ids)s)
+        UNION SELECT card_id FROM hiring_interviews WHERE card_id = ANY(%(ids)s)
+        UNION SELECT card_id FROM hiring_attendance WHERE card_id = ANY(%(ids)s)
+        UNION SELECT card_id FROM hiring_shifts WHERE card_id = ANY(%(ids)s)
+        UNION SELECT card_id FROM hiring_motivation WHERE card_id = ANY(%(ids)s)
+        UNION SELECT repeat_of_card_id FROM hiring_cards WHERE repeat_of_card_id = ANY(%(ids)s)
+    """, {'ids': ids, 'vacancy': int(hh_vacancy_id)})
+    return {int(row[0]) for row in cursor.fetchall()}
+
+
+# Что уходит вместе с убранной карточкой (по card_id): вход в «Отклики», системные строки ленты и «новый отклик» в колоколе.
+_PURGE_LINKED = ('hiring_card_stages', 'hiring_touches', 'hiring_notifications')
+
+
+def hh_purge_cards(cursor, card_ids, reason):
+    """Удалить карточки откликов hh вместе с их строками; всё удаляемое сперва копируется в hiring_purge_backup. Тема hh
+    остаётся (исход deleted, без резюме и письма): тот же отклик карточку второй раз не заведёт. → сколько удалено."""
+    ids = _ids(card_ids)
+    if not ids:
+        return 0
+    for table, key in [(name, 'card_id') for name in _PURGE_LINKED + ('hiring_hh_topics',)] + [('hiring_cards', 'id')]:
+        cursor.execute("INSERT INTO hiring_purge_backup (table_name, card_id, row_data, reason) "
+                       "SELECT '%s', t.%s, to_jsonb(t), %%s FROM %s t WHERE t.%s = ANY(%%s)" % (table, key, table, key), (reason, ids))
+    cursor.execute("""
+        UPDATE hiring_hh_topics SET outcome = 'deleted', card_id = NULL, vacancy_name = NULL, resume_url = NULL, letter = NULL,
+               resume = NULL, resume_hash = NULL
+         WHERE card_id = ANY(%s)
+    """, (ids,))
+    for table in _PURGE_LINKED:
+        cursor.execute("DELETE FROM %s WHERE card_id = ANY(%%s)" % table, (ids,))
+    cursor.execute("DELETE FROM hiring_cards WHERE id = ANY(%s)", (ids,))
+    return cursor.rowcount
+
+
 # ─── Поиск по базе резюме hh.kz (hiring/hh_base.py) ──────────────────────────
 
 def _jsonish(value):

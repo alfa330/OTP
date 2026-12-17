@@ -21,7 +21,8 @@ import {
     journalRowNote, markLabel, markOf, withMark, JOURNAL_PHONE_MIN_DIGITS, journalPhonesReady, journalRowMatches, journalSearch,
     TRANSFER_STAGES, canTransferRow, journalTransferReady, TRAINEE_STAGES, canRenameRow, traineeRenameReady, JOURNAL_SEARCH_MIN_CHARS, journalElsewhereLine, journalSearchElsewhere,
     ACCOUNT_STATE_LABELS, accountLine, credentialsText,
-    HH_NO_ICORE, hhIcoreOptions, hhIcoreValue, hhSettingsBody, hhVacancyMeta, hhHiddenNote, hhBaseBridgeNotice,
+    cardsCount, hhClearedText, hhIcoreOptions, hhIcoreValue, hhSettingsBody, hhVacancyMeta, hhVacancyState, hhWithChange,
+    hhHiddenNote, hhBaseBridgeNotice,
     hhMoney, hhPeriod, hhResumeSummary, hhSpan,
     HH_KEYWORDS_MAX, hhAddKeywords, hhBaseExperience, hhBaseLine, hhBaseNeedsHh, hhBaseSearchLine, hhBaseState, hhBaseTone,
     hhSearchBody, HH_RESUME_PARAM, hhResumeFromSearch, hhResumeLink, hhBaseName, hhBaseSubline, hhBaseFunnelState,
@@ -621,11 +622,12 @@ test('«no response» archive column is collapsed until opened, other columns un
 });
 
 test('hh.kz vacancies: a toggle per vacancy, an iCORE vacancy only for tracked ones', () => {
-    // Владелец 23.11.2026: «Добавь в настройки возможность выбрать какие вакансии отслеживать»; новые вакансии hh идут сами.
+    // Владелец 23.11.2026: «Добавь в настройки возможность выбрать какие вакансии отслеживать».
     const icore = [{ id: 1, name: 'Оператор', is_active: true }, { id: 2, name: 'Закрытая', is_active: false }];
     const options = hhIcoreOptions(icore);
-    assert.deepEqual(options, [{ value: '1', label: 'Оператор' }]);       // не связана — серая подсказка, без пункта «нет»
-    assert.deepEqual(hhIcoreOptions(icore, true), [{ value: '', label: HH_NO_ICORE }, { value: '1', label: 'Оператор' }]);
+    // Пункта «без вакансии» нет: без неё отклики не идут (владелец 17.12.2026), ненужную выключают тумблером.
+    assert.deepEqual(options, [{ value: '1', label: 'Оператор' }]);
+    assert.deepEqual(hhIcoreOptions(null), []);
     assert.equal(hhIcoreValue(1, options), '1');
     assert.equal(hhIcoreValue(null, options), null);
     assert.equal(hhIcoreValue(2, options), null);         // выключенную вакансию iCORE сервер отклику не ставит — и здесь её нет
@@ -643,6 +645,9 @@ test('hh.kz vacancies: a toggle per vacancy, an iCORE vacancy only for tracked o
     // сохраняется у вакансии, пока его не сменили; тумблер «отслеживать» и связь с вакансией iCORE выбор не сбрасывают.
     // Выбора не было — поля нет: сервер такие автоотклики не переносит (владелец 11.12.2026: «у новых вакансий были
     // отключены автоотклики дефолтно»).
+    // Включённая — только явное on: true: правило без него сервер считает выключенным, и страница его таким и сохраняет.
+    assert.deepEqual(hhSettingsBody({ 7: {}, 8: { vacancy_id: 1 }, 9: { on: 'true' } }, null, null).vacancies,
+        { 7: { on: false, vacancy_id: null }, 8: { on: false, vacancy_id: 1 }, 9: { on: false, vacancy_id: null } });
     const saved = { 7: { on: true, vacancy_id: 1, auto_responses: false }, 8: { on: true }, 9: { on: true, auto_responses: true },
         10: { on: true, auto_responses: 'true' } };
     assert.deepEqual(hhSettingsBody(saved, '7', { on: false, vacancy_id: 1 }), {
@@ -665,6 +670,32 @@ test('hh.kz vacancies: a toggle per vacancy, an iCORE vacancy only for tracked o
     assert.equal(hhVacancyMeta({ area: 'Алматы', responses: 251, on: true, tracked_since: '2026-11-24T10:15' }),
         'Алматы · откликов 251 · отслеживается с 24.11 10:15');
     assert.equal(hhVacancyMeta({ area: null, responses: null, on: false, tracked_since: '2026-11-24T10:15' }), '');
+    // Ждёт выбора вакансии iCORE — ещё не отслеживается, хотя момент включения уже есть.
+    assert.equal(hhVacancyMeta({ area: 'Алматы', responses: 5, on: true, active: false, tracked_since: '2026-11-24T10:15' }), 'Алматы · откликов 5');
+});
+
+test('hh.kz vacancies: responses flow only when the vacancy is on and an iCORE vacancy is chosen', () => {
+    // Владелец 17.12.2026: «новые вакансии не попадали в воронку автоматически а только после включения и выбора вакансии».
+    assert.equal(hhVacancyState({ on: false, active: false, vacancy_id: 1 }), 'off');
+    assert.equal(hhVacancyState({ on: true, active: false }), 'wait');
+    assert.equal(hhVacancyState({ on: true, active: true, vacancy_id: 1 }), 'on');
+    assert.equal(hhVacancyState({ on: true }), 'on');                     // прежний сервер: включённая шла и без вакансии
+    assert.equal(hhVacancyState(null), 'off');
+    // Пока правка сохраняется, строка показывает то, что решит сервер.
+    const fresh = { id: '5', on: false, active: false, vacancy_id: null };
+    assert.equal(hhVacancyState(hhWithChange(fresh, { on: true, vacancy_id: null })), 'wait');
+    assert.equal(hhVacancyState(hhWithChange(fresh, { on: true, vacancy_id: 3 })), 'on');
+    assert.equal(hhVacancyState(hhWithChange({ ...fresh, on: true, active: true, vacancy_id: 3 }, { on: false, vacancy_id: 3 })), 'off');
+    assert.equal(hhVacancyState(hhWithChange({ ...fresh, nl_vacancy: { id: 1 } }, { on: true, vacancy_id: null })), 'on');
+    assert.equal('active' in hhWithChange({ id: '5', on: false }, { on: true }), false);      // прежний сервер — без выдумок
+    assert.equal(hhWithChange(fresh, undefined), fresh);
+    // «Убрать»: сколько карточек и почему остались остальные.
+    assert.deepEqual([1, 2, 5, 11, 21, 638].map(cardsCount),
+        ['1 карточка', '2 карточки', '5 карточек', '11 карточек', '21 карточка', '638 карточек']);
+    assert.equal(hhClearedText({ removed: 638, kept: 0 }), 'Убрано из «Откликов»: 638 карточек');
+    assert.equal(hhClearedText({ removed: 3, kept: 2 }),
+        'Убрано из «Откликов»: 3 карточки. Осталось 2: с ними уже работали, или кандидат откликался ещё куда-то');
+    assert.equal(hhClearedText({ removed: 0, kept: 0 }), 'Убирать нечего');
 });
 
 test('hh integration: how many open vacancies the bridge does not see (мост hh/1.8.0)', () => {

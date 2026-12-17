@@ -298,8 +298,9 @@ class NonlinearService:
     # ─── Связь с вакансией hh ────────────────────────────────────────────────
 
     def _link_hh(self, cursor, ctx, row, vacancy, hh_id, now):
-        """Закрепить за вакансией hh: она отслеживается (включённая после выключения — с этой минуты), её отклики идут
-        в эту вакансию, прежние — со дня открытия: мост дочитает их по просьбе портала (backfill)."""
+        """Закрепить за вакансией hh: она включается — новая и выключенная с этой минуты (сами вакансии hh не включены,
+        владелец 17.12.2026), её отклики идут в эту вакансию, прежние — со дня открытия: мост дочитает их по просьбе
+        портала (backfill)."""
         catalog = {str(item.get('id')): item for item in ((row.get('cursor') or {}).get('vacancies') or [])
                    if isinstance(item, dict)}
         item = catalog.get(str(hh_id))
@@ -311,7 +312,7 @@ class NonlinearService:
             raise NlError('Эта вакансия hh уже закреплена за «%s»' % other['title'], 'HIRING_NL_HH_TAKEN', 409,
                           fields={'hh_vacancy_id': 'Уже закреплена'})
         rule = self._hh_rule(row, hh_id)
-        if rule.get('on') is False:
+        if rule.get('on') is not True:
             rule['since'] = now.isoformat(timespec='seconds')
         rule['on'] = True
         self._save_hh_rule(cursor, row, hh_id, rule, now)
@@ -417,7 +418,8 @@ class NonlinearService:
         hh_id = int(vacancy['hh_vacancy_id'])
         rule = self._hh_rule(row, hh_id)
         rule['on'] = False
-        rule.pop('since', None)
+        for field in ('since', 'previous_from', 'previous_done'):
+            rule.pop(field, None)
         self._save_hh_rule(cursor, row, hh_id, rule, now)
         q.update_vacancy(cursor, vacancy['id'], dict({key: None for key in q.BACKLOG_FIELDS},
                                                      hh_vacancy_id=None, hh_vacancy_name=None, hh_linked_at=None,

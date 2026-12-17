@@ -1617,6 +1617,15 @@ def hh_push(world, items=(), **extra):
     return world['service'].hh_agent_push(payload)
 
 
+def hh_track(world, *vacancies):
+    """Вакансии hh, которые руководитель включил и связал с вакансией iCORE (владелец 17.12.2026: сами новые не идут), — с
+    общей отсечки моста, остальные настройки — как были."""
+    with world['db']._get_cursor() as cur:
+        stored = queries.get_integration(cur, 'hh')['settings']['vacancies']
+        queries.hh_save_settings(cur, world['clock'].now, dict(stored, **{
+            key: {'on': True, 'vacancy_id': world['vacancy_id']} for key in vacancies}))
+
+
 def hh_alerts(world):
     with world['db']._get_cursor() as cur:
         cur.execute("SELECT user_id, title, body FROM hiring_notifications WHERE kind = 'hh' AND read_at IS NULL "
@@ -1640,6 +1649,7 @@ def test_hh_seed_keeps_owner_decisions(world):
 
 def test_hh_bridge_intake(world):
     world['clock'].now = HH_NOW
+    hh_track(world, HH_OPERATOR, HH_SUPERVISOR)
     reply = hh_push(world, [
         hh_item(1, '+7 (701) 555-00-01'),                                                   # новый отклик
         hh_item(2, '+7 (701) 555-00-01', vacancy=HH_SUPERVISOR, vacancy_name='Супервайзер КЦ'),  # он же на вторую вакансию
@@ -1655,15 +1665,17 @@ def test_hh_bridge_intake(world):
     # backfill — закреплённые за «Нелинейными вакансиями» вакансии hh (здесь их нет): мост hh/1.10.0 дочитывает их отклики.
     # auto_off / auto_on — где автоотклики не переносятся и где переносятся: «Переносить» никто не выбирал, поэтому
     # не переносятся нигде — ни у вакансии настроек, ни у тех, что мост видит в кабинете (владелец 11.12.2026).
-    assert reply['settings'] == {'since': '2026-11-23T12:08:00+05:00', 'off': [HH_MARKETER], 'since_by_vacancy': {},
-                                 'auto_off': sorted([HH_OPERATOR, HH_MARKETER]), 'auto_on': [],
+    # on — чьи отклики нужны (мост hh/1.12.0 читает только их), off — остальные, для прежнего моста.
+    assert reply['settings'] == {'since': '2026-11-23T12:08:00+05:00', 'on': sorted([HH_OPERATOR, HH_SUPERVISOR]),
+                                 'off': [HH_MARKETER], 'since_by_vacancy': {},
+                                 'auto_off': sorted([HH_OPERATOR, HH_SUPERVISOR, HH_MARKETER]), 'auto_on': [],
                                  'carried': sorted([HH_OPERATOR, HH_SUPERVISOR, HH_MARKETER]), 'backfill': {}}
     assert 120 <= reply['next_poll_sec'] <= 300               # днём — случайно, 2–5 минут
     with world['db']._get_cursor() as cur:
         card = queries.open_card_by_phone(cur, '+77015550001')
         assert (card['source_code'], card['stage'], card['kind']) == ('hh', 'responses', 'response')
         assert card['full_name'] == 'Кандидатов Кандидат' and card['city'] == 'Алматы'
-        assert card['vacancy_text'] == 'Оператор call-центра' and card['vacancy_id'] is None
+        assert card['vacancy_text'] == 'Оператор call-центра' and card['vacancy_id'] == world['vacancy_id']
         assert card['received_at'] == datetime(2026, 11, 23, 12, 30, 0, 370000)
         assert card['platform_ref'] == 'https://hh.kz/resume/%s?vacancyId=%s&t=1' % ('a' * 38, HH_OPERATOR)
         assert [t['kind'] for t in queries.card_touches(cur, card['id'])] == ['repeat_response']
@@ -1705,7 +1717,9 @@ def test_hh_auto_response_flag_and_vacancy_switch(world):
     кабинета без выбора) и где переносятся (auto_on)."""
     world['clock'].now = HH_NOW
     service = world['service']
-    # Оператор и супервайзер — новые вакансии (в настройках их нет): автоотклики не переносятся.
+    icore = world['vacancy_id']
+    # Оператора и супервайзера только что включили, про автоотклики ничего не выбрали: автоотклики не переносятся.
+    hh_track(world, HH_OPERATOR, HH_SUPERVISOR)
     reply = hh_push(world, [hh_item(31, '+7 701 555 03 31', auto_response='AUTO_RESPONSE', letter='Хочу к вам',
                                     resume={'title': 'Оператор'}),
                             hh_item(32, '+7 701 555 03 32', auto_response='AUTO_RESPONSE_HH_PRO'),
@@ -1713,7 +1727,7 @@ def test_hh_auto_response_flag_and_vacancy_switch(world):
                             hh_item(34, '+7 701 555 03 34', auto_response='AWAITING_REPLY'),
                             hh_item(35, '+7 701 555 03 33', vacancy=HH_SUPERVISOR, auto_response='AUTO_RESPONSE')])
     assert [r['outcome'] for r in reply['results']] == ['auto_off', 'auto_off', 'created', 'created', 'auto_off']
-    assert (reply['settings']['auto_off'], reply['settings']['auto_on']) == (sorted([HH_OPERATOR, HH_MARKETER]), [])
+    assert (reply['settings']['auto_off'], reply['settings']['auto_on']) == (sorted([HH_OPERATOR, HH_SUPERVISOR, HH_MARKETER]), [])
     with world['db']._get_cursor() as cur:
         assert [queries.open_card_by_phone(cur, phone) for phone in ('+77015550331', '+77015550332')] == [None, None]
         plain, other = (queries.open_card_by_phone(cur, phone) for phone in ('+77015550333', '+77015550334'))
@@ -1728,12 +1742,13 @@ def test_hh_auto_response_flag_and_vacancy_switch(world):
         view = hh.view(queries.get_integration(cur, 'hh'), world['clock'].now)
     assert [(v['id'], v['auto_responses']) for v in view['vacancies']] == [(HH_OPERATOR, False), (HH_MARKETER, False)]
     # Руководитель выбрал у оператора «Переносить»: автоотклики оператора — в воронку с плашкой, супервайзера — нет.
-    service.hh_settings({HH_OPERATOR: {'on': True, 'vacancy_id': world['vacancy_id'], 'auto_responses': True}})
+    service.hh_settings({HH_OPERATOR: {'on': True, 'vacancy_id': world['vacancy_id'], 'auto_responses': True},
+                         HH_SUPERVISOR: {'on': True, 'vacancy_id': icore}})
     reply = hh_push(world, [hh_item(36, '+7 701 555 03 36', auto_response='AUTO_RESPONSE'),
                             hh_item(37, '+7 701 555 03 33', auto_response='AUTO_RESPONSE_HH_PRO'),
                             hh_item(38, '+7 701 555 03 38', vacancy=HH_SUPERVISOR, auto_response='AUTO_RESPONSE')])
     assert [r['outcome'] for r in reply['results']] == ['created', 'repeat', 'auto_off']
-    assert (reply['settings']['auto_off'], reply['settings']['auto_on']) == ([HH_MARKETER], [HH_OPERATOR])
+    assert (reply['settings']['auto_off'], reply['settings']['auto_on']) == (sorted([HH_SUPERVISOR, HH_MARKETER]), [HH_OPERATOR])
     with world['db']._get_cursor() as cur:
         auto = queries.open_card_by_phone(cur, '+77015550336')
         assert (auto['hh_auto_response'], auto['vacancy_id']) == ('AUTO_RESPONSE', world['vacancy_id'])
@@ -1751,7 +1766,7 @@ def test_hh_auto_response_flag_and_vacancy_switch(world):
         assert queries.get_card(cur, auto['id'])['hh_auto_response'] == 'AUTO_RESPONSE'
         touches_before = len(queries.card_touches(cur, auto['id']))
     # Правка, которая об автооткликах молчит (страница, открытая до выкладки 11.12.2026), выбор «Переносить» не стирает.
-    service.hh_settings({HH_OPERATOR: {'on': True}})
+    service.hh_settings({HH_OPERATOR: {'on': True, 'vacancy_id': icore}})
     reply = hh_push(world, [hh_item(39, '+7 701 555 03 39', auto_response='AUTO_RESPONSE')])
     assert [r['outcome'] for r in reply['results']] == ['created'] and reply['settings']['auto_on'] == [HH_OPERATOR]
     # «Не переносить»: тумблер отслеживания и связь с вакансией iCORE на месте; повторный автоотклик открытую карточку
@@ -1786,6 +1801,7 @@ def test_hh_resume_and_letter_reach_the_card(world):
     resume = {'title': 'Оператор call-центра', 'experience_total': {'years': 2, 'months': 3},
               'experience': [{'company': 'ТОО Ромашка', 'position': 'Оператор', 'start': '2021-01-01'}],
               'email': 'candidate@example.com'}
+    hh_track(world, HH_OPERATOR, HH_SUPERVISOR)
     hh_push(world, [hh_item(21, '+7 701 555 02 21', resume=resume, letter='Хочу у вас работать'),
                     hh_item(22, '+7 701 555 02 22', vacancy=HH_MARKETER, resume=resume, letter='Маркетолог')])
     reply = hh_push(world, [hh_item(23, '+7 701 555 02 21', vacancy=HH_SUPERVISOR, vacancy_name='Супервайзер КЦ',
@@ -1814,7 +1830,7 @@ def test_hh_vacancy_settings(world):
     service = world['service']
     hh_push(world)
     service.hh_settings({HH_OPERATOR: {'on': True, 'vacancy_id': world['vacancy_id']}, HH_MARKETER: {'on': False}})
-    hh_push(world, [hh_item(11, '+7 701 555 01 11')])
+    hh_push(world, [hh_item(11, '+7 701 555 01 11', at='2026-11-23T11:05:00+03:00')])       # 13:05 — после включения в 13:00
     with world['db']._get_cursor() as cur:
         assert queries.open_card_by_phone(cur, '+77015550111')['vacancy_id'] == world['vacancy_id']
     with pytest.raises(HiringError):
@@ -1831,7 +1847,8 @@ def test_hh_vacancy_settings(world):
     # Вакансии снова включили в 15:00 — их отклики с минуты включения: прежние в воронку не идут (владелец 23.11.2026:
     # «только новые с этой минуты», и для вакансии, которую начали отслеживать позже). Мост узнаёт её момент.
     world['clock'].now = datetime(2026, 11, 23, 15, 0)
-    service.hh_settings({HH_OPERATOR: {'on': True, 'vacancy_id': world['vacancy_id']}, HH_MARKETER: {'on': True}})
+    service.hh_settings({HH_OPERATOR: {'on': True, 'vacancy_id': world['vacancy_id']},
+                         HH_MARKETER: {'on': True, 'vacancy_id': world['vacancy_id']}})
     world['clock'].now = datetime(2026, 11, 23, 16, 0)
     reply = hh_push(world, [hh_item(13, '+7 701 555 01 13', vacancy=HH_MARKETER, at='2026-11-23T11:30:00+03:00'),   # 13:30
                             hh_item(14, '+7 701 555 01 14', vacancy=HH_MARKETER, at='2026-11-23T13:30:00+03:00')])  # 15:30
@@ -1839,16 +1856,156 @@ def test_hh_vacancy_settings(world):
     assert reply['settings']['off'] == []
     assert reply['settings']['since_by_vacancy'] == {HH_OPERATOR: '2026-11-23T15:00:00+05:00',
                                                      HH_MARKETER: '2026-11-23T15:00:00+05:00'}
-    # Правка уже включённой (поставили вакансию iCORE) момент не сдвигает; «Интеграции» показывают его у вакансии.
+    # Правка уже идущей (сменили вакансию iCORE) момент не сдвигает; «Интеграции» показывают его у вакансии.
     world['clock'].now = datetime(2026, 11, 23, 17, 0)
-    service.hh_settings({HH_OPERATOR: {'on': True}, HH_MARKETER: {'on': True, 'vacancy_id': world['vacancy_id']}})
+    with world['db']._get_cursor() as cur:
+        other = queries.create_vacancy(cur, 'Менеджер', 1, False, SUPER, world['clock'].now)
+    service.hh_settings({HH_OPERATOR: {'on': True, 'vacancy_id': world['vacancy_id']}, HH_MARKETER: {'on': True, 'vacancy_id': other}})
     with world['db']._get_cursor() as cur:
         row = queries.get_integration(cur, 'hh')
-        assert row['settings']['vacancies'][HH_MARKETER] == {'on': True, 'vacancy_id': world['vacancy_id'],
-                                                             'since': '2026-11-23T15:00:00'}
+        assert row['settings']['vacancies'][HH_MARKETER] == {'on': True, 'vacancy_id': other, 'since': '2026-11-23T15:00:00'}
         view = hh.view(row, world['clock'].now)
     assert {v['id']: v['tracked_since'] for v in view['vacancies']} == {HH_OPERATOR: '2026-11-23T15:00',
                                                                         HH_MARKETER: '2026-11-23T15:00'}
+
+
+def hh_rows(world):
+    """Вакансии «Интеграций», как их видит руководитель: {номер hh: строка}."""
+    with world['db']._get_cursor() as cur:
+        view = hh.view(queries.get_integration(cur, 'hh'), world['clock'].now, nl_links=world['service'].nonlinear.hh_links(cur),
+                       pool=queries.hh_pool_counts(cur))
+    return {row['id']: row for row in view['vacancies']}
+
+
+def test_hh_new_vacancy_waits_until_enabled_and_linked(world):
+    """Владелец 17.12.2026: «новые вакансии не попадали в воронку автоматически а только после включения и выбора
+    вакансии». Новая вакансия hh видна в «Интеграциях», а отклики её карточек не заводят; включили без вакансии iCORE —
+    ждёт выбора, не идут; выбрали — идут с этой минуты и с этой вакансией."""
+    world['clock'].now = HH_NOW
+    service, icore = world['service'], world['vacancy_id']
+    reply = hh_push(world, [hh_item(51, '+7 701 555 05 51')])
+    assert [r['outcome'] for r in reply['results']] == ['vacancy_off']
+    assert (reply['settings']['on'], reply['settings']['off']) == ([], sorted([HH_OPERATOR, HH_MARKETER]))
+    row = hh_rows(world)[HH_OPERATOR]
+    assert (row['on'], row['active'], row['configured'], row['responses']) == (False, False, False, 152)
+    # Включили, вакансию не выбрали.
+    service.hh_settings({HH_OPERATOR: {'on': True}, HH_MARKETER: {'on': False}})
+    reply = hh_push(world, [hh_item(52, '+7 701 555 05 52')])
+    assert [r['outcome'] for r in reply['results']] == ['vacancy_off'] and reply['settings']['on'] == []
+    row = hh_rows(world)[HH_OPERATOR]
+    assert (row['on'], row['active'], row['configured'], row['previous']) == (True, False, True, None)
+    # Выбрали — с этой минуты: отклик до неё остаётся на hh, после — карточка с вакансией iCORE.
+    world['clock'].now = datetime(2026, 11, 23, 15, 0)
+    service.hh_settings({HH_OPERATOR: {'on': True, 'vacancy_id': icore}, HH_MARKETER: {'on': False}})
+    world['clock'].now = datetime(2026, 11, 23, 16, 0)
+    reply = hh_push(world, [hh_item(53, '+7 701 555 05 53', at='2026-11-23T12:30:00+03:00'),      # 14:30 — до включения
+                            hh_item(54, '+7 701 555 05 54', at='2026-11-23T13:30:00+03:00')])     # 15:30
+    assert [r['outcome'] for r in reply['results']] == ['before_since', 'created']
+    assert (reply['settings']['on'], reply['settings']['off']) == ([HH_OPERATOR], [HH_MARKETER])
+    assert reply['settings']['since_by_vacancy'] == {HH_OPERATOR: '2026-11-23T15:00:00+05:00'}
+    with world['db']._get_cursor() as cur:
+        assert queries.open_card_by_phone(cur, '+77015550554')['vacancy_id'] == icore
+        cur.execute("SELECT COUNT(*) FROM hiring_cards")
+        assert cur.fetchone()[0] == 1
+    assert hh_rows(world)[HH_OPERATOR]['active'] is True
+
+
+def test_hh_previous_responses_by_button(world):
+    """«Перенести прежние» у включённой вакансии: портал просит мост дочитать отклики до включения (14 дней), принимает
+    их карточками, а по докладу моста гасит «переносим». Просит только руководитель и один раз."""
+    service, icore = world['service'], world['vacancy_id']
+    lead = ctx_of(world, LEAD_GRANT)
+    world['clock'].now = datetime(2026, 12, 17, 15, 0)
+    hh_push(world)
+    with pytest.raises(HiringError) as caught:                       # ещё выключена
+        service.hh_previous(lead, HH_OPERATOR)
+    assert caught.value.code == 'HIRING_HH_NO_PREVIOUS' and caught.value.status == 409
+    service.hh_settings({HH_OPERATOR: {'on': True, 'vacancy_id': icore}})
+    assert hh_rows(world)[HH_OPERATOR]['previous'] == 'offer'
+    with pytest.raises(HiringError) as caught:
+        service.hh_previous(ctx_of(world, REC1), HH_OPERATOR)
+    assert caught.value.status == 403
+    with pytest.raises(HiringError):
+        service.hh_previous(lead, 'x')
+    service.hh_previous(lead, HH_OPERATOR)
+    assert hh_rows(world)[HH_OPERATOR]['previous'] == 'asked'
+    with pytest.raises(HiringError):
+        service.hh_previous(lead, HH_OPERATOR)
+    reply = hh_push(world)
+    assert reply['settings']['backfill'] == {HH_OPERATOR: '2026-12-03T15:00:00+05:00'}
+    assert reply['settings']['since_by_vacancy'] == {HH_OPERATOR: '2026-12-03T15:00:00+05:00'}
+    reply = hh_push(world, [hh_item(61, '+7 701 555 06 61', at='2026-12-10T10:00:00+03:00'),      # до включения — теперь карточка
+                            hh_item(62, '+7 701 555 06 62', at='2026-12-03T10:00:00+03:00')],     # 03.12 12:00 — старше 14 дней
+                    backfilled={HH_OPERATOR: '2026-12-03T10:00:00+00:00'})
+    assert [r['outcome'] for r in reply['results']] == ['created', 'before_since']
+    assert hh_rows(world)[HH_OPERATOR]['previous'] == 'done'
+    with world['db']._get_cursor() as cur:
+        stored = queries.get_integration(cur, 'hh')['settings']
+    assert stored['vacancies'][HH_OPERATOR] == {'on': True, 'vacancy_id': icore, 'since': '2026-12-03T15:00:00',
+                                                'previous_from': '2026-12-03T15:00:00', 'previous_done': True}
+    assert stored['since'] == '2026-11-23T12:08:00'
+
+
+def test_hh_clear_pool_removes_untouched_cards_of_a_switched_off_vacancy(world):
+    """Владелец 17.12.2026: «то что по водителю и маркетинг менеджеру упало в воронку надо убрать». «Убрать» у
+    выключенной вакансии hh: её нетронутые карточки уходят из «Откликов» вместе с уведомлениями, копия — в резерве, тот
+    же отклик второй раз карточку не заведёт. Остаются: взятая в работу, побывавшая у рекрутера, с откликом на другую
+    вакансию и чужие. Вакансия ещё идёт — отказ; убирает только руководитель."""
+    world['clock'].now = HH_NOW
+    service, icore = world['service'], world['vacancy_id']
+    lead = ctx_of(world, LEAD_GRANT)
+    hh_track(world, HH_OPERATOR, HH_SUPERVISOR)
+    hh_push(world, vacancies=[{'id': HH_OPERATOR, 'name': 'Водитель в семью'}, {'id': HH_SUPERVISOR, 'name': 'Супервайзер КЦ'}], items=[
+        hh_item(71, '+7 701 555 07 71', letter='Хочу', resume={'title': 'Водитель'}), hh_item(72, '+7 701 555 07 72'),
+        hh_item(73, '+7 701 555 07 73'),                                                     # возьмут в работу
+        hh_item(74, '+7 701 555 07 74'),                                                     # взяли и вернули в пул
+        hh_item(75, '+7 701 555 07 75'), hh_item(76, '+7 701 555 07 75', vacancy=HH_SUPERVISOR),    # откликался и на супервайзера
+        hh_item(77, '+7 701 555 07 77', vacancy=HH_SUPERVISOR),                                # карточка другой вакансии
+        hh_item(78, '+7 701 555 07 78'), hh_item(79, '+7 701 555 07 78')])                      # откликнулся дважды на эту же
+    with world['db']._get_cursor() as cur:
+        cards = {phone: queries.open_card_by_phone(cur, '+770155507' + phone)['id'] for phone in ('71', '72', '73', '74', '75', '77', '78')}
+    service.take(ctx_of(world, REC1), cards['73'])
+    service.take(ctx_of(world, REC1), cards['74'])
+    service.reassign(lead, cards['74'], None, 'вернули')
+    _outcome, by_hand = add_response(world, REC1, '+7 701 555 07 80')
+    with pytest.raises(HiringError) as caught:                                              # ещё идёт
+        service.hh_clear_pool(lead, HH_OPERATOR)
+    assert caught.value.code == 'HIRING_HH_STILL_ON' and caught.value.status == 409
+    service.hh_settings({HH_OPERATOR: {'on': False, 'vacancy_id': icore}, HH_SUPERVISOR: {'on': True, 'vacancy_id': icore}})
+    with pytest.raises(HiringError) as caught:
+        service.hh_clear_pool(ctx_of(world, REC1), HH_OPERATOR)
+    assert caught.value.status == 403
+    # На кнопке — ровно столько, сколько она уберёт.
+    assert {key: row['pool'] for key, row in hh_rows(world).items()} == {HH_OPERATOR: 3, HH_SUPERVISOR: 1}
+    gone = [cards['71'], cards['72'], cards['78']]
+    with world['db']._get_cursor() as cur:
+        cur.execute("SELECT COUNT(*) FROM hiring_notifications WHERE card_id = ANY(%s)", (gone,))
+        assert cur.fetchone()[0] > 0
+    assert service.hh_clear_pool(lead, HH_OPERATOR) == {'removed': 3, 'kept': 2}
+    with world['db']._get_cursor() as cur:
+        cur.execute("SELECT id FROM hiring_cards ORDER BY id")
+        assert [row[0] for row in cur.fetchall()] == sorted([cards['73'], cards['74'], cards['75'], cards['77'], by_hand['id']])
+        for table in ('hiring_card_stages', 'hiring_touches', 'hiring_notifications', 'hiring_hh_topics'):
+            cur.execute('SELECT COUNT(*) FROM %s WHERE card_id = ANY(%%s)' % table, (gone,))
+            assert cur.fetchone()[0] == 0, table
+        cur.execute("SELECT topic_id, outcome, letter, resume, resume_hash, vacancy_name FROM hiring_hh_topics "
+                    "WHERE topic_id IN (71, 72, 78, 79) ORDER BY 1")
+        assert cur.fetchall() == [(topic, 'deleted', None, None, None, None) for topic in (71, 72, 78, 79)]
+        # Резерв: карточка целиком, её вход в «Отклики», уведомления и тема с письмом — вернуть можно всё.
+        cur.execute("SELECT table_name, COUNT(*) FROM hiring_purge_backup WHERE card_id = %s GROUP BY 1", (cards['71'],))
+        saved = dict(cur.fetchall())
+        assert saved.pop('hiring_notifications') == 3 and saved == {'hiring_cards': 1, 'hiring_card_stages': 1, 'hiring_hh_topics': 1}
+        cur.execute("SELECT row_data->>'phone', reason FROM hiring_purge_backup WHERE table_name = 'hiring_cards' AND card_id = %s",
+                    (cards['71'],))
+        assert cur.fetchone() == ('+77015550771', 'hh %s: убрано из «Откликов» — Выданный Руководитель (id 3)' % HH_OPERATOR)
+        cur.execute("SELECT row_data->>'letter' FROM hiring_purge_backup WHERE table_name = 'hiring_hh_topics' AND card_id = %s",
+                    (cards['71'],))
+        assert cur.fetchone() == ('Хочу',)
+    assert {key: row['pool'] for key, row in hh_rows(world).items()} == {HH_OPERATOR: 0, HH_SUPERVISOR: 1}
+    assert service.hh_clear_pool(lead, HH_OPERATOR) == {'removed': 0, 'kept': 2}          # второй раз — нечего
+    # Мост принёс ту же тему снова (сбросил память) — карточки нет; человек откликнулся на идущую вакансию — есть.
+    reply = hh_push(world, [hh_item(71, '+7 701 555 07 71'), hh_item(81, '+7 701 555 07 71', vacancy=HH_SUPERVISOR)], vacancies=None)
+    assert [r['outcome'] for r in reply['results']] == ['known', 'created']
 
 
 def test_hh_bridge_alerts(world):
@@ -5249,6 +5406,7 @@ def test_hh_base_take_known_candidates(base):
     телефон из базы совпал с открытой карточкой — повторное обращение в ней, новой нет."""
     world = base
     world['clock'].now = HH_NOW
+    hh_track(world, HH_OPERATOR)
     hh_push(world, [hh_item(31, '+7 701 555 03 31', resume_hash=base_hash(1))])
     world['clock'].now = BASE_NOW
     enable_search(world)

@@ -327,20 +327,31 @@ export const poolReturnHint = (info) => (info ? [
 export const INTEGRATION_LABELS = { hh: 'HeadHunter', olx: 'OLX', webhook: 'Вебхук площадок' };
 export const INTEGRATION_STATE_LABELS = { ok: 'Работает', not_configured: 'Не настроена', error: 'Ошибка' };
 
-/* Вакансии hh.kz в «Интеграциях» (владелец 23.11.2026: новые вакансии hh переносятся сами, руководитель выключает их или
-   ставит вакансию iCORE). Выбор в списке — одним значением: 'off' — не переносить, 'on' — без вакансии, 'v<id>' — с
-   вакансией iCORE. Правило с сервера: {on, vacancy_id}. */
 /* Вакансии hh.kz в «Настройках → Интеграции» (владелец 23.11.2026: «Добавь в настройки возможность выбрать какие
- * вакансии отслеживать»): тумблер «отслеживать» у каждой, у отслеживаемой — с какой вакансией iCORE заводить карточки. */
-export const HH_NO_ICORE = 'Без вакансии iCORE';
-export const HH_LINK_ICORE = 'Связать с вакансией iCORE';
+ * вакансии отслеживать»; 17.12.2026: «новые вакансии не попадали в воронку автоматически а только после включения и выбора
+ * вакансии»): тумблер у каждой, у включённой — с какой вакансией iCORE заводить карточки. Без неё отклики не идут, поэтому
+ * пункта «без вакансии» в выборе нет: не нужна — выключают тумблером. */
+export const HH_LINK_ICORE = 'Выберите вакансию iCORE';
 
-/* Варианты выбора вакансии iCORE: действующие вакансии воронки; у связанной — первым «Без вакансии iCORE», чтобы
- * связь можно было снять. Несвязанная показывает серую подсказку HH_LINK_ICORE, а не одинаковую надпись в каждой строке. */
-export const hhIcoreOptions = (vacancies, linked = false) => [
-    ...(linked ? [{ value: '', label: HH_NO_ICORE }] : []),
-    ...(vacancies || []).filter((v) => v.is_active !== false).map((v) => ({ value: String(v.id), label: v.name })),
-];
+/* Что с откликами вакансии hh: off — выключена, wait — включена и ждёт выбора вакансии iCORE (отклики не идут), on — идут.
+ * Прежний сервер поля active не присылает: у него включённая шла и без вакансии iCORE. */
+export const hhVacancyState = (vacancy) => {
+    if (!vacancy?.on) return 'off';
+    return vacancy.active === false ? 'wait' : 'on';
+};
+
+/* Строка вакансии, пока правка сохраняется: «идёт» считается тем же правилом, что на сервере, — включена и вакансия iCORE
+ * выбрана (закреплённой за «Нелинейной вакансией» она не нужна). */
+export const hhWithChange = (vacancy, change) => {
+    if (!change) return vacancy;
+    const next = { ...vacancy, ...change };
+    if (typeof vacancy.active === 'boolean') next.active = Boolean(next.on && (next.vacancy_id || next.nl_vacancy));
+    return next;
+};
+
+/* Варианты выбора вакансии iCORE: действующие вакансии воронки. */
+export const hhIcoreOptions = (vacancies) => (vacancies || [])
+    .filter((v) => v.is_active !== false).map((v) => ({ value: String(v.id), label: v.name }));
 
 /* Значение выбора вакансии iCORE: связанная вакансия, если её ещё можно выбрать, иначе null (подсказка) — так же
  * поступает сервер (выключенную вакансию iCORE отклику не ставит). */
@@ -353,8 +364,17 @@ export const hhIcoreValue = (vacancyId, options) => {
 export const hhVacancyMeta = (vacancy) => [
     vacancy.area,
     vacancy.responses != null ? `откликов ${vacancy.responses}` : null,
-    vacancy.on && vacancy.tracked_since ? `отслеживается с ${shortTime(vacancy.tracked_since)}` : null,
+    hhVacancyState(vacancy) === 'on' && vacancy.tracked_since ? `отслеживается с ${shortTime(vacancy.tracked_since)}` : null,
 ].filter(Boolean).join(' · ');
+
+/* «638 карточек», «1 карточка» — сколько откликов выключенной вакансии можно убрать из «Откликов». */
+export const cardsCount = (n) => `${n} ${plural(n, 'карточка', 'карточки', 'карточек')}`;
+
+/* Что ответить на «Убрать»: сколько карточек ушло и почему остались остальные. */
+export const hhClearedText = ({ removed = 0, kept = 0 } = {}) => [
+    removed ? `Убрано из «Откликов»: ${cardsCount(removed)}` : 'Убирать нечего',
+    kept ? `Осталось ${kept}: с ними уже работали, или кандидат откликался ещё куда-то` : '',
+].filter(Boolean).join('. ');
 
 /* Плашка «Базы hh» о беде моста — только когда поиск по базе правда стоит: мост не берёт задания при потере входа и
  * при защите сайта (cdr_bridge/hh_bridge.py, run_task). «Учётке не видно вакансий» (мост hh/1.8.0, на прежнем портале —
@@ -384,7 +404,7 @@ export const hhHiddenNote = (view) => {
 
 /* Правило одной вакансии hh в теле настроек. */
 const hhRuleBody = (rule) => ({
-    on: rule.on !== false,
+    on: rule.on === true,
     vacancy_id: rule.vacancy_id || null,
     // Выбор по автооткликам (владелец 07.12.2026) уходит как есть: true — «Переносить», false — «Не переносить». Выбора
     // не было — поля нет, и сервер их не переносит (владелец 11.12.2026: «у новых вакансий были отключены автоотклики

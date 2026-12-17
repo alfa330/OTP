@@ -21,7 +21,7 @@
 выдерживает её как есть. Раз в час он перечитывает список вакансий кабинета (страница «Вакансии»). В каждый такт — по
 одному маленькому запросу счётчиков на вакансию; полную выдачу откликов (сотни килобайт) он берёт, только когда
 счётчики сдвинулись. Портал отвечает исходом по каждому отклику и настройками: с какого момента отклики нужны (у
-вакансии, которую включили позже, — свой момент) и какие вакансии выключены (их мост не читает вовсе).
+вакансии, которую включили позже, — свой момент) и какие вакансии нужны (остальные мост не читает вовсе).
 
 Резюме и письмо
 ---------------
@@ -125,6 +125,15 @@ hh (код страницы «Отклики», 07.12). Мост отдаёт п
 докладе, повторно не листает. Портал назвал момент раньше — мост дочитывает заново до него. Резюме таких откликов
 открываются, как у новых: на hh они станут «Просмотрен» (об этом владельцу сказано).
 
+Только включённые вакансии (hh/1.12.0)
+--------------------------------------
+Владелец 17.12.2026: «новые вакансии не попадали в воронку автоматически а только после включения и выбора вакансии» —
+до этого новая вакансия hh шла в воронку сама, и за три дня в «Отклики» пришло больше шестисот водителей. Портал называет
+вакансии, чьи отклики нужны (settings.on): мост читает только их. Новая вакансия попадает в список кабинета, который видит
+руководитель в «Интеграциях», а её откликов мост не смотрит — ни счётчиков, ни выдачи, ни резюме: на hh они остаются
+непросмотренными, пока её не включат. Включили — отклики с этой минуты, прежние — по кнопке (settings.backfill, как у
+«Нелинейных вакансий»). Прежний портал списка не шлёт — действует settings.off, как раньше: новая читается сразу.
+
 Что мост НЕ делает
 ------------------
 Ничего не меняет в hh: только GET тех же адресов, что открывает страница рекрутера; кроме отметки «Просмотрен» у нового
@@ -187,7 +196,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from cdr_bridge.agent import Bridge, _env_file_values  # noqa: E402
 
-VERSION = 'hh/1.11.0'
+VERSION = 'hh/1.12.0'
 log = logging.getLogger('cdr_bridge.hh_bridge')
 
 PUSH_PATH = '/api/hiring/hh/agent/push'
@@ -1088,6 +1097,7 @@ class HhBridge:
         self.since = None
         self.vacancy_since = {}        # вакансии, включённые позже общей отсечки: id → с какого момента
         self.off = set()
+        self.on = None                 # вакансии, чьи отклики портал ждёт (портал с hh/1.12.0); None — не сказал
         self.auto_off = set()          # вакансии, чьи автоотклики портал не переносит (портал с hh/1.9.0)
         self.auto_on = None            # вакансии, чьи автоотклики портал переносит (портал с hh/1.11.0); None — не сказал
         self.portal_carried = set()    # вакансии, чьи отклики портал от моста уже получал (портал с hh/1.8.0)
@@ -1244,6 +1254,18 @@ class HhBridge:
             if off != self.off:
                 log.info('портал: выключены вакансии %s', ', '.join(sorted(off)) or '—')
             self.off = off
+        # Чьи отклики нужны (портал с hh/1.12.0, владелец 17.12.2026: новые вакансии — «только после включения и выбора
+        # вакансии»): остальные, и новую с первого же взгляда на кабинет, мост не читает.
+        on = settings.get('on')
+        if isinstance(on, list):
+            on = {str(x) for x in on}
+            if on != self.on:
+                log.info('портал: нужны отклики вакансий %s', ', '.join(sorted(on)) or '—')
+            self.on = on
+        elif settings and self.on is not None:
+            # Портал ответил настройками без списка — он старше hh/1.12.0 (откат): читаются все, кроме выключенных.
+            log.info('портал не называет нужные вакансии — читаются все, кроме выключенных')
+            self.on = None
         by_vacancy = settings.get('since_by_vacancy')
         if isinstance(by_vacancy, dict):
             parsed = {str(key): moment for key, moment in ((key, parse_moment(value)) for key, value in by_vacancy.items())
@@ -1416,7 +1438,7 @@ class HhBridge:
         queued = {item['topic_id'] for item in self.pending}
         fingerprints = self.state['fingerprints']
         for vacancy in self.vacancies:
-            if vacancy['id'] in self.off:
+            if not self._tracked(vacancy['id']):
                 continue
             try:
                 mark = self.site.counts(vacancy['id'])
@@ -1470,6 +1492,11 @@ class HhBridge:
         self.state['read_ok_at'] = datetime.fromtimestamp(now, timezone.utc).isoformat(timespec='seconds')
         self.state.pop('no_access_at', None)
         self.site.save_session()
+
+    def _tracked(self, vacancy_id):
+        """Читать ли отклики вакансии: не выключена и — если портал назвал нужные (settings.on, портал с hh/1.12.0) —
+        есть среди них."""
+        return vacancy_id not in self.off and (self.on is None or vacancy_id in self.on)
 
     def _auto_off(self, vacancy_id):
         """Автоотклики вакансии портал не переносит: она в его списке auto_off или — если портал называет, где они
@@ -1552,7 +1579,7 @@ class HhBridge:
                  '%s), заданий базы резюме %d, запросов к hh за сутки %d',
                  int((now - self._summary_at) // 60), self._sent, self._outcomes or '—',
                  'в порядке' if self.trouble is None else self.trouble[0],
-                 len([v for v in self.vacancies or [] if v['id'] not in self.off]), len(self.vacancies or []),
+                 len([v for v in self.vacancies or [] if self._tracked(v['id'])]), len(self.vacancies or []),
                  '?' if open_total is None else open_total, self._tasks_done, getattr(self.site, 'requests_today', 0))
         self._summary_at, self._sent, self._outcomes, self._tasks_done = now, 0, {}, 0
 

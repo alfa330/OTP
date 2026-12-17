@@ -400,11 +400,26 @@ class GroupsAndBoardInterfaceTests(unittest.TestCase):
         for source in (self.board, self.sheet):
             for piece in tile:
                 self.assertIn(piece, source)
-        self.assertIn("{v.on && typeof v.auto_responses === 'boolean' && (", self.hh_integration)
+        self.assertIn("{state === 'on' && typeof v.auto_responses === 'boolean' && (", self.hh_integration)
         self.assertIn('<IosSegmented size="xs" value={v.auto_responses ? \'on\' : \'off\'} options={HH_AUTO_RESPONSE_OPTIONS}',
                       self.hh_integration)
         self.assertIn("save(v, { on: true, vacancy_id: v.vacancy_id || null, auto_responses: value === 'on' });", self.hh_integration)
         self.assertIn('<IosHint text={HH_AUTO_RESPONSES_HINT} label="Что такое автоотклик" />', self.hh_integration)
+
+    def test_hh_vacancy_waits_for_choice_and_pool_is_cleared_with_confirmation(self):
+        """Владелец 17.12.2026: новая вакансия hh — «только после включения и выбора вакансии»: у включённой без вакансии
+        iCORE строка говорит, что отклики не идут. «Убрать» и «Перенести прежние» — через подтверждение, «Убрать» — с
+        ожиданием; обе ручки те, что есть на сервере."""
+        source = self.hh_integration
+        self.assertIn("{state === 'wait' && (", source)
+        self.assertIn("{state === 'off' && v.pool > 0 && !pending[v.id] && (", source)
+        self.assertIn("await api.post(`/integrations/hh/vacancies/${vacancy.id}/${kind}`);", source)
+        self.assertIn("onClick={() => setAsking({ kind: 'clear', vacancy: v })}", source)
+        self.assertIn("onClick={() => setAsking({ kind: 'previous', vacancy: v })}", source)
+        self.assertIn('danger busy={busy} holdSeconds={CLEAR_HOLD}', source)
+        routes = (ROOT / 'hiring' / 'routes.py').read_text(encoding='utf-8')
+        for kind in ('clear', 'previous'):
+            self.assertIn("@hiring_route('/integrations/hh/vacancies/<vacancy_key>/%s', methods=('POST',))" % kind, routes)
 
     def test_capacity_limit_is_one_for_server_and_interface(self):
         self.assertIn('export const GROUP_CAPACITY_MAX = %d;' % rules.GROUP_CAPACITY_MAX, self.meta)
@@ -1397,21 +1412,38 @@ class HHTests(unittest.TestCase):
                     'vacancies': {'139508734': {'on': False}, '139079696': {'on': True, 'vacancy_id': 2}}}
         self.assertEqual(hh.since(settings), datetime(2026, 11, 23, 12, 8))
         self.assertEqual(hh.since({}), rules.HH_SINCE_DEFAULT)
-        self.assertEqual(hh.vacancy_rule(settings, '139508734'),
-                         {'on': False, 'vacancy_id': None, 'since': None, 'auto_responses': False})
+        off = {'on': False, 'vacancy_id': None, 'active': False, 'since': None, 'auto_responses': False}
+        self.assertEqual(hh.vacancy_rule(settings, '139508734'), off)
         self.assertEqual(hh.vacancy_rule(settings, 139079696),
-                         {'on': True, 'vacancy_id': 2, 'since': None, 'auto_responses': False})
-        # Новая вакансия hh — переносится, без вакансии iCORE (владелец 23.11.2026), но без автооткликов (владелец
-        # 11.12.2026: «Надо сделать так что бы у новых вакансий были отключены автоотклики дефолтно»).
-        self.assertEqual(hh.vacancy_rule(settings, '1'), {'on': True, 'vacancy_id': None, 'since': None, 'auto_responses': False})
-        self.assertEqual(hh.off_ids(settings), ['139508734'])
+                         {'on': True, 'vacancy_id': 2, 'active': True, 'since': None, 'auto_responses': False})
+        # Новая вакансия hh — выключена (владелец 17.12.2026: «новые вакансии не попадали в воронку автоматически а только
+        # после включения и выбора вакансии»); мусор и «on» не true — тоже.
+        for key, rules_by_id in (('1', {}), ('1', {'1': 'мусор'}), ('1', {'1': {'vacancy_id': 2}}), ('1', {'1': {'on': 'true', 'vacancy_id': 2}}),
+                                 ('1', {'1': {'on': 1, 'vacancy_id': 2}})):
+            rule = hh.vacancy_rule({'vacancies': rules_by_id}, key)
+            self.assertEqual((rule['on'], rule['active']), (False, False), rules_by_id)
+        self.assertEqual(hh.vacancy_rule(settings, '1'), off)
+        # Включили, но вакансию iCORE не выбрали (или она — мусор): ждёт выбора, отклики не идут.
+        for icore in (None, 0, True, '2', -1):
+            rule = hh.vacancy_rule({'vacancies': {'1': {'on': True, 'vacancy_id': icore}}}, '1')
+            self.assertEqual((rule['on'], rule['vacancy_id'], rule['active']), (True, None, False), icore)
+        # Мосту — нужные вакансии (hh/1.12.0) и, для прежнего моста, все остальные: настройки и кабинет. Закреплённая за
+        # «Нелинейной вакансией» нужна и без вакансии iCORE — если включена.
+        self.assertEqual((hh.tracked_ids(settings), hh.off_ids(settings)), (['139079696'], ['139508734']))
+        self.assertEqual(hh.off_ids(settings, ['1', 139079696, 'мусор', None, '139508734']), ['1', '139508734'])
+        waiting = {'vacancies': {'5': {'on': True}, '6': {'on': True, 'vacancy_id': 2}, '7': {'on': False, 'vacancy_id': 2},
+                                 '8': {'on': False}, 'x': {'on': True, 'vacancy_id': 2}}}
+        self.assertEqual((hh.tracked_ids(waiting), hh.off_ids(waiting)), (['6'], ['5', '7', '8']))
+        self.assertEqual((hh.tracked_ids(waiting, {'5': {}, '8': {}, '9': {}}), hh.off_ids(waiting, ['9'], {'5': {}, '8': {}, '9': {}})),
+                         (['5', '6'], ['7', '8', '9']))
+        self.assertEqual((hh.tracked_ids(None), hh.off_ids(None, ['3'])), ([], ['3']))
         # Автоотклики переносятся только по явному «Переносить» (true): «не переносить», пусто, мусор — нет.
         auto = {'vacancies': {'1': {'on': True, 'auto_responses': False}, '2': {'on': True, 'auto_responses': None},
                               '3': {'on': False, 'auto_responses': False}, '4': 'мусор', '5': {'on': True, 'auto_responses': True},
                               '6': {'on': True, 'auto_responses': 'true'}, 'x': {'auto_responses': True}}}
         self.assertEqual([hh.vacancy_rule(auto, key)['auto_responses'] for key in ('1', '2', '3', '4', '5', '6', '9')],
                          [False, False, False, False, True, False, False])
-        self.assertEqual(hh.vacancy_rule(auto, '4'), {'on': True, 'vacancy_id': None, 'since': None, 'auto_responses': False})
+        self.assertEqual(hh.vacancy_rule(auto, '4'), off)
         # Мосту — где не переносятся: вакансии настроек и те, что он видит в кабинете, кроме выбранных «Переносить».
         self.assertEqual(hh.auto_off_ids(auto), ['1', '2', '3', '4', '6'])
         self.assertEqual(hh.auto_off_ids(auto, ['9', 77, '5', 'мусор', None, '1']), ['1', '2', '3', '4', '6', '77', '9'])
@@ -1438,14 +1470,27 @@ class HHTests(unittest.TestCase):
         self.assertEqual(hh.vacancy_since(later, '9'), datetime(2026, 11, 23, 12, 8))   # новая вакансия — общая
         self.assertEqual(hh.since_by_vacancy(later), {'1': datetime(2026, 11, 24, 10, 15)})
         merged = hh.merge_vacancy_settings(
-            {'1': {'on': False}, '2': {'on': True, 'since': '2026-11-24T10:15:00'}, '3': {'on': True}},
-            {'1': {'on': True}, '2': {'on': True, 'vacancy_id': 7}, '3': {'on': False}, '4': {'on': True}},
+            {'1': {'on': False}, '2': {'on': True, 'vacancy_id': 5, 'since': '2026-11-24T10:15:00'}, '3': {'on': True, 'since': '2026-11-24T10:15:00'},
+             '5': {'on': True, 'since': '2026-11-24T10:15:00'}, '6': {'on': True, 'vacancy_id': 5, 'since': '2026-11-24T10:15:00'},
+             '7': {'on': True, 'vacancy_id': 5}, '8': {'on': True, 'since': '2026-11-24T10:15:00'}},
+            {'1': {'on': True}, '2': {'on': True, 'vacancy_id': 7}, '3': {'on': False}, '4': {'on': True, 'vacancy_id': 7},
+             '5': {'on': True, 'vacancy_id': 7}, '6': {'on': True}, '7': {'on': True, 'vacancy_id': 5}, '8': {'on': True}},
             datetime(2026, 11, 25, 9, 30))
-        self.assertEqual(merged, {'1': {'on': True, 'since': '2026-11-25T09:30:00'},          # включили — с этой минуты
-                                  '2': {'on': True, 'vacancy_id': 7, 'since': '2026-11-24T10:15:00'},   # момент цел
-                                  '3': {'on': False},                                          # выключили — момента нет
-                                  '4': {'on': True}})                                          # новая — общая отсечка
-        self.assertEqual(hh.merge_vacancy_settings(None, {'1': {'on': True}}, datetime(2026, 11, 25)), {'1': {'on': True}})
+        self.assertEqual(merged, {
+            '1': {'on': True, 'since': '2026-11-25T09:30:00'},                                  # включили — с этой минуты
+            '2': {'on': True, 'vacancy_id': 7, 'since': '2026-11-24T10:15:00'},                 # другая вакансия iCORE — момент цел
+            '3': {'on': False},                                                                # выключили — момента нет
+            '4': {'on': True, 'vacancy_id': 7, 'since': '2026-11-25T09:30:00'},                 # новая — тоже с этой минуты
+            '5': {'on': True, 'vacancy_id': 7, 'since': '2026-11-25T09:30:00'},                 # ждала выбора — пошла сейчас
+            '6': {'on': True, 'since': '2026-11-24T10:15:00'},                                  # связь сняли — снова ждёт
+            '7': {'on': True, 'vacancy_id': 5},                                                # шла с общей отсечки — так и идёт
+            '8': {'on': True, 'since': '2026-11-24T10:15:00'}})                                 # закреплена за нелинейной
+        self.assertEqual(hh.merge_vacancy_settings(None, {'1': {'on': True}}, datetime(2026, 11, 25)),
+                         {'1': {'on': True, 'since': '2026-11-25T00:00:00'}})
+        # «Перенести прежние» держится, пока вакансия идёт; выключили — пропало вместе с моментом.
+        asked = {'on': True, 'vacancy_id': 5, 'since': '2026-11-20T10:00:00', 'previous_from': '2026-11-20T10:00:00', 'previous_done': True}
+        self.assertEqual(hh.merge_vacancy_settings({'1': asked, '2': asked}, {'1': {'on': True, 'vacancy_id': 5}, '2': {'on': False, 'vacancy_id': 5}},
+                                                   datetime(2026, 11, 25)), {'1': asked, '2': {'on': False, 'vacancy_id': 5}})
         # Выбор по автооткликам — из правки как есть: выключение и включение вакансии его не трогают.
         self.assertEqual(hh.merge_vacancy_settings({'1': {'on': False, 'auto_responses': False}},
                                                    {'1': {'on': True, 'auto_responses': False}}, datetime(2026, 11, 25, 9, 30)),
@@ -1456,12 +1501,47 @@ class HHTests(unittest.TestCase):
         self.assertEqual(hh.merge_vacancy_settings({'1': {'on': True, 'auto_responses': True}, '2': {'on': True, 'auto_responses': False},
                                                     '3': {'on': True, 'auto_responses': 'да'}, '4': {'on': True}},
                                                    {'1': {'on': True}, '2': {'on': False}, '3': {'on': True}, '4': {'on': True},
-                                                    '5': {'on': True}}, moment),
+                                                    '5': {'on': False}}, moment),
                          {'1': {'on': True, 'auto_responses': True}, '2': {'on': False, 'auto_responses': False},
-                          '3': {'on': True}, '4': {'on': True}, '5': {'on': True}})
+                          '3': {'on': True}, '4': {'on': True}, '5': {'on': False}})
         self.assertEqual(hh.merge_vacancy_settings({'1': {'on': True, 'auto_responses': True}},
                                                    {'1': {'on': True, 'auto_responses': False}}, moment),
                          {'1': {'on': True, 'auto_responses': False}})
+
+    def test_previous_responses_only_by_button(self):
+        """Отклики, пришедшие до включения вакансии: сами не идут, по кнопке — не старше 14 дней и не раньше общей отсечки;
+        мост сообщил, что дочитал именно этот момент, — «перенесены». У каждой просьбы момент свой: выключили, включили и
+        попросили снова — мост дочитывает заново, а не считает прежнюю просьбу исполненной."""
+        now = datetime(2026, 12, 17, 15, 0)
+        rule = {'on': True, 'vacancy_id': 2, 'since': '2026-12-17T14:00:00', 'auto_responses': False}
+        settings = {'since': '2026-11-23T12:08:00', 'vacancies': {'1': rule, '2': {'on': True, 'vacancy_id': 2}, '3': {'on': False, 'vacancy_id': 2},
+                                                                  '4': {'on': True, 'since': '2026-12-17T14:00:00'}}}
+        self.assertEqual([hh.previous_state(settings, key) for key in ('1', '2', '3', '4', '9')], ['offer', None, None, None, None])
+        self.assertEqual(hh.backfill(settings), {})
+        for key in ('2', '3', '4', '9'):                   # с общей отсечки, выключена, ждёт вакансии, незнакомая — нечего
+            self.assertIsNone(hh.ask_previous(settings, key, now), key)
+        asked = dict(settings, vacancies=hh.ask_previous(settings, '1', now))
+        self.assertEqual(asked['vacancies']['1'], dict(rule, since='2026-12-03T15:00:00', previous_from='2026-12-03T15:00:00'))
+        self.assertEqual({key: asked['vacancies'][key] for key in ('2', '3', '4')}, {key: settings['vacancies'][key] for key in ('2', '3', '4')})
+        self.assertEqual(hh.previous_state(asked, '1'), 'asked')
+        self.assertIsNone(hh.ask_previous(asked, '1', now))                                  # второй раз — нечего
+        self.assertEqual(hh.backfill(asked), {'1': datetime(2026, 12, 3, 15, 0)})
+        self.assertEqual(hh.since_by_vacancy(asked)['1'], datetime(2026, 12, 3, 15, 0))      # и обычный опрос — с него же
+        # Мост: чужой момент, мусор и чужая вакансия — не «перенесены»; свой (с поясом) — да, один раз.
+        for reported in (None, [], {}, {'1': '2026-12-01T00:00:00+05:00'}, {'1': 'мусор'}, {'2': '2026-12-03T15:00:00+05:00'}):
+            self.assertIsNone(hh.previous_done(asked, reported), reported)
+        done = dict(asked, vacancies=hh.previous_done(asked, {'1': '2026-12-03T10:00:00+00:00', '7': 'x'}))
+        self.assertEqual((hh.previous_state(done, '1'), hh.previous_done(done, {'1': '2026-12-03T10:00:00+00:00'})), ('done', None))
+        self.assertEqual(hh.backfill(done), hh.backfill(asked))                              # мосту — тот же момент: повторно не листает
+        # Выключили и включили позже — снова «с этой минуты», и просьба уже с другим моментом.
+        again = datetime(2026, 12, 18, 9, 30)
+        off = hh.merge_vacancy_settings(done['vacancies'], {'1': {'on': False, 'vacancy_id': 2}}, again)
+        on = dict(settings, vacancies=hh.merge_vacancy_settings(off, {'1': {'on': True, 'vacancy_id': 2}}, again))
+        self.assertEqual(hh.previous_state(on, '1'), 'offer')
+        self.assertEqual(hh.backfill(dict(on, vacancies=hh.ask_previous(on, '1', again))), {'1': datetime(2026, 12, 4, 9, 30)})
+        # Раньше общей отсечки моста прежних не бывает.
+        early = {'since': '2026-11-23T12:08:00', 'vacancies': {'1': dict(rule, since='2026-11-25T10:00:00')}}
+        self.assertEqual(hh.ask_previous(early, '1', datetime(2026, 11, 25, 11, 0))['1']['previous_from'], '2026-11-23T12:08:00')
 
     def test_bridge_pace(self):
         """Владелец 23.11.2026: «максимально безопасно… чтобы не получить банов», затем «добавь случайный тайминг в
@@ -1491,14 +1571,16 @@ class HHTests(unittest.TestCase):
             self.assertEqual(hh.clean_pause(broken), 0)
 
     def test_clean_vacancy_settings(self):
+        # Включена — только явное true (владелец 17.12.2026: новые — «только после включения»).
         self.assertEqual(hh.clean_vacancy_settings({'1': {'on': False}, '2': {'on': True, 'vacancy_id': '7'},
-                                                    '3': {'vacancy_id': None}}, {7}),
-                         {'1': {'on': False}, '2': {'on': True, 'vacancy_id': 7}, '3': {'on': True}})
+                                                    '3': {'vacancy_id': None}, '4': {'on': 'true', 'vacancy_id': 7}, '5': {'on': True}}, {7}),
+                         {'1': {'on': False}, '2': {'on': True, 'vacancy_id': 7}, '3': {'on': False},
+                          '4': {'on': False, 'vacancy_id': 7}, '5': {'on': True}})
         # Автоотклики (владелец 07.12.2026): выбор хранится как есть — «Переносить» (true) и «Не переносить» (false); не
         # выбор (строка, число, пусто) — поля нет, и автоотклики не переносятся (владелец 11.12.2026).
-        self.assertEqual(hh.clean_vacancy_settings({'1': {'on': True, 'auto_responses': False}, '2': {'auto_responses': True},
-                                                    '3': {'auto_responses': 'false'}, '4': {'on': False, 'auto_responses': False},
-                                                    '5': {'auto_responses': 1}, '6': {'auto_responses': None}}, {7}),
+        self.assertEqual(hh.clean_vacancy_settings({'1': {'on': True, 'auto_responses': False}, '2': {'on': True, 'auto_responses': True},
+                                                    '3': {'on': True, 'auto_responses': 'false'}, '4': {'on': False, 'auto_responses': False},
+                                                    '5': {'on': True, 'auto_responses': 1}, '6': {'on': True, 'auto_responses': None}}, {7}),
                          {'1': {'on': True, 'auto_responses': False}, '2': {'on': True, 'auto_responses': True}, '3': {'on': True},
                           '4': {'on': False, 'auto_responses': False}, '5': {'on': True}, '6': {'on': True}})
         for broken in (None, [], {'x': {'on': True}}, {'1': 'on'}, {'1': {'vacancy_id': 'abc'}}, {'1': {'vacancy_id': 8}}):
@@ -1513,13 +1595,24 @@ class HHTests(unittest.TestCase):
                           'account': {'manager': 'Руслан', 'employer': 'Ресурс Плюс KZ'},
                           'vacancies': [{'id': '1', 'name': 'Оператор'}, {'id': '2', 'name': 'Маркетолог'},
                                         {'id': '3', 'name': 'Супервайзер'}, {'id': '4', 'name': 'Юрист'}]}}
-        view = hh.view(row, now)
+        view = hh.view(row, now, pool={'2': 638, 9: 1})
         self.assertEqual(view['since'], '2026-11-23T12:08')
         self.assertFalse(view['silent'])
         # Автоотклики (07.12.2026) — у каждой вакансии: по нему страница узнаёт, что сервер умеет этот выбор. Новая
         # вакансия и вакансия без выбора — «Не переносить» (владелец 11.12.2026), «Переносить» — только выбранная.
         self.assertEqual([(v['id'], v['on'], v['auto_responses']) for v in view['vacancies']],
-                         [('1', True, False), ('2', False, False), ('3', True, False), ('4', True, True)])
+                         [('1', False, False), ('2', False, False), ('3', True, False), ('4', True, True)])
+        # Новая вакансия выключена, и руководитель её ещё не трогал (configured); включённая без вакансии iCORE ждёт выбора
+        # — отклики не идут (active). pool — сколько карточек можно убрать из «Откликов».
+        self.assertEqual([(v['active'], v['configured'], v['pool'], v['previous']) for v in view['vacancies']],
+                         [(False, False, 0, None), (False, True, 638, None), (False, True, 0, None), (False, True, 0, None)])
+        linked = {'settings': {'vacancies': {'3': {'on': True, 'vacancy_id': 7, 'since': '2026-11-23T12:30:00'},
+                                             '4': {'on': True, 'since': '2026-11-23T12:30:00'}, '2': {'on': False}}},
+                  'cursor': row['cursor']}
+        shown = {v['id']: v for v in hh.view(linked, now, nl_links={'4': {'id': 5, 'title': 'Юрист'},
+                                                                    '2': {'id': 6, 'title': 'Маркетолог'}})['vacancies']}
+        self.assertEqual({key: (v['active'], v['previous']) for key, v in shown.items()},
+                         {'1': (False, None), '2': (False, None), '3': (True, 'offer'), '4': (True, None)})   # у нелинейной свой вопрос
         self.assertTrue(hh.view(row, datetime(2026, 11, 23, 13, 30))['silent'])
         self.assertEqual(hh.view(None, now)['vacancies'], [])
 

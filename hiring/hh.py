@@ -28,11 +28,15 @@ API hh.ru отдаёт отклики работодателю только с �
 
     {"since": "2026-11-23T12:08:00",
      "vacancies": {"139508734": {"on": false}, "139079696": {"on": true, "vacancy_id": 2, "auto_responses": true},
-                   "138923446": {"on": true, "since": "2026-11-24T10:15:00", "auto_responses": false}}}
+                   "138923446": {"on": true, "vacancy_id": 3, "since": "2026-11-24T10:15:00", "auto_responses": false}}}
 
-Вакансия hh, которой в настройках нет, переносится без вакансии iCORE: новые вакансии hh идут сами (владелец
-23.11.2026). Какие отслеживать, руководитель выбирает тумблером (владелец 23.11.2026: «Добавь в настройки возможность
-выбрать какие вакансии отслеживать»); включённая после выключения — с минуты включения (since у вакансии). Последний доклад моста (кто вошёл, какие вакансии видит, когда был на связи) — в cursor той же строки.
+В воронку идут отклики только той вакансии hh, которую руководитель включил и которой выбрал вакансию iCORE (владелец
+17.12.2026: «новые вакансии не попадали в воронку автоматически а только после включения и выбора вакансии» — до этого
+новые шли сами, и за три дня в «Отклики» пришло 638 водителей и 27 маркетологов). Вакансия, которой в настройках нет, —
+выключена; включена без вакансии iCORE — ждёт её выбора, отклики не идут. Закреплённая за «Нелинейной вакансией» идёт
+туда и вакансии iCORE не требует. Отклики — с минуты, когда вакансия пошла (since); прежние — только по кнопке
+«Перенести прежние» (previous_from, не раньше PREVIOUS_DAYS дней назад). Последний доклад моста (кто вошёл, какие
+вакансии видит, когда был на связи) — в cursor той же строки.
 
 Автоотклики вакансии (auto_responses) переносятся, только если руководитель выбрал «Переносить» (true). Новая вакансия и
 вакансия, где выбора не было, их не переносит (владелец 11.12.2026: «Надо сделать так что бы у новых вакансий были
@@ -40,13 +44,16 @@ API hh.ru отдаёт отклики работодателю только с �
 """
 
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from . import rules
 
 PLATFORM = 'hh'
 MAX_ITEMS = 100
 PAUSE_MAX_SECONDS = 4 * 3600
+# «Перенести прежние» у включённой вакансии: отклики, пришедшие на hh до включения, — не старше стольких дней. Старше —
+# уже не кандидаты, а сотни карточек разом завалили бы «Отклики».
+PREVIOUS_DAYS = 14
 # Состояние входа моста в кабинет hh.kz. Не «ok» — интеграция с ошибкой, руководителям тревога.
 SESSION_OK = 'ok'
 SESSION_TEXTS = {
@@ -336,19 +343,26 @@ def _vacancy_rules(settings):
 
 
 def vacancy_rule(settings, vacancy_id):
-    """{'on': отслеживать ли, 'vacancy_id': вакансия iCORE или None, 'since': с какого момента её отклики нужны, если
-    её включили позже общей отсечки, иначе None, 'auto_responses': переносить ли автоотклики}. Вакансии нет в
-    настройках — отслеживается, без вакансии iCORE, автоотклики не переносятся. Автоотклики переносятся только по явному
-    выбору руководителя «Переносить» (владелец 11.12.2026: «у новых вакансий были отключены автоотклики дефолтно»)."""
+    """{'on': включена ли, 'vacancy_id': вакансия iCORE или None, 'active': идут ли её отклики в «Отклики» — включена и
+    вакансия iCORE выбрана, 'since': с какого момента её отклики нужны, если она пошла позже общей отсечки, иначе None,
+    'auto_responses': переносить ли автоотклики}. Вакансии нет в настройках — выключена: новая вакансия hh в воронку сама
+    не попадает (владелец 17.12.2026: «только после включения и выбора вакансии»). Автоотклики переносятся только по
+    явному выбору руководителя «Переносить» (владелец 11.12.2026: «у новых вакансий были отключены автоотклики
+    дефолтно»)."""
     rule = _vacancy_rules(settings).get(str(vacancy_id))
     rule = rule if isinstance(rule, dict) else {}
-    icore = rule.get('vacancy_id')
-    on = rule.get('on') is not False
+    icore = _icore_id(rule)
+    on = rule.get('on') is True
     own = parse_moment(rule.get('since')) if on else None
-    return {'on': on,
-            'vacancy_id': icore if isinstance(icore, int) and not isinstance(icore, bool) and icore > 0 else None,
+    return {'on': on, 'vacancy_id': icore, 'active': on and icore is not None,
             'since': own if own and own > since(settings) else None,
             'auto_responses': rule.get('auto_responses') is True}
+
+
+def _icore_id(rule):
+    """Вакансия iCORE из правила: номер или None (не выбрана, мусор)."""
+    icore = rule.get('vacancy_id') if isinstance(rule, dict) else None
+    return icore if isinstance(icore, int) and not isinstance(icore, bool) and icore > 0 else None
 
 
 def vacancy_since(settings, vacancy_id):
@@ -367,29 +381,98 @@ def since_by_vacancy(settings):
 
 
 def merge_vacancy_settings(previous, cleaned, now):
-    """Правка руководителя поверх прежних правил. Вакансию, которая была выключена, включили — она отслеживается с
-    этой минуты: её прежние отклики в воронку не идут (как решение владельца 23.11.2026 «только новые с этой минуты»
-    для всего моста). Уже отслеживаемая сохраняет свой момент; выключенная его теряет. Правка, которая об автооткликах
-    молчит, прежний выбор по ним не стирает: страница, открытая до выкладки, «Переносить» отдельным полем не присылала."""
+    """Правка руководителя поверх прежних правил. Вакансия пошла — её включили или включённой выбрали вакансию iCORE —
+    с этой минуты: прежние отклики в воронку сами не идут (как решение владельца 23.11.2026 «только новые с этой минуты»
+    для всего моста), их переносит кнопка (ask_previous). Уже идущая сохраняет свой момент и «прежние»; выключенная их
+    теряет. Правка, которая об автооткликах молчит, прежний выбор по ним не стирает: страница, открытая до выкладки,
+    «Переносить» отдельным полем не присылала."""
     previous = previous if isinstance(previous, dict) else {}
     out = {}
     for key, rule in cleaned.items():
         entry = dict(rule)
-        before = previous.get(key) if isinstance(previous.get(key), dict) else None
-        if entry.get('on') is not False and before is not None:
-            if before.get('on') is False:
+        before = previous.get(key) if isinstance(previous.get(key), dict) else {}
+        if entry.get('on') is True:
+            if before.get('on') is not True or (_icore_id(entry) and not _icore_id(before)):
                 entry['since'] = now.isoformat(timespec='seconds')
-            elif before.get('since'):
-                entry['since'] = before['since']
-        if 'auto_responses' not in entry and before is not None and isinstance(before.get('auto_responses'), bool):
+            else:
+                entry.update({field: before[field] for field in ('since', 'previous_from', 'previous_done') if before.get(field)})
+        if 'auto_responses' not in entry and isinstance(before.get('auto_responses'), bool):
             entry['auto_responses'] = before['auto_responses']
         out[key] = entry
     return out
 
 
-def off_ids(settings):
-    return sorted(key for key, rule in _vacancy_rules(settings).items()
-                  if isinstance(rule, dict) and rule.get('on') is False)
+# ─── Прежние отклики включённой вакансии ──────────────────────────────────────
+# Новая вакансия hh ждёт, пока её включат, а первые отклики приходят в первые же часы: без переноса они остались бы только
+# на hh. Сами они не идут — как у «Нелинейных вакансий», только по кнопке с подтверждением (владелец 07.12.2026: «только
+# после подтверждения получить предыдущие»). Мост дочитывает их тем же приёмом, что и там (settings.backfill, hh/1.10.0):
+# один раз на названный момент.
+
+def ask_previous(settings, vacancy_id, now):
+    """Просьба перенести отклики, пришедшие до включения: правила вакансий с моментом, от которого их дочитать, —
+    PREVIOUS_DAYS дней назад, но не раньше общей отсечки моста. Вакансия не идёт или прежние уже просили — None."""
+    rule = vacancy_rule(settings, vacancy_id)
+    stored = _vacancy_rules(settings).get(str(vacancy_id))
+    if not rule['active'] or not rule['since'] or stored.get('previous_from'):
+        return None
+    start = max(since(settings), now - timedelta(days=PREVIOUS_DAYS)).isoformat(timespec='seconds')
+    entry = dict(stored, since=start, previous_from=start)
+    entry.pop('previous_done', None)
+    return dict(_vacancy_rules(settings), **{str(vacancy_id): entry})
+
+
+def backfill(settings):
+    """Мосту: {id вакансии hh: момент} — чьи прежние отклики дочитать и с какого момента."""
+    out = {}
+    for key, rule in _vacancy_rules(settings).items():
+        moment = parse_moment(rule.get('previous_from')) if isinstance(rule, dict) else None
+        if moment and vacancy_rule(settings, key)['active']:
+            out[str(key)] = moment
+    return out
+
+
+def previous_done(settings, reported):
+    """Доклад моста, какие вакансии он дочитал ({id: момент}): правила с отметкой «прежние перенесены» или None, если
+    ничего не изменилось."""
+    if not isinstance(reported, dict):
+        return None
+    changed = {}
+    for key, moment in backfill(settings).items():
+        rule = _vacancy_rules(settings)[key]
+        if not rule.get('previous_done') and parse_moment(reported.get(key)) == moment:
+            changed[key] = dict(rule, previous_done=True)
+    return dict(_vacancy_rules(settings), **changed) if changed else None
+
+
+def previous_state(settings, vacancy_id):
+    """Что показать о прежних откликах идущей вакансии: offer — можно перенести, asked — мост переносит, done —
+    перенесены; None — вакансия не идёт или переносить нечего (идёт с общей отсечки)."""
+    rule = vacancy_rule(settings, vacancy_id)
+    if not rule['active']:
+        return None
+    stored = _vacancy_rules(settings)[str(vacancy_id)]
+    if stored.get('previous_from'):
+        return 'done' if stored.get('previous_done') else 'asked'
+    return 'offer' if rule['since'] else None
+
+
+def tracked_ids(settings, linked=()):
+    """Вакансии hh, чьи отклики нужны: включённые с выбранной вакансией iCORE и включённые, закреплённые за «Нелинейной
+    вакансией» (linked — их номера hh). Мост hh/1.12.0 читает только их — остальные, и новую с первого же взгляда, нет."""
+    linked = {str(key) for key in (linked or ())}
+    out = []
+    for key in _vacancy_rules(settings):
+        rule = vacancy_rule(settings, key)
+        if _digits(key) and (rule['active'] or (rule['on'] and str(key) in linked)):
+            out.append(str(key))
+    return sorted(out)
+
+
+def off_ids(settings, vacancy_ids=(), linked=()):
+    """Вакансии, которые мост не читает, — списком для мостов до hh/1.12.0: все из настроек и из кабинета (vacancy_ids),
+    кроме нужных (tracked_ids). Новую вакансию такой мост успевает посмотреть один раз, пока портал её не назовёт."""
+    keys = {str(key) for key in _vacancy_rules(settings)} | {str(key) for key in (vacancy_ids or ())}
+    return sorted({key for key in keys if _digits(key)} - set(tracked_ids(settings, linked)))
 
 
 def auto_off_ids(settings, vacancy_ids=()):
@@ -411,9 +494,10 @@ def auto_on_ids(settings):
 
 
 def clean_vacancy_settings(raw, known_icore_ids):
-    """Правка руководителя: {id вакансии hh: {on, vacancy_id, auto_responses}} → чистый словарь. Выбор по автооткликам
-    хранится как есть — true («Переносить») или false («Не переносить»); нет выбора — поля нет, автоотклики не
-    переносятся (владелец 11.12.2026). ValueError — с текстом для человека."""
+    """Правка руководителя: {id вакансии hh: {on, vacancy_id, auto_responses}} → чистый словарь. Включена — только явное
+    true (владелец 17.12.2026); включить без вакансии iCORE можно — отклики пойдут, когда её выберут. Выбор по
+    автооткликам хранится как есть — true («Переносить») или false («Не переносить»); нет выбора — поля нет, автоотклики
+    не переносятся (владелец 11.12.2026). ValueError — с текстом для человека."""
     if not isinstance(raw, dict):
         raise ValueError('Нужен список вакансий hh')
     out = {}
@@ -431,7 +515,7 @@ def clean_vacancy_settings(raw, known_icore_ids):
                 raise ValueError('Вакансия iCORE задана неверно')
             if icore not in known_icore_ids:
                 raise ValueError('Такой вакансии iCORE нет')
-        entry = {'on': rule.get('on') is not False}
+        entry = {'on': rule.get('on') is True}
         if icore:
             entry['vacancy_id'] = icore
         if isinstance(rule.get('auto_responses'), bool):
@@ -440,20 +524,26 @@ def clean_vacancy_settings(raw, known_icore_ids):
     return out
 
 
-def view(row, now, nl_links=None):
+def view(row, now, nl_links=None, pool=None):
     """Строка интеграции hh для «Настроек»: мост, вход, вакансии с правилами руководителя. nl_links — {номер вакансии
-    hh: нелинейная вакансия}: закреплённая подписана ею (nl_vacancy) — её отклики идут туда, а не в «Отклики»."""
+    hh: нелинейная вакансия}: закреплённая подписана ею (nl_vacancy) — её отклики идут туда, а не в «Отклики». pool —
+    {номер вакансии hh: сколько её карточек в «Откликах» можно убрать} — для кнопки у выключенной вакансии. active — идут ли отклики,
+    previous — что с прежними (previous_state), configured — руководитель эту вакансию уже трогал."""
     row = row or {}
     report = row.get('cursor') or {}
     settings = row.get('settings') or {}
     bridge = report.get('bridge') or {}
     seen_at = parse_moment(bridge.get('seen_at'))
-    links = nl_links or {}
+    links, pool = nl_links or {}, pool or {}
     vacancies = []
     for item in report.get('vacancies') or []:
         rule = vacancy_rule(settings, item.get('id'))
         linked = links.get(str(item.get('id')))
         vacancies.append(dict(item, on=rule['on'], vacancy_id=rule['vacancy_id'], auto_responses=rule['auto_responses'],
+                              active=rule['active'] or bool(rule['on'] and linked),
+                              configured=str(item.get('id')) in _vacancy_rules(settings),
+                              pool=int(pool.get(str(item.get('id'))) or 0),
+                              previous=None if linked else previous_state(settings, item.get('id')),
                               tracked_since=rule['since'].isoformat(timespec='minutes') if rule['since'] else None,
                               nl_vacancy={'id': linked['id'], 'title': linked['title']} if linked else None))
     return {
@@ -464,4 +554,5 @@ def view(row, now, nl_links=None):
         'version': bridge.get('version'),
         'account': report.get('account') or {},
         'vacancies': vacancies,
+        'previous_days': PREVIOUS_DAYS,
     }

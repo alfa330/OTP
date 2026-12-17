@@ -274,6 +274,8 @@ class FakePortal:
         self.auto_on = None
         # Закреплённые за «Нелинейными вакансиями»: с какого момента дочитать (портал с hh/1.10.0); None — поля нет.
         self.backfill = None
+        # Вакансии, чьи отклики порталу нужны (портал с hh/1.12.0); None — прежний портал, поля нет.
+        self.on = None
         self.next_poll = 180
         # Задания поиска по базе резюме (hh/1.4.0): обработчик задаёт тест; missing_tasks — портал старой версии.
         self.tasks_handler = None
@@ -295,6 +297,8 @@ class FakePortal:
             settings['auto_on'] = list(self.auto_on)
         if self.backfill is not None:
             settings['backfill'] = dict(self.backfill)
+        if self.on is not None:
+            settings['on'] = list(self.on)
         return {'results': [{'topic_id': item['topic_id'], 'outcome': 'created'} for item in payload['items']],
                 'settings': settings, 'next_poll_sec': self.next_poll}
 
@@ -788,6 +792,41 @@ class HhBridgeTests(unittest.TestCase):
         last = self.portal.payloads[-1]
         self.assertEqual(([i['topic_id'] for i in last['items']], last['session']), (['5000000005'], 'ok'))
         self.assertEqual((last['items'][0]['resume']['title'], last['items'][0]['letter']), ('Оператор call-центра', None))
+
+    def test_only_enabled_vacancies_are_read(self):
+        """Владелец 17.12.2026: «новые вакансии не попадали в воронку автоматически а только после включения и выбора
+        вакансии». Портал с hh/1.12.0 называет нужные вакансии (settings.on): новую, которой там нет, мост показывает
+        порталу в списке кабинета, но не читает — ни счётчиков, ни выдачи, ни резюме, и на hh её отклики остаются
+        непросмотренными. Включили — отклики с этой минуты; попросили прежние — дочитывает. Прежний портал списка не шлёт
+        — читаются все, кроме выключенных, как раньше."""
+        self.portal.off, self.portal.on = [], []
+        bridge = self.bridge()
+        bridge.cycle()
+        bridge.cycle()
+        self.assertEqual([v['id'] for v in self.portal.payloads[1]['vacancies']], [OPERATOR, MARKETER])   # руководитель видит обе
+        self.assertEqual([i for p in self.portal.payloads for i in p['items']], [])
+        self.assertEqual({path for path, _params in self.http.calls}, {'/employer/vacancies'})             # больше ничего не открыто
+        self.assertEqual(bridge.on, set())
+        # Оператора включили в 12:15: отклик 12:20 — да, 12:09 — нет; маркетолога мост по-прежнему не трогает.
+        self.portal.on, self.portal.since_by_vacancy = [OPERATOR], {OPERATOR: '2026-11-23T12:15:00+05:00'}
+        bridge.cycle()                                                      # портал называет оператора
+        bridge.cycle()
+        self.assertEqual([i['topic_id'] for p in self.portal.payloads for i in p['items']], ['5000000003'])
+        asked = {str(params.get('vacancyId')) for path, params in self.http.calls if path.startswith('/shards/')}
+        self.assertEqual(asked, {OPERATOR})
+        # «Перенести прежние» — отклики до включения доходят, уже отданное не повторяется.
+        self.portal.since_by_vacancy = self.portal.backfill = {OPERATOR: '2026-11-23T12:00:00+05:00'}
+        bridge.cycle()
+        bridge.cycle()
+        self.assertIn('5000000002', [i['topic_id'] for i in self.portal.payloads[-1]['items']])
+        self.assertNotIn('5000000003', [i['topic_id'] for i in self.portal.payloads[-1]['items']])
+        # Выключенная сильнее списка нужных; портал откатили — списка нет, читаются все, кроме выключенных.
+        bridge.off, bridge.on = {OPERATOR}, {OPERATOR, MARKETER}
+        self.assertEqual([bridge._tracked(v) for v in (OPERATOR, MARKETER, '1')], [False, True, False])
+        self.portal.on = None
+        bridge.cycle()
+        self.assertIsNone(bridge.on)
+        self.assertEqual([bridge._tracked(v) for v in (OPERATOR, MARKETER, '1')], [True, True, True])
 
     def test_vacancy_tracked_later_brings_only_responses_after_it(self):
         """Вакансию включили в «Настройках» позже общей отсечки — мост отдаёт порталу только её отклики после минуты

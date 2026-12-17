@@ -1081,6 +1081,19 @@ _STATEMENTS = [
     )
     """,
     "CREATE INDEX IF NOT EXISTS idx_hiring_notify_sources_source ON hiring_notify_sources (source_id)",
+    # Резерв убранных карточек: строка таблицы до удаления, целиком. Завели её разовые уборки декабря 2026 (карточки hh не
+    # по операторам, карточки уволенного рекрутера); с 17.12.2026 сюда же складывает кнопка «Убрать» у выключенной вакансии
+    # hh (queries.hh_purge_cards) — ошибочно убранное можно вернуть.
+    """
+    CREATE TABLE IF NOT EXISTS hiring_purge_backup (
+        id          BIGSERIAL PRIMARY KEY,
+        purged_at   TIMESTAMP NOT NULL DEFAULT (NOW() AT TIME ZONE 'Asia/Almaty'),
+        table_name  VARCHAR(40) NOT NULL,
+        card_id     INTEGER,
+        row_data    JSONB NOT NULL,
+        reason      TEXT
+    )
+    """,
 ]
 
 
