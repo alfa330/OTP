@@ -31483,11 +31483,6 @@ def _szov_line_detail_page(range_from, range_to, minute_from, minute_to, page, p
     else:
         station_total, station_moment = _szov_station_read(
             station_rows.detail_count, range_from, range_to, minute_from, minute_to, station_moment)
-    if not station_total:
-        return _oktell_billing_build_detail_page(
-            _oktell_fetch_billing_detail_page(range_from, range_to, minute_from, minute_to, page, per_page,
-                                              oktell_snapshot),
-            page, per_page, oktell_snapshot)
 
     def oktell_page(number, size):
         return _szov_oktell_part(
@@ -31497,6 +31492,8 @@ def _szov_line_detail_page(range_from, range_to, minute_from, minute_to, page, p
                 number, size, oktell_snapshot),
             range_from, _oktell_billing_build_detail_page([], number, size, oktell_snapshot))
 
+    if not station_total:
+        return oktell_page(page, per_page)
     head = oktell_page(1, 1)
     oktell_total = head['pagination']['total']
     oktell_snapshot = head['snapshot_id']

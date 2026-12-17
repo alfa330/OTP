@@ -218,6 +218,17 @@ class MonolithTests(unittest.TestCase):
         page = ns['_szov_line_detail_page'](MOVED, MOVED, 0, 1439, 1, 50)
         self.assertEqual((page['snapshot_id'], page['pagination']['total']), (77, 1))
 
+    def test_detail_of_a_day_without_calls_is_empty_and_not_an_error(self):
+        """18.12.2026, первые часы после переноса: на станции ещё ни звонка, Oktell выключен — раздел отвечал 502."""
+        ns = self.namespace(first_day=MOVED, station={'detail_count': (0, None)},
+                            oktell={'detail': RuntimeError('HTTP 500')})
+        page = ns['_szov_line_detail_page'](MOVED, MOVED, 0, 1439, 1, 25)
+        self.assertEqual((page['rows'], page['snapshot_id']), ([], None))
+        self.assertEqual(page['pagination'], {'page': 1, 'per_page': 25, 'total': 0, 'total_pages': 0})
+        before = MOVED - timedelta(days=1)
+        with self.assertRaises(RuntimeError):
+            ns['_szov_line_detail_page'](before, MOVED, 0, 1439, 1, 25)
+
 
 class SnapshotNumberTests(unittest.TestCase):
     """Снимок «Детализации» — одно число на оба источника: экран возвращает его как есть."""
