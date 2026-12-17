@@ -10,6 +10,7 @@ import DialListAnalytics from './DialListAnalytics';
 import DialListOutcomesPanel from './DialListOutcomesPanel';
 import DialListScriptPanel from './DialListScriptPanel';
 import DialListCallsExport from './DialListCallsExport';
+import DialListWorkTimeExport from './DialListWorkTimeExport';
 import { activationCallsTitle } from './callsExport';
 import DialListInformerPanel from './DialListInformerPanel';
 import { focusSubtitleNote, focusWaitingText } from './batchFocus';
@@ -39,6 +40,7 @@ import { currentMonthKey } from './tezSuccesses';
  * водителей» (загрузка файла ФИО + телефон + ИИН), «Журнал», «Настройки» и
  * «Скрипт». Отдел выбирается в шапке; если он один — выбора нет. Там же —
  * «Детализация»: звонки отдела за период в Excel (DialListCallsExport, 15.10.2026).
+ * «Время работы»: сколько часов отработали на обзвоне, с выбором отдела и сотрудников (DialListWorkTimeExport, 17.12.2026).
  *
  * Глава «Регионов» (группа «Фронт офисов», её люди на линиях удалённого КЦ) видит раздел
  * только отчётами своей группы: сервер отдаёт ей report_groups, и экран — шапка с
@@ -493,6 +495,17 @@ const DialListView = ({ user, showToast, apiBaseUrl, withAccessTokenHeader, canE
                                 fileTitle={activation ? activationCallsTitle(selected.department_name) : undefined}
                             />
                         )}
+                        {/* Сколько часов отработали на обзвоне подписания (владелец, 17.12.2026) — только «Удаленный КЦ»:
+                            правило пауз — его телефона. */}
+                        {selected && !tez && (
+                            <DialListWorkTimeExport
+                                apiBaseUrl={apiBaseUrl}
+                                authHeaders={authHeaders}
+                                departmentId={selected.department_id}
+                                showToast={showToast}
+                                ownGroups={reportsOnly}
+                            />
+                        )}
                     </div>
                 </div>
 
@@ -578,10 +591,10 @@ const DialListView = ({ user, showToast, apiBaseUrl, withAccessTokenHeader, canE
                     <div className="mx-auto grid h-12 w-12 place-items-center rounded-2xl bg-blue-50 text-blue-600">
                         <FaIcon className="fas fa-file-excel" style={{ width: 18, height: 18 }} />
                     </div>
-                    <div className="mt-3 text-[14px] font-semibold text-slate-800">Детализация звонков вашей группы</div>
+                    <div className="mt-3 text-[14px] font-semibold text-slate-800">Отчёты вашей группы</div>
                     <div className="mx-auto mt-1 max-w-md text-[12.5px] text-slate-500">
-                        Нажмите «Детализация» и выберите дни — скачается Excel со звонками сотрудников группы на линиях
-                        удалённого КЦ и итогами по каждому.
+                        «Детализация» — звонки сотрудников группы на линиях удалённого КЦ, «Время работы» — сколько часов
+                        они отработали на обзвоне. Выберите дни — скачается Excel.
                     </div>
                 </div>
             )}
