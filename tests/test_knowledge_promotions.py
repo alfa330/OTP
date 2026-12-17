@@ -16,6 +16,8 @@ tests/test_knowledge_promotions_postgres.py. Акции, парки и номе�
 
 import json
 import sys
+import threading
+import time
 import unittest
 from datetime import date, datetime
 from pathlib import Path
@@ -215,15 +217,24 @@ class RankingTests(unittest.TestCase):
         return [row['chunk_id'] for row in rows]
 
     def test_words_settle_a_tie_but_do_not_overrule_the_meaning(self):
-        rated = ranking.rate(rows_of((0.80, 0), (0.79, 9.0), (0.70, 18.0)))
-        # 0.79 со словами обходит 0.80 без них, а 0.70 с лучшими словами — нет.
+        rated = ranking.rate(rows_of((0.80, 0), (0.795, 9.0), (0.77, 18.0)))
+        # 0.795 со словами обходит 0.80 без них, а 0.77 с лучшими словами — нет: длинный
+        # скрипт, где слова вопроса просто встречаются чаще, ответа не вытесняет.
         self.assertEqual(self.ids(rated), [2, 1, 3])
         self.assertTrue(all(0 <= row['relevance'] <= 1 for row in rated))
 
     def test_the_tail_is_cut_by_distance_not_filled_up_to_the_limit(self):
-        rows = ranking.rate(rows_of((0.85, 0), (0.84, 0), (0.70, 0), (0.69, 0)))
+        rows = ranking.rate(rows_of((0.85, 0), (0.84, 0), (0.83, 0), (0.82, 0), (0.81, 0), (0.76, 0), (0.70, 0)))
         kept, dropped = ranking.select(rows, limit=8, max_chars=6000)
-        self.assertEqual((self.ids(kept), dropped), ([1, 2], {'relevance': 2}))
+        self.assertEqual((self.ids(kept), dropped), ([1, 2, 3, 4, 5], {'relevance': 2}))
+
+    def test_a_strong_first_fragment_does_not_cut_the_rest_of_the_answer(self):
+        """17.12.2026, свежий вопрос из журнала: «как пополнить баланс: способы, где раздел» —
+        при сильном первом куске «Способы пополнения» отрезались, ответ приходил из одного."""
+        rows = ranking.rate(rows_of((0.86, 0), (0.77, 0), (0.76, 0), (0.68, 0)))
+        kept, dropped = ranking.select(rows, limit=8, max_chars=6000)
+        # До пяти кусков отрыв вдвое больше — но не любой: 0.68 о другом.
+        self.assertEqual((self.ids(kept), dropped), ([1, 2, 3], {'relevance': 1}))
 
     def test_without_the_vector_nothing_is_cut_by_distance(self):
         rows = ranking.rate([dict(row, similarity=None) for row in rows_of((0, 9.0), (0, 1.0))])
@@ -547,6 +558,31 @@ class RunWithPromotionsTests(unittest.TestCase):
         self.assertEqual(_RunPatches(self, articles=[weak], directory=[]).run('погода')['status'], 'no_data')
         named = dict(weak, found_by=[0, 1])
         self.assertEqual(_RunPatches(self, articles=[named], directory=[]).run('цепочка')['status'], 'ok')
+
+    def test_a_slow_vector_is_not_waited_for_until_the_partner_hangs_up(self):
+        """16–17.12.2026: 50 вызовов из 4 102 партнёр оборвал на 15-й секунде — ждали Google."""
+        gate = threading.Event()
+        self.addCleanup(gate.set)
+
+        def slow(question):
+            gate.wait(5)
+            return [0.1] * 3
+
+        row = article_row(score=9.0, found_by=[0], similarity=None)
+        patches = _RunPatches(self, articles=[row], directory=[])
+        started = time.monotonic()
+        with patch.object(knowledge_search, 'VECTOR_SECONDS', 0.05), self.assertLogs(level='WARNING'):
+            result = patches.run('цепочка', embed=slow)
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertIsNone(patches.calls['search_vector'])
+        self.assertEqual((result['status'], result['vector_error']), ('ok', 'не посчитан за 0.05 с'))
+
+    def test_the_vector_is_counted_once_and_handed_to_the_search(self):
+        asked = []
+        patches = _RunPatches(self, articles=[article_row()], directory=[])
+        result = patches.run('цепочка', embed=lambda question: asked.append(question) or [0.5])
+        self.assertEqual((asked, patches.calls['search_vector'], result['vector_error']),
+                         (['цепочка'], [0.5], None))
 
     def test_a_failed_similarity_does_not_take_the_answer_away(self):
         rows = [article_row(chunk_id=1, article_id=1, text='первый', similarity=0.80),

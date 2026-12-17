@@ -306,6 +306,7 @@ class _RunPatches:
         self.calls['search'] = {'article_ids': article_ids, 'query': query, 'limit': limit,
                                 'per_article': per_article, 'candidates': candidates,
                                 'min_similarity': min_similarity}
+        self.calls['search_vector'] = query_vector
         return {'rows': [dict(row) for row in self.articles], 'branches': {'lexical': 1},
                 'word_scores': dict(self.words), 'degraded': False}
 
@@ -321,8 +322,9 @@ class _RunPatches:
         for item in self.patches:
             item.start()
         try:
+            kwargs.setdefault('embed', lambda _q: None)
             return knowledge_search.run(MagicMock(), key=SZOV_KEY, question=question, park_id=5,
-                                        embed=lambda _q: None, on_date=TODAY, **kwargs)
+                                        on_date=TODAY, **kwargs)
         finally:
             for item in reversed(self.patches):
                 item.stop()

@@ -224,6 +224,12 @@ FUZZY_THRESHOLD = 0.45
 # Короткие слова не берём: у слова из пяти букв триграмм слишком мало, и
 # близость 0,45 набирает половина корпуса.
 FUZZY_MIN_WORD = 6
+# Незнакомых слов больше — ветка молчит. Она для ОДНОЙ перепутанной буквы в имени, а не для
+# фразы, которой вика не знает: такую (казахский вопрос — чаще всего) правило одной статьи всё
+# равно гасит, но сперва каждое слово сравнивается со всеми кусками. Замер на проде 17.12.2026,
+# 154 вопроса партнёрского ИИ, 620 кусков: при трёх словах и больше — от 0,5 до 2,2 с, и ни
+# одной верной находки.
+FUZZY_MAX_UNKNOWN = 2
 # Сколько кусков ветка приносит максимум. Найденным случаям хватает одного;
 # потолок стоит, чтобы имя, размазанное по статье (8 кусков со словом
 # «Донгелек»), не выело весь контекст.
@@ -249,6 +255,7 @@ near AS (
                word_similarity(u.w, {fold_chunk}) AS wsim
           FROM unknown u
           JOIN wiki_ai_chunks c ON c.article_id = ANY(%(article_ids)s)
+         WHERE (SELECT count(*) FROM unknown) <= %(max_unknown)s
     ) scored
      WHERE wsim >= %(threshold)s
 ),
@@ -476,6 +483,7 @@ def search_fuzzy(cursor, *, article_ids, query, limit=FUZZY_LIMIT,
         'words': words,
         'article_ids': ids,
         'threshold': float(threshold),
+        'max_unknown': FUZZY_MAX_UNKNOWN,
         'limit': int(limit),
     })
     columns = ('chunk_id', 'article_id', 'title', 'slug', 'chunk_idx',

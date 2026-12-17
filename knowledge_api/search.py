@@ -41,6 +41,7 @@ classifier_rows; статьи — wiki/ai/retrieve.search_hybrid), в права
 
 import logging
 import re
+from concurrent.futures import ThreadPoolExecutor
 
 from wiki import offices as wiki_offices
 from wiki import park_cards as wiki_park_cards
@@ -74,6 +75,12 @@ CANDIDATES = 48
 # Иначе три места статьи «Все акции» занимали архивные куски чужих парков,
 # сито их выбрасывало — и действующий кусок той же статьи уже не возвращался.
 POOL = 4 * CANDIDATES
+
+# Сколько ждать вектор вопроса. Дольше — ищем словами и говорим об этом (degraded):
+# партнёр обрывает вызов через 15 с, и за 16–17.12.2026 так пропало 50 ответов из 4 102 —
+# ждали Google. Потоки — ради этого срока; заодно, пока вектор считается, читаются права.
+VECTOR_SECONDS = 4.0
+_VECTORS = ThreadPoolExecutor(max_workers=8, thread_name_prefix='knowledge-vector')
 
 # Номер ветки поиска → слово в ответе партнёру (wiki/ai/retrieve.py, directory.py).
 FOUND_BY = {0: 'words', 1: 'meaning', 2: 'typo', 3: 'title', 4: 'directory'}
@@ -269,6 +276,19 @@ def journal_fragments(fragments):
             for item in fragments]
 
 
+def awaited_vector(pending):
+    """(вектор вопроса, None) или (None, причина) — тогда ищем словами."""
+    try:
+        return pending.result(timeout=VECTOR_SECONDS), None
+    except Exception as error:                           # noqa: BLE001
+        if not pending.done():
+            reason = 'не посчитан за %g с' % VECTOR_SECONDS
+        else:
+            reason = str(error).splitlines()[0][:200] if str(error) else type(error).__name__
+        logging.warning('knowledge_api: вектор вопроса не посчитан, ищем словами: %s', reason)
+        return None, reason
+
+
 def _empty(status, park=None):
     return {'status': status, 'park': park_public(park) if park else None, 'fragments': [],
             'notes': [], 'degraded': False, 'vector_error': None, 'branches': {},
@@ -398,16 +418,10 @@ def run(cursor, *, key, question, park_id=None, park=None, limit=DEFAULT_LIMIT, 
     if park.get('status') != 'active':
         return _empty('park_unavailable', park)
     space_id = park['space_id']
+    pending = _VECTORS.submit(embed or ai_embed.embed_query, question)
     scope = perimeter.scope(cursor, ctx, space_id)
     article_ids = scope['article_ids']
-
-    query_vector = None
-    vector_error = None
-    try:
-        query_vector = (embed or ai_embed.embed_query)(question)
-    except Exception as error:                           # noqa: BLE001
-        vector_error = str(error).splitlines()[0][:200] if str(error) else type(error).__name__
-        logging.warning('knowledge_api: вектор вопроса не посчитан, ищем словами: %s', vector_error)
+    query_vector, vector_error = awaited_vector(pending)
 
     # Порядок важен: сито парка и свежесть — до оценки и отбора, иначе места и
     # отрыв от лучшего считались бы по кускам, которые потом выпадут.

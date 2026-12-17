@@ -120,6 +120,13 @@ words AS ("""
         self.assertGreaterEqual(rows[0]['fuzzy'], FUZZY_THRESHOLD)
         self.assertTrue(rows[0]['fuzzy_hit'])
 
+    def test_a_phrase_the_wiki_does_not_know_is_not_a_typo(self):
+        """Три незнакомых слова — ветка молчит, хотя одно из них и есть искажённое имя: на
+        проде такие вопросы (казахские чаще всего) стоили до 2,2 с и ничего верного не дали."""
+        self.assertEqual([1], [item['chunk_id'] for item in self.run_fuzzy(
+            'Лимонапад қалдырды')])
+        self.assertEqual([], self.run_fuzzy('Лимонапад қалдырды жолаушы'))
+
     def test_exact_name_is_left_to_the_lexical_branch(self):
         """Слово, которое вика знает, ветка не трогает: добор бы дал соседей."""
         self.assertEqual([], self.run_fuzzy('Что за акция Лимонопад?'))
