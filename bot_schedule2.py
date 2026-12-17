@@ -24070,12 +24070,23 @@ def operator_transfer_targets_endpoint():
             message, status_code = auth_error
             return jsonify({"error": message}), status_code
         from phone_transfer import build_targets, list_colleagues
+        import phone_controls
+        # Перевод решает отдел сотрудника (владелец 18.12.2026: у СЗоВ перевода нет, на СЗоВ переводит только Основа
+        # отдела продаж). Отказ видит и телефон до 3.22.83: он кнопку не прячет, но список берёт отсюда.
+        _department_id, department_code = db.get_user_department(requester_id)
+        if not phone_controls.controls_for(department_code)['transfer']:
+            return jsonify({"error": phone_controls.TRANSFER_OFF_TEXT}), 403
         # Линия — та, на которой телефон зарегистрирован сейчас (сидящий на линии другого отдела — её АТС).
         account = _dial_list_line_account(requester_id) or db.get_user_sip_account(requester_id)
         provider = account.get("provider") or 'asterisk'
         server = (account.get("main") or {}).get("server") or ''
         with db._get_cursor() as cursor:
             colleagues = list_colleagues(cursor, requester_id, provider, server)
+        if colleagues:
+            group = (db.get_operator_status_groups([int(requester_id)], _current_almaty_datetime().date())
+                     .get(int(requester_id)) or {}).get('status_group')
+            codes = {d.get('id'): d.get('code') for d in (db.get_departments() or [])}
+            colleagues = phone_controls.filter_colleagues(colleagues, department_code, group, codes)
         try:
             live = db.get_operator_live_statuses([row[0] for row in colleagues])
         except Exception:
@@ -24190,8 +24201,14 @@ def operator_sip_settings_endpoint():
                 # Журнал звонков Тез КЦ (#469, п. 2): {"enabled": true} — вкладка «Журнал звонков» (ОП и ТП Тез).
                 # null — вкладки нет; телефон до 3.22.71 ключ не читает. Сбой расчёта — null.
                 "call_journal": _dial_list_call_journal_phone_settings(requester_id),
+                # Что можно в звонке (владелец 18.12.2026, phone_controls): перевод, конференция, запись на свой
+                # компьютер, видео, импорт и экспорт контактов. Телефон до 3.22.83 ключ не читает. Сбой — ключа нет,
+                # телефон оставляет то, что у него уже есть.
+                "controls": _icore_phone_controls(requester_id),
             }
         }
+        if payload["settings"]["controls"] is None:
+            del payload["settings"]["controls"]
         # Набор посчитать не удалось (сбой базы) — ключ не шлём вовсе. null телефон
         # записал бы в реестр как «набора нет», и после разового сбоя на последнем
         # обновлении дня оператор Основы стартовал бы завтра в «Исходе» с DND на
@@ -59859,6 +59876,18 @@ def _icore_phone_idle_rule(user_id=None):
         rule = icore_phone_statuses.normalize_phone_settings(None)
         rule['enabled'] = False
         return rule
+
+
+def _icore_phone_controls(user_id):
+    """Блок controls для /api/operator/sip_settings — {возможность: разрешена ли} по отделу сотрудника
+    (phone_controls). None — посчитать не удалось: ключ не шлём, а не «всё можно»."""
+    try:
+        import phone_controls
+        _department_id, department_code = db.get_user_department(int(user_id))
+        return phone_controls.controls_for(department_code)
+    except Exception:
+        logging.exception("iCORE Phone: не удалось собрать controls для %s", user_id)
+        return None
 
 
 def _icore_phone_status_profile(user_id, provider):
