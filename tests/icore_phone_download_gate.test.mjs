@@ -4,6 +4,8 @@
 // которых посадили на линию в разделе «Удаленный КЦ» (вкладка «Линии»). Прежний
 // круг — отдел продаж, Тез КЦ, отдел удалённого КЦ и глобальные админы — остаётся.
 // 10.10.2026: «всем супервайзерам СЗоВ добавить кнопку Скачать icore phone».
+// 18.12.2026: «всем СЗоВ добавь кнопку Скачать icore phone» — линия отдела переезжает на FreePBX,
+// и телефон нужен всему отделу.
 //
 // Исполняем НАСТОЯЩЕЕ объявление canDownloadIcorePhone из App.jsx над профилем в том
 // виде, в каком его отдаёт сервер (_get_user_payload), а не переписываем условие в
@@ -87,10 +89,10 @@ test('глава СЗоВ видит кнопку — при любой базо
     assert.equal(flags.isScopedDepartmentHead, true);
 });
 
-test('рядовым сотрудникам и тренерам СЗоВ кнопка не положена', () => {
-    assert.equal(canDownload(profile()), false);
-    assert.equal(canDownload(profile({ role: 'trainee' })), false);
-    assert.equal(canDownload(profile({ role: 'trainer' })), false);
+test('весь СЗоВ видит кнопку: линия отдела на FreePBX (с 12.2026)', () => {
+    for (const role of ['operator', 'trainee', 'trainer']) {
+        assert.equal(canDownload(profile({ role })), true, role);
+    }
 });
 
 test('супервайзеры СЗоВ видят кнопку (с 10.10.2026)', () => {
@@ -126,15 +128,15 @@ test('глава другого отдела кнопку не получает'
 });
 
 test('сотрудник любого отдела, посаженный на линию, видит кнопку', () => {
-    assert.equal(canDownload(profile({ dial_list_line_member: true })), true);
-    assert.equal(canDownload(profile({ department_id: 909, department_code: 'front_office', dial_list_line_member: true })), true);
+    const manager = (overrides) => profile({ department_id: 909, department_code: 'front_office', ...overrides });
+    assert.equal(canDownload(manager({ dial_list_line_member: true })), true);
     // Человек без отдела на линии — тоже.
     assert.equal(canDownload(profile({ department_id: null, department_code: null, dial_list_line_member: true })), true);
     // Сняли с линии — сервер отдаёт false, кнопки снова нет.
-    assert.equal(canDownload(profile({ department_id: 909, department_code: 'front_office', dial_list_line_member: false })), false);
+    assert.equal(canDownload(manager({ dial_list_line_member: false })), false);
     // Флаг — только булев true от сервера: поля нет или оно не булево — кнопки нет.
     for (const value of [undefined, null, 'true', 1, {}]) {
-        assert.equal(canDownload(profile({ dial_list_line_member: value })), false, String(value));
+        assert.equal(canDownload(manager({ dial_list_line_member: value })), false, String(value));
     }
 });
 

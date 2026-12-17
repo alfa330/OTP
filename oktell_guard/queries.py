@@ -4,8 +4,7 @@
 транзакцией, ни соединением — как в crm/queries.py.
 
 Логин агента = логин человека в Oktell, и ищется он ТОЛЬКО среди сотрудников
-СЗоВ: кабинет из «Настроек SIP», а без кабинета — `users.sip_number`
-(см. OKTELL_LOGIN_SQL).
+СЗоВ: кабинет из «Настроек SIP» (см. OKTELL_LOGIN_SQL).
 
 Отдел продаж (iCORE Phone) живёт в своих таблицах oktell_guard_phone_*: его
 запросы ниже, в разделе «Отдел продаж», и Oktell-запросов не касаются.
@@ -193,13 +192,11 @@ INACTIVE_STATUSES = ('fired', 'dismissal')
 # уволенному, и туда же уходили его выбросы.
 OKTELL_DEPARTMENT_CODE = 'szov'
 
-# Кабинет — первым: ровно этим логином агент входит в Oktell (/config) и ровно его
-# присылает обратно (cookie __oktelllogin). С 21.09 карточка СЗоВ ведёт только
-# кабинет, а users.sip_number при сохранении не трогает — у 21 человека он пуст,
-# у одного устарел. users.sip_number — запасной, пока кабинет не завели: до 21.09
-# логином был он. Требует `u` = users и LEFT JOIN `oka` = oktell_user_accounts.
-OKTELL_LOGIN_SQL = ("COALESCE(NULLIF(btrim(oka.cabinet_login), ''), "
-                    "NULLIF(btrim(u.sip_number), ''))")
+# Только кабинет: ровно этим логином агент входит в Oktell (/config) и ровно его
+# присылает обратно (cookie __oktelllogin). До 18.12.2026 запасным был users.sip_number —
+# у СЗоВ там лежал логин Oktell; теперь это номер FreePBX (перенос линии), и без кабинета
+# логина Oktell у человека нет. Требует LEFT JOIN `oka` = oktell_user_accounts.
+OKTELL_LOGIN_SQL = "NULLIF(btrim(oka.cabinet_login), '')"
 
 _EMPLOYEES_SQL = """
     SELECT u.id,

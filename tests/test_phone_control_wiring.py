@@ -77,7 +77,7 @@ class StatusEventGateTests(unittest.TestCase):
         self.assertLess(table.index('event.stopPropagation();'),
                         table.index('openMenu(row.id, row.name, event.currentTarget);'))
         self.assertIn('<PhoneControlMenu', table)
-        line = view[view.index('function OpLineWallboard('):view.index('function OpChatBoard(')]
+        line = view[view.index('export function StationLineBoard('):view.index('function OpChatBoard(')]
         self.assertIn('const control = useMemo(() => ({ apiBaseUrl, withAccessTokenHeader, showToast, onDone: refresh }),',
                       line)
         self.assertEqual(2, line.count('control={control}'), 'встроенное табло и на весь экран')

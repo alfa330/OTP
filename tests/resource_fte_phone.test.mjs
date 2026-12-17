@@ -109,7 +109,7 @@ test('минуты в часы и длительность', () => {
   assert.equal(formatPhoneDuration(45), '45 мин');
 });
 
-test('на телефоне «Биллинг Oktell» называется просто «Биллинг»', () => {
-  assert.equal(phoneTabLabel({ key: 'oktell_billing', label: 'Биллинг Oktell' }), 'Биллинг');
+test('вкладка биллинга называется «Биллинг» — на телефоне и на компьютере', () => {
+  assert.equal(phoneTabLabel({ key: 'oktell_billing', label: 'Биллинг' }), 'Биллинг');
   assert.equal(phoneTabLabel({ key: 'overview', label: 'Обзор' }), 'Обзор');
 });

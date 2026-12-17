@@ -1,10 +1,11 @@
-"""Логин Oktell ищется только среди сотрудников СЗоВ — кабинет, без него sip_number.
+"""Логин Oktell ищется только среди сотрудников СЗоВ и только в «Кабинете Oktell».
 
 Решение владельца 24.09.2026: «не перемешивай SIP-номера с другими разделами,
 только раздел СЗоВ — чтобы для Oktell подтягивалось только с него». До правки
 агент с кабинетным логином оператора СЗоВ приписывался уволенной сотруднице ОП,
 у которой в users.sip_number то же число — номер её АТС, а оператор с кабинетом
-и пустым sip_number не узнавался вовсе. Люди и логины в тестах выдуманы.
+и пустым sip_number не узнавался вовсе. С 18.12.2026 и у СЗоВ users.sip_number —
+номер FreePBX, а не логин Oktell. Люди и логины в тестах выдуманы.
 """
 
 import inspect
@@ -33,9 +34,10 @@ class ScriptedCursor:
 _RULE_COLUMNS = ('user_id', 'name', 'threshold_s', 'enabled')
 
 
-def test_the_login_rule_prefers_the_cabinet_and_falls_back_to_sip():
-    sql = queries.OKTELL_LOGIN_SQL
-    assert sql.index('oka.cabinet_login') < sql.index('u.sip_number')
+def test_the_login_is_the_cabinet_and_never_the_phone_number():
+    """Номер FreePBX, принятый за логин Oktell, показывал бы «вход есть» тому, у кого его нет."""
+    assert 'oka.cabinet_login' in queries.OKTELL_LOGIN_SQL
+    assert 'sip_number' not in queries.OKTELL_LOGIN_SQL
     assert queries.OKTELL_DEPARTMENT_CODE == 'szov'
 
 

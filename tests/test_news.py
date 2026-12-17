@@ -1766,9 +1766,8 @@ class NewsOktellSipWarningTests(unittest.TestCase):
     def test_the_check_is_about_the_oktell_login_of_szov(self):
         """«Данные Oktell» у человека — логин Oktell по правилу ограничителя:
         только СЗоВ (решение владельца 24.09.2026 — «не перемешивай SIP-номера
-        с другими разделами»), кабинет из «Настроек SIP», без него — sip_number.
-        По одному users.sip_number оператор с заведённым кабинетом значился «без
-        номера», а номер АТС ОП засчитывался как вход в Oktell."""
+        с другими разделами»), кабинет из «Настроек SIP». По users.sip_number
+        номер FreePBX засчитывался бы как вход в Oktell."""
         source = _read('news', 'queries.py')
         body = source[source.index('def audience_sip_check('):]
         body = body[:body.index('\ndef ', 10)]

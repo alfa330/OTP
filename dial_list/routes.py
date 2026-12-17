@@ -353,7 +353,7 @@ def build_dial_list_blueprint(*, db, require_api_key, build_cors_preflight_respo
                               department_code_of=None, service=None, tez_leads_mirror=None,
                               is_global_admin=None, excel_text_warning=None, informer_service=None,
                               qr_locked=None, qr_granted=None, call_journal_client=None,
-                              activation_viewer=None):
+                              activation_viewer=None, phone_relogin=None):
     """resolve_requester() -> (requester_id, requester_row, error|None);
     is_admin_role(role) -> bool; headed_department_ids(requester_id) -> iterable[int];
     is_global_admin(requester_id, role) -> bool — администратор всей компании, а не глава отдела
@@ -367,6 +367,8 @@ def build_dial_list_blueprint(*, db, require_api_key, build_cors_preflight_respo
     tez_leads_mirror(department_id, requester_id, file_name, raw_bytes, file_ext, period) -> dict —
     тот же файл базы автообзвона Тез ещё и в «Базу лидов ОП TEZ» (владелец, 15.10.2026: одна
     загрузка на обе); не передан — только в раздел;
+    phone_relogin(user_id, requester_id) -> 'logout' | 'busy' | 'session' | '' — телефон сотрудника
+    входит заново, когда посадка или снятие меняют ему АТС (не передан — как раньше, сам);
     excel_text_warning(stream, sqref, sheet_path) — гасит в детализации звонков и выгрузке
     автоинформатора зелёный уголок «Число сохранено как текст» (функция монолита; не передана —
     файл с уголком);
@@ -1124,7 +1126,18 @@ def build_dial_list_blueprint(*, db, require_api_key, build_cors_preflight_respo
             raise DialListError(f"С линии {number} звонит автоинформатор — назначить на неё нельзя", 409)
         result = svc.assign_line(department_id, user_id, payload.get('internal_number'),
                                  changed_by=requester_id, seat_anyone=_seats_anyone())
-        return jsonify({"status": "success", **result}), 200
+        return jsonify({"status": "success", **result, "phone": _relogin(user_id, requester_id)}), 200
+
+    def _relogin(user_id, requester_id):
+        """Сотруднику сменили АТС — его телефон входит заново (phone_control/relogin.py). Посадка уже
+        сделана: сбой связи с телефоном её не отменяет."""
+        if phone_relogin is None:
+            return ''
+        try:
+            return phone_relogin(user_id, requester_id) or ''
+        except Exception:
+            log.exception("dial_list: телефон сотрудника %s не вышел из аккаунта после смены линии", user_id)
+            return ''
 
     @bp.route('/api/dial_list/departments/<int:department_id>/lines/release', methods=['POST', 'OPTIONS'])
     @require_api_key
@@ -1137,8 +1150,8 @@ def build_dial_list_blueprint(*, db, require_api_key, build_cors_preflight_respo
             user_id = int(payload.get('user_id'))
         except (TypeError, ValueError):
             raise DialListError("user_id: число")
-        return jsonify({"status": "success", **svc.release_line(
-            department_id, user_id, changed_by=requester_id, seat_anyone=_seats_anyone())}), 200
+        result = svc.release_line(department_id, user_id, changed_by=requester_id, seat_anyone=_seats_anyone())
+        return jsonify({"status": "success", **result, "phone": _relogin(user_id, requester_id)}), 200
 
     # ── обзвоны (05.12.2026): «должна быть возможность быстро создавать новые обзвоны с изменением деталей проверки» ──
     @bp.route('/api/dial_list/campaigns', methods=['POST', 'OPTIONS'])

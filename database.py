@@ -615,10 +615,10 @@ class Database(CoreMixin, SchemaMixin, ShiftAuctionMixin, ShiftSwapsMixin, Break
             COALESCE(dc.autodial_code, '') AS department_autodial_code,
             COALESCE(dc.autodial_server, '') AS department_autodial_server,
             COALESCE(dc.autodial_base_password, '') AS department_autodial_base_password,
-            -- Своего значения нет — вход в FOP2 по группе: только «Основа» (решение владельца
-            -- 07.12.2026, db.core.SIP_FOP2_DEFAULT_GROUP_MODELS и sip_fop2_default_sql — то же
-            -- правило; сверяет test_fop2_default_sql_matches_the_python_rule).
-            COALESCE(s.fop2_enabled, LOWER(COALESCE(grp.group_model, '')) IN ('op_osnova')) AS fop2_enabled,
+            -- Своего значения нет — вход в FOP2 по группе: «Основа» (решение владельца 07.12.2026)
+            -- и линия СЗоВ (12.2026). db.core.SIP_FOP2_DEFAULT_GROUP_MODELS и sip_fop2_default_sql —
+            -- то же правило; сверяет test_fop2_default_sql_matches_the_python_rule.
+            COALESCE(s.fop2_enabled, LOWER(COALESCE(grp.group_model, '')) IN ('op_osnova', 'operator')) AS fop2_enabled,
             COALESCE(dc.provider, 'asterisk') AS department_provider,
             COALESCE(s.sip_login, '') AS sip_login,
             COALESCE(b.cabinet_login, '') AS binotel_cabinet_login,

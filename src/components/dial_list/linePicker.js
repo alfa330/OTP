@@ -104,11 +104,33 @@ export const canAssignLine = (line, canSeatRobot = false) => Boolean(line) && !l
  * появится после обновления страницы портала, — без этой фразы руководитель велит
  * человеку войти в программу, которую тому неоткуда взять.
  */
-export const assignedToast = (lineNumber, name, guest) => (
-    guest
+export const assignedToast = (lineNumber, name, guest, phone = '') => {
+    const note = phoneReloginNote(phone);
+    if (note) return `Линия ${lineNumber} назначена: ${name}. ${note}`;
+    return guest
         ? `Линия ${lineNumber} назначена: ${name}. Кнопка «Скачать iCore Phone» появится у сотрудника в меню портала после обновления страницы, вход в программу — логином iCORE`
-        : `Линия ${lineNumber} назначена: ${name}. Сотруднику нужно войти в iCORE Phone заново`
-);
+        : `Линия ${lineNumber} назначена: ${name}. Сотруднику нужно войти в iCORE Phone заново`;
+};
+
+export const releasedToast = (lineNumber, phone = '') => {
+    const note = phoneReloginNote(phone);
+    return `Линия ${lineNumber} освобождена${note ? `. ${note}` : ''}`;
+};
+
+/**
+ * Что стало с телефоном сотрудника СЗоВ, которому сменили АТС: обзвон — Binotel, своя линия — FreePBX
+ * (12.2026), а учётку телефон берёт при входе. Говорит сервер (phone_control/relogin.py); пусто —
+ * телефона у человека нет или отдел другой.
+ */
+const PHONE_RELOGIN_NOTES = {
+    logout: 'Телефон вышел из аккаунта — сотруднику нужно войти заново',
+    session: 'При следующем запуске телефон попросит войти',
+    busy: 'Сотрудник в разговоре: после звонка пусть выйдет из аккаунта в телефоне и войдёт снова',
+};
+
+export function phoneReloginNote(phone) {
+    return PHONE_RELOGIN_NOTES[phone] || '';
+}
 
 /**
  * Операторы для фильтра журнала из ответа GET /api/dial_list/departments/<id>/users:

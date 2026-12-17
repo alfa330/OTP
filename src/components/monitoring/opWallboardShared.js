@@ -9,6 +9,7 @@ import {
     formatInt,
     formatMinutes,
     formatPercent,
+    pluralRu,
     slTone,
 } from './szovWallboardShared';
 import { opLeadSyncStaleSeconds } from './opWallboardLeads';
@@ -45,96 +46,115 @@ export const OP_LIVE_POLL_GAP_MS = 30000;
 export const OP_WALLBOARD_SNAPSHOT_PATH = '/api/op_wallboard/snapshot';
 export const OP_WALLBOARD_LIVE_PATH = '/api/op_wallboard/live';
 
-const useBaseOpWallboardSnapshot = createSnapshotFeed({
-    path: OP_WALLBOARD_SNAPSHOT_PATH,
-    pollIntervalMs: OP_POLL_INTERVAL_MS,
-    pollGapMs: () => (liveStore.state.status === 'live' ? OP_LIVE_POLL_GAP_MS : 0),
-});
-
 /*
- * Живой поток — один на страницу, как и опрос снимка: стена и виджет «поверх окон» живут в одном
- * JS-контексте и делят его. Подписчиков нет — соединение закрыто и место на сервере свободно.
+ * Снимок и живой поток одного табло: «Линия» ОП и, с переноса СЗоВ на FreePBX (12.2026), «Линия»
+ * СЗоВ — один движок на сервере, один и здесь. Своё состояние у каждого: потоки двух отделов не
+ * должны подставлять друг другу кадры.
  */
-const liveStore = {
-    state: { patch: null, receivedMs: 0, status: 'idle' },
-    listeners: new Set(),
-    subscribers: 0,
-    stream: null,
-    source: { apiBaseUrl: '', buildHeaders: null },
-    refresh: null,
-    refreshTimer: null,
-};
-
-const patchLive = (next) => {
-    liveStore.state = { ...liveStore.state, ...next };
-    liveStore.listeners.forEach((listener) => listener());
-};
-
-const scheduleSnapshotRefresh = () => {
-    if (liveStore.refreshTimer || typeof window === 'undefined') return;
-    // Разброс: «перечитай» приходит всем стенам разом, а пересчёт снимка — самое тяжёлое на сервере.
-    liveStore.refreshTimer = window.setTimeout(() => {
-        liveStore.refreshTimer = null;
-        liveStore.refresh?.();
-    }, 300 + Math.random() * 700);
-};
-
-const startLive = () => {
-    const { apiBaseUrl, buildHeaders } = liveStore.source;
-    if (!apiBaseUrl || liveStore.stream || typeof fetch === 'undefined') return;
-    liveStore.stream = runSseStream({
-        url: `${apiBaseUrl}${OP_WALLBOARD_LIVE_PATH}`,
-        getHeaders: () => (buildHeaders ? buildHeaders({}) : {}),
-        onEvent: (event, payload) => {
-            if (event === 'live' && payload) patchLive({ patch: payload, receivedMs: Date.now() });
-            else if (event === 'refresh') scheduleSnapshotRefresh();
-        },
-        onState: (status) => patchLive({ status }),
+const createStationBoardFeed = ({ snapshotPath, livePath }) => {
+    const useBaseSnapshot = createSnapshotFeed({
+        path: snapshotPath,
+        pollIntervalMs: OP_POLL_INTERVAL_MS,
+        pollGapMs: () => (liveStore.state.status === 'live' ? OP_LIVE_POLL_GAP_MS : 0),
     });
-};
 
-const stopLive = () => {
-    liveStore.stream?.close();
-    liveStore.stream = null;
-};
+    /*
+     * Живой поток — один на страницу, как и опрос снимка: стена и виджет «поверх окон» живут в одном
+     * JS-контексте и делят его. Подписчиков нет — соединение закрыто и место на сервере свободно.
+     */
+    const liveStore = {
+        state: { patch: null, receivedMs: 0, status: 'idle' },
+        listeners: new Set(),
+        subscribers: 0,
+        stream: null,
+        source: { apiBaseUrl: '', buildHeaders: null },
+        refresh: null,
+        refreshTimer: null,
+    };
 
-const subscribeLive = (listener) => {
-    liveStore.listeners.add(listener);
-    liveStore.subscribers += 1;
-    if (liveStore.subscribers === 1) startLive();
-    return () => {
-        liveStore.listeners.delete(listener);
-        liveStore.subscribers = Math.max(0, liveStore.subscribers - 1);
-        if (liveStore.subscribers === 0) stopLive();
+    const patchLive = (next) => {
+        liveStore.state = { ...liveStore.state, ...next };
+        liveStore.listeners.forEach((listener) => listener());
+    };
+
+    const scheduleSnapshotRefresh = () => {
+        if (liveStore.refreshTimer || typeof window === 'undefined') return;
+        // Разброс: «перечитай» приходит всем стенам разом, а пересчёт снимка — самое тяжёлое на сервере.
+        liveStore.refreshTimer = window.setTimeout(() => {
+            liveStore.refreshTimer = null;
+            liveStore.refresh?.();
+        }, 300 + Math.random() * 700);
+    };
+
+    const startLive = () => {
+        const { apiBaseUrl, buildHeaders } = liveStore.source;
+        if (!apiBaseUrl || liveStore.stream || typeof fetch === 'undefined') return;
+        liveStore.stream = runSseStream({
+            url: `${apiBaseUrl}${livePath}`,
+            getHeaders: () => (buildHeaders ? buildHeaders({}) : {}),
+            onEvent: (event, payload) => {
+                if (event === 'live' && payload) patchLive({ patch: payload, receivedMs: Date.now() });
+                else if (event === 'refresh') scheduleSnapshotRefresh();
+            },
+            onState: (status) => patchLive({ status }),
+        });
+    };
+
+    const stopLive = () => {
+        liveStore.stream?.close();
+        liveStore.stream = null;
+    };
+
+    const subscribeLive = (listener) => {
+        liveStore.listeners.add(listener);
+        liveStore.subscribers += 1;
+        if (liveStore.subscribers === 1) startLive();
+        return () => {
+            liveStore.listeners.delete(listener);
+            liveStore.subscribers = Math.max(0, liveStore.subscribers - 1);
+            if (liveStore.subscribers === 0) stopLive();
+        };
+    };
+
+    const getLiveState = () => liveStore.state;
+
+    /*
+     * Снимок табло вместе с живым слоем: {snapshot, error, loading, refresh, liveStatus}. Снимок
+     * пересобирается раз в секунду с новым `clock_now` — по нему тикают статусы людей и очередь.
+     */
+    return ({ apiBaseUrl, withAccessTokenHeader }) => {
+        const base = useBaseSnapshot({ apiBaseUrl, withAccessTokenHeader });
+        liveStore.source = { apiBaseUrl, buildHeaders: withAccessTokenHeader };
+        liveStore.refresh = base.refresh;
+        const live = useSyncExternalStore(subscribeLive, getLiveState, getLiveState);
+        // Момент получения — из общего хранилища: виджет, открытый позже стены, тикает так же.
+        const snapshotReceivedMs = base.receivedAt || 0;
+        const merged = useMemo(
+            () => applyOpLivePatch(base.snapshot, live.patch, { snapshotReceivedMs, patchReceivedMs: live.receivedMs }),
+            [base.snapshot, live.patch, live.receivedMs, snapshotReceivedMs],
+        );
+        const [tick, setTick] = useState(() => Date.now());
+        useEffect(() => {
+            if (!merged || typeof window === 'undefined') return undefined;
+            const timer = window.setInterval(() => setTick(Date.now()), 1000);
+            return () => window.clearInterval(timer);
+        }, [Boolean(merged)]); // eslint-disable-line react-hooks/exhaustive-deps
+        const snapshot = useMemo(() => withOpClock(merged, Math.max(tick, Date.now())), [merged, tick]);
+        return { ...base, snapshot, liveStatus: live.status };
     };
 };
 
-const getLiveState = () => liveStore.state;
+export const useOpWallboardSnapshot = createStationBoardFeed({
+    snapshotPath: OP_WALLBOARD_SNAPSHOT_PATH,
+    livePath: OP_WALLBOARD_LIVE_PATH,
+});
 
-/*
- * Снимок табло вместе с живым слоем: {snapshot, error, loading, refresh, liveStatus}. Снимок
- * пересобирается раз в секунду с новым `clock_now` — по нему тикают статусы людей и очередь.
- */
-export const useOpWallboardSnapshot = ({ apiBaseUrl, withAccessTokenHeader }) => {
-    const base = useBaseOpWallboardSnapshot({ apiBaseUrl, withAccessTokenHeader });
-    liveStore.source = { apiBaseUrl, buildHeaders: withAccessTokenHeader };
-    liveStore.refresh = base.refresh;
-    const live = useSyncExternalStore(subscribeLive, getLiveState, getLiveState);
-    // Момент получения — из общего хранилища: виджет, открытый позже стены, тикает так же.
-    const snapshotReceivedMs = base.receivedAt || 0;
-    const merged = useMemo(
-        () => applyOpLivePatch(base.snapshot, live.patch, { snapshotReceivedMs, patchReceivedMs: live.receivedMs }),
-        [base.snapshot, live.patch, live.receivedMs, snapshotReceivedMs],
-    );
-    const [tick, setTick] = useState(() => Date.now());
-    useEffect(() => {
-        if (!merged || typeof window === 'undefined') return undefined;
-        const timer = window.setInterval(() => setTick(Date.now()), 1000);
-        return () => window.clearInterval(timer);
-    }, [Boolean(merged)]); // eslint-disable-line react-hooks/exhaustive-deps
-    const snapshot = useMemo(() => withOpClock(merged, Math.max(tick, Date.now())), [merged, tick]);
-    return { ...base, snapshot, liveStatus: live.status };
-};
+// Поток СЗоВ открывается адресом «Табло ОП»: на проде долгие соединения пропускает поимённый маршрут,
+// и по новому адресу поток рвался бы каждые две с половиной минуты.
+export const useSzovLineSnapshot = createStationBoardFeed({
+    snapshotPath: '/api/szov_line/snapshot',
+    livePath: `${OP_WALLBOARD_LIVE_PATH}?board=szov_line`,
+});
 
 /*
  * Ноль вместо «нет данных» на стене читается как «всё хорошо, звонков нет». Показателю,
@@ -276,8 +296,9 @@ export const opMeasuredNote = (snapshot) => {
 export const OP_METRICS = [
     {
         key: 'op_arrived', group: 'day', label: 'Входящих',
-        // Сброс до 5 с ожидания (IC-377) входящим не считается — ни здесь, ни в AR и SL.
-        hint: 'Дошли до линии за сегодня, кроме сбросов до 5 с',
+        // Сброс до 5 с ожидания (IC-377) входящим не считается — ни здесь, ни в AR и SL. У линии СЗоВ
+        // считается (short_drops_counted): так её AR считали и по Oktell.
+        hint: (s) => (s?.short_drops_counted ? 'Дошли до очереди за сегодня' : 'Дошли до линии за сегодня, кроме сбросов до 5 с'),
         read: (s) => ({ value: formatCount(s.totals?.arrived) }),
     },
     {
@@ -290,7 +311,9 @@ export const OP_METRICS = [
         // занято, нет ответа. Очередь станции сама «отвечает» звонок (в CDR он ANSWERED),
         // поэтому в отчёте FreePBX такие звонки пропущенными не считаются — а здесь считаются.
         key: 'op_missed', group: 'day', label: 'Потеряно',
-        hint: 'Ждали на линии от 5 с, разговора с сотрудником не было',
+        hint: (s) => (s?.short_drops_counted
+            ? 'Дошли до очереди, разговора с сотрудником не было'
+            : 'Ждали на линии от 5 с, разговора с сотрудником не было'),
         read: (s) => ({
             value: formatCount(s.totals?.missed),
             tone: (s.totals?.missed || 0) > 0 ? 'warn' : 'neutral',
@@ -385,7 +408,15 @@ export const OP_METRICS = [
     },
 ];
 
-export const OP_METRIC_MAP = OP_METRICS.reduce((acc, metric) => {
+// Плитка одной «Линии» СЗоВ: у отдела продаж сбросов на приветствии на табло нет, и в наборе показателей
+// его виджета она была бы вечным прочерком. Группы у такого звонка нет — в разрезе группы тоже прочерк.
+export const SZOV_LINE_GREET_DROP = {
+    key: 'szov_greet_drop', group: 'day', label: 'Сброс на приветствии',
+    hint: 'Положили трубку до очереди — в AR не входят',
+    read: (s) => ({ value: formatCount(s.totals?.greet_drop) }),
+};
+
+export const OP_METRIC_MAP = [...OP_METRICS, SZOV_LINE_GREET_DROP].reduce((acc, metric) => {
     acc[metric.key] = metric;
     return acc;
 }, {});
@@ -628,3 +659,33 @@ export const opWallboardDirection = (key) => OP_WALLBOARD_DIRECTIONS[key] || OP_
 
 // Журнал статусов сотрудника (ТЗ #339): боковая панель, OpStatusJournal.jsx.
 export const OP_JOURNAL_PATH = '/api/op_wallboard/journal';
+
+/*
+ * Чем отличаются два табло одного движка (OpWallboardView.jsx, StationLineBoard). dayTile — девятая
+ * плитка дня: у отдела продаж это сделки amoCRM, у СЗоВ их нет.
+ */
+export const OP_LINE_BOARD = {
+    title: 'Табло ОП',
+    subtitle: 'Отдел продаж в реальном времени',
+    useSnapshot: useOpWallboardSnapshot,
+    journalPath: OP_JOURNAL_PATH,
+    groupStorageKey: 'otp.opWallboard.group',
+    dayTile: 'op_lead_take',
+    widgetDirection: 'op',
+};
+
+export const SZOV_LINE_BOARD = {
+    title: 'Табло СЗоВ',
+    subtitle: 'Входящая линия в реальном времени',
+    useSnapshot: useSzovLineSnapshot,
+    journalPath: '/api/szov_line/journal',
+    groupStorageKey: 'otp.szovLine.group',
+    dayTile: 'szov_greet_drop',
+    widgetDirection: 'osnova',
+};
+
+/** Часть суток, которую до переноса принял Oktell: сказать о ней надо, иначе итоги не сойдутся со списком людей. */
+export const szovOktellPartNotice = (snapshot) => {
+    const arrived = Number(snapshot?.oktell_part?.arrived || 0);
+    return arrived ? `Вместе с Oktell: ${formatInt(arrived)} ${pluralRu(arrived, 'звонок', 'звонка', 'звонков')} до переноса` : null;
+};

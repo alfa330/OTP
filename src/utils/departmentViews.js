@@ -903,20 +903,12 @@ export const departmentHidesEmployeeDirection = (user) => departmentCodeHidesEmp
 export const departmentHidesEmployeeInternship = (user) => departmentCodeHidesEmployeeInternship(departmentCodeOf(user));
 export const departmentHidesEmployeeTaxiproId = (user) => departmentCodeHidesEmployeeTaxiproId(departmentCodeOf(user));
 
-// Отделы, чья телефония — кабинет Oktell, а не наш SIP-телефон. У СЗоВ оператор
-// работает в клиенте Oktell: регистрации по SIP там нет, а автодозвона, очередей
-// FOP2 и автопринятия — тем более (всё это механика локальной АТС и iCORE Phone,
-// на котором сам отдел не работает: программу скачивают только его глава и те,
-// кого посадили на линию удалённого КЦ, — см. canDownloadIcorePhone в App.jsx).
-// От нас клиенту нужна ровно одна пара «логин + пароль кабинета»,
-// которой он входит за оператора, — её и показывает карточка сотрудника в
-// «Настройках SIP», без единого лишнего поля.
-//
-// Внутренний номер (users.sip_number) у таких отделов остаётся и дальше: в Oktell
-// это логин агента (oktell_guard/queries.py) и ключ привязки звонков к оператору
-// в табло и оценках. Скрытие полей его не трогает — правится он в «Учёте
-// сотрудников», где заводят самого человека.
-const OKTELL_CABINET_DEPARTMENTS = new Set(['szov']);
+// Отделы, чья телефония — ТОЛЬКО кабинет Oktell, а не наш SIP-телефон: карточка сотрудника в
+// «Настройках SIP» показывает у них одну пару «логин + пароль кабинета». Таким был СЗоВ до переноса
+// линии на FreePBX (12.2026); теперь ему нужны номер, вход в FOP2 и автоприём, как отделу продаж, а
+// пара Oktell осталась блоком «Кабинет Oktell» той же карточки. Отделов с одним Oktell больше нет —
+// вместе с его выключением уйдёт и эта ветка.
+const OKTELL_CABINET_DEPARTMENTS = new Set();
 
 export const departmentCodeUsesOktellCabinet = (code) => {
     const normalized = normalizeDepartmentCodeValue(code);

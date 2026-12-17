@@ -749,7 +749,7 @@ def build_oktell_guard_blueprint(*, db, require_api_key, build_cors_preflight_re
                 departments_payload(requester, department),
                 phone_settings=phone_settings,
                 can_manage=access.can_manage_phone_settings(requester),
-                group_labels=dict(phone.STATUS_GROUP_LABELS),
+                group_labels={key: phone.STATUS_GROUP_LABELS[key] for key in phone.SALES_STATUS_GROUPS},
                 idle_groups=list(phone.IDLE_OFFLINE_GROUPS),
             ))
         with db._get_cursor() as cursor:

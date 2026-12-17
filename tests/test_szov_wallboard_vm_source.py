@@ -243,7 +243,9 @@ class RouteGuardTests(unittest.TestCase):
             encoding='utf-8-sig')
         start = source.index('def api_szov_wallboard_snapshot():')
         body = source[start:source.index('@bp.route', start)]
-        self.assertIn('if not _oktell_api_ready() and not oktell_live_store.agent_known():', body)
+        # С линией на FreePBX (12.2026) снимок собирается и без Oktell.
+        self.assertIn('if not _oktell_api_ready() and not oktell_live_store.agent_known() '
+                      'and _szov_station_first_day() is None:', body)
         self.assertIn('from oktell_live import store as oktell_live_store', body)
 
 

@@ -904,16 +904,17 @@ class IcorePhoneDownloadTests(unittest.TestCase):
         """Решение владельца 10.10.2026: «всем супервайзерам СЗоВ добавить кнопку Скачать icore phone»."""
         for role in ('sv', 'supervisor', 'SV'):
             self.assertTrue(self._gate(role=role, department=HOME_DEPARTMENT), role)
-        # Рядовым сотрудникам и тренерам СЗоВ — по-прежнему нет.
+        # Владелец 17.12.2026: «пересадить всех операторов СЗоВ на icore phone» — с переносом линии
+        # на FreePBX телефон нужен всему отделу, и обновления тоже: их качают этой же ссылкой.
         for role in ('operator', 'trainee', 'trainer'):
-            self.assertFalse(self._gate(role=role, department=HOME_DEPARTMENT), role)
+            self.assertTrue(self._gate(role=role, department=HOME_DEPARTMENT), role)
         # СВ отдела без телефона и СВ без отдела — нет.
         self.assertFalse(self._gate(role='sv', department=909))
         self.assertFalse(self._gate(role='sv', department=None))
 
     def test_department_is_read_only_for_supervisors(self):
         reads = []
-        self.assertFalse(self._gate(role='operator', department=HOME_DEPARTMENT, reads=reads))
+        self.assertFalse(self._gate(role='operator', department=909, reads=reads))
         self.assertEqual(reads, [], 'рядовому отдел ради СВ-правила читать незачем')
         self.assertTrue(self._gate(role='sv', department=HOME_DEPARTMENT, reads=reads))
         self.assertEqual(reads, [77])
@@ -924,9 +925,8 @@ class IcorePhoneDownloadTests(unittest.TestCase):
         # Глава двух отделов: СЗоВ — не первый по алфавиту, _headed_department_id отдаёт другой.
         both = [{"id": 5, "name": "Архив", "code": "archive"}, {"id": HOME_DEPARTMENT, "name": "СЗоВ", "code": " SZOV "}]
         self.assertTrue(self._gate(role='sv', headed=5, headed_departments=both, department=5))
-        # Глава другого отдела и рядовой сотрудник СЗоВ кнопку не получают.
+        # Глава другого отдела кнопку не получает.
         self.assertFalse(self._gate(role='sv', headed=5, headed_departments=both[:1], department=5))
-        self.assertFalse(self._gate(role='operator', department=HOME_DEPARTMENT))
 
     def test_everyone_seated_on_a_line_downloads(self):
         member = {"user_id": 77, "department_id": LINE_DEPARTMENT, "internal_number": "906"}
@@ -946,11 +946,11 @@ class IcorePhoneDownloadTests(unittest.TestCase):
 
             @staticmethod
             def get_user_department_id(user_id):
-                return HOME_DEPARTMENT
+                return 909
 
             @staticmethod
             def get_user_department(user_id):
-                return (HOME_DEPARTMENT, 'szov')
+                return (909, 'front_office')
 
         namespace = _bot_functions(self.GATE_FUNCTIONS, {
             'logging': logging, 'db': Db, **self._constants(),

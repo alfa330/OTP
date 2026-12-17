@@ -1010,13 +1010,16 @@ class FrontendTests(unittest.TestCase):
         self.assertIn('value: formatSeconds(s.lead_speed?.avg_seconds)', metric)
         self.assertNotIn('tone', metric)   # нормы владелец не называл — без цвета
         body = self.view[self.view.index('function OpWallboardBody'):self.view.index('const clockLabel')]
-        self.assertEqual(body.count('metricKey="op_lead_take"'), 1)
+        # Девятую плитку называет табло: у ОП — сделки, у «Линии» СЗоВ на том же экране их нет.
+        self.assertIn("dayTile: 'op_lead_take',", self.shared)
+        self.assertIn("dayTile: 'szov_greet_drop',", self.shared)
+        self.assertEqual(body.count('metricKey={dayTile}'), 1)
         day = body[body.index('title="Показатели за день"'):body.index('title="По часам"')]
         self.assertEqual(day.count('<Grid cols={3}>'), 1)
         self.assertEqual(day.count('<MetricStatTile'), 9)
         # Уже lg сетка в две колонки: девятая плитка там во всю строку, а не рядом с пустой ячейкой.
         self.assertIn('<div className="col-span-2 grid lg:col-span-1">\n'
-                      '                        <MetricStatTile metricKey="op_lead_take"',
+                      '                        <MetricStatTile metricKey={dayTile}',
                       day.replace('\r\n', '\n'))
 
     def test_stale_deal_list_is_said_only_when_it_is_stale(self):
@@ -1035,7 +1038,8 @@ class FrontendTests(unittest.TestCase):
         self.assertIn('export const WidgetButton', self.szov_view)
         self.assertIn("import { BroadcastControls, ChatExportControls, WidgetButton } from './SzovWallboardView';",
                       self.view)
-        self.assertIn('<WidgetButton direction="op" widgetOpen={widgetOpen}', self.view)
+        self.assertIn('<WidgetButton direction={board.widgetDirection} widgetOpen={widgetOpen}', self.view)
+        self.assertIn("widgetDirection: 'op',", self.shared)
         self.assertIn('onToggleWidget={onToggleWidget}', self.view)
 
     def test_widget_resolves_op_direction_from_its_own_registry(self):
@@ -1085,7 +1089,7 @@ class FrontendTests(unittest.TestCase):
         self.assertIn('(snapshot?.operators || []).find((row) => row.id != null && row.id === journalOperatorId)', self.view)
         self.assertIn('journalRow.status_key}|${journalRow.status_at}', self.view)
         # Перечитывается по смене статуса в снимке (и по стене: «Линия» или «Чат»), не по таймеру.
-        self.assertIn('}, [apiBaseUrl, operatorId, refreshKey, direction]);', journal)
+        self.assertIn('}, [apiBaseUrl, operatorId, refreshKey, direction, path]);', journal)
         self.assertNotIn('setInterval(() => fetch', journal)
         self.assertIn("export const OP_JOURNAL_PATH = '/api/op_wallboard/journal';", self.shared)
         # Esc при открытом журнале на стене закрывает журнал, а не стену.

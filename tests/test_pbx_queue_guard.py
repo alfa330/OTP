@@ -788,6 +788,64 @@ def test_allow_watch_confirms_on_the_second_check_and_caps_mass_removal():
     assert verdict['remove'] == [] and 'сбой списка' in verdict['blocked']
 
 
+# ── два отдела на станции (2.3.0, перенос СЗоВ с Oktell) ────────────────────
+
+TWO_DEPARTMENTS = dict(ALLOWED, zones=[{'name': 'СЗоВ', 'exts': ['1001', '1002', '1003'], 'queues': ['3101', '3102']}])
+
+
+def test_each_department_has_its_own_list():
+    allow = queue_guard.normalize_queue_allow(TWO_DEPARTMENTS, 0.0, 0.0)
+    members, _params = queue_guard.parse_queue_status([
+        member('3010', '6739'), member('3101', '1001'),           # оба у себя
+        member('3101', '6739'),                                   # продавец в очереди водителей
+        member('3010', '1002'),                                   # оператор СЗоВ в очереди ОП
+        member('3101', '1099'),                                   # ничей номер
+        member('3102', '6725', in_call=1),                        # в разговоре — не сейчас
+    ])
+    found = queue_guard.unallowed(members, allow, {'3010', '3101', '3102'})
+    assert sorted((m['queue'], m['ext'], (m.get('foreign') or {}).get('ext_of')) for m in found) == [
+        ('3010', '1002', 'СЗоВ'), ('3101', '1099', None), ('3101', '6739', 'ОП')]
+    assert 'отдела «ОП»' in queue_guard.unallowed_reason(next(m for m in found if m['ext'] == '6739'))
+
+
+def test_broken_zone_is_skipped_and_short_list_judges_only_known_strangers():
+    allow = queue_guard.normalize_queue_allow(dict(ALLOWED, zones=[None, {'name': '', 'queues': ['3101']}, {
+        'name': 'СЗоВ', 'exts': ['1001'], 'queues': ['3101']}]), 0.0, 0.0)
+    assert [zone['name'] for zone in allow['zones']] == ['СЗоВ']
+    members, _params = queue_guard.parse_queue_status([member('3101', '1002'), member('3101', '6739')])
+    # Номера СЗоВ ещё не раздали (список короче трёх): своих не выгоняем, продавца — да.
+    assert [m['ext'] for m in queue_guard.unallowed(members, allow)] == ['6739']
+
+
+def test_a_crowd_from_the_other_department_is_removed_at_once():
+    """Перечитка FOP2 ставит в очереди СЗоВ всю «Основу» разом: предел на десять номеров оставил бы
+    водителей продавцам."""
+    sellers = [str(6700 + index) for index in range(queue_guard.ALLOW_MAX_REMOVALS + 15)]
+    allow = queue_guard.normalize_queue_allow(dict(TWO_DEPARTMENTS, exts=sellers), 0.0, 0.0)
+    unknown = [member('3101', str(5800 + index)) for index in range(queue_guard.ALLOW_MAX_REMOVALS + 1)]
+    members, _params = queue_guard.parse_queue_status([member('3101', ext) for ext in sellers] + unknown)
+    watch = queue_guard.AllowWatch()
+    found = queue_guard.unallowed(members, allow)
+    watch.review(found)
+    verdict = watch.review(found)
+    assert sorted(m['ext'] for m in verdict['remove']) == sellers
+    assert 'сбой списка' in verdict['blocked'], 'неопознанных больше десяти — их не трогаем'
+    assert all(key[1].startswith('Local/67') for key in watch.streak), 'неопознанные считаются заново'
+
+
+def test_connector_clears_strangers_of_both_departments():
+    rows = [params('3010'), member('3010', '6739'), member('3010', '1002', name='Operator_Szov'),
+            params('3101'), member('3101', '1001'), member('3101', '6739', name='Seller_Osnova')]
+    connector, _session, fake_ami, clock, _reads = guard_connector(rows, missing_hints=())
+    connector.guard_mode = 'auto'
+    with_allow(connector, clock, TWO_DEPARTMENTS)
+    run_checks(connector, clock, 2)
+    assert sorted(removals(fake_ami)) == [('3010', 'Local/1002@from-queue/n'), ('3101', 'Local/6739@from-queue/n')]
+    removed = {e['ext']: e['message'] for e in connector.queue_events if e['action'] == 'removed'}
+    assert 'это номер отдела «СЗоВ», в очередях «ОП» он не принимает' in removed['1002']
+    assert 'это номер отдела «ОП», в очередях «СЗоВ» он не принимает' in removed['6739']
+
+
 STRANGERS = [params('3010'), member('3010', '6739'), member('3010', '6781', name='Yermukhanova_Amina'),
              member('3010', '6360', paused=1, name='d.nagashibaeva'),
              params('3034'), member('3034', '6739'), member('3034', '6781', name='Yermukhanova_Amina'),

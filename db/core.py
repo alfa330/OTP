@@ -515,7 +515,9 @@ def normalize_sip_provider(value, default=SIP_PROVIDER_DEFAULT) -> str:
 # них. 07.12.2026: новая учётка «Потока» (6781) с первого входа стояла во всех входящих очередях до
 # ручного выключения FOP2 — 11 «пропущенных» на ней. Решение владельца 07.12.2026: «FOP2 только у
 # «Основы»». Своё значение сотрудника («Вход в FOP2» в «Настройках SIP») сильнее этого правила.
-SIP_FOP2_DEFAULT_GROUP_MODELS = ('op_osnova',)
+# Линия СЗоВ (модель 'operator') на той же станции с 12.2026: без входа в FOP2 номер не встанет в свои
+# очереди 3101–3127. В чужие очереди его не пускает группа FOP2, вторым рубежом — сторож (pbx/routes.py).
+SIP_FOP2_DEFAULT_GROUP_MODELS = ('op_osnova', 'operator')
 
 
 def sip_fop2_default(group_model) -> bool:
