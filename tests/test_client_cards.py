@@ -613,7 +613,7 @@ OOZ = 2008  # отдел обработки запросов
 def test_board_worker_runs_the_tez_board_and_nothing_else():
     """Владелец, 19.11.2026: главе отдела обработки запросов открыть раздел — доску «Запросы»
     Тез КЦ. Выдано учётке поимённо: тот же профиль с другим id закрыт."""
-    assert access.BOARD_USER_IDS == {'tez': (476,)}
+    assert access.BOARD_USER_IDS == {'tez': (476, 523, 619, 620)}
     boarder = _ctx(476, 'admin', OOZ, headed=[OOZ])
     stranger = _ctx(477, 'admin', OOZ, headed=[OOZ])
     request = {'created_by': 30, 'department_id': TEZ}
@@ -634,6 +634,28 @@ def test_board_worker_runs_the_tez_board_and_nothing_else():
     # Код отдела — не id: у копии базы id другой, допуск тот же.
     other_copy = _ctx(476, 'admin', OOZ, departments={999: {'enabled': False, 'group_ids': [], 'code': 'TEZ'}})
     assert access.board_department_ids(other_copy) == [999]
+
+
+def test_ooz_operators_run_the_tez_board_like_their_head():
+    """Владелец, 17.12.2026: трём сотрудникам ООЗ открыть «Запросы КЦ». Они рядовые операторы
+    отдела без карточки в телефоне, и доска Тез КЦ у них такая же, как у главы ООЗ. Коллега из
+    той же группы ООЗ без своего id раздел не получает."""
+    request = {'created_by': 30, 'department_id': TEZ}
+    for user_id in (523, 619, 620):
+        worker = _ctx(user_id, 'operator', OOZ, groups=[40])
+        assert access.can_open_section(worker) and access.board_department_ids(worker) == [TEZ]
+        assert access.section_department_ids(worker) == [TEZ]
+        assert access.can_view_request(worker, request) and access.can_act_on_request(worker, request)
+        assert access.can_move_request(worker, request)
+        assert not access.can_manage(worker, TEZ) and not access.has_journal(worker, TEZ)
+        assert not access.phone_card_enabled(worker) and not access.is_global_admin(worker)
+        assert not access.can_view_card(worker, {'operator_id': 30, 'department_id': TEZ})
+        assert access.capabilities(worker) == {'manage': False, 'managed_department_ids': [],
+                                               'board_department_ids': [TEZ], 'card': False,
+                                               'card_department_id': None, 'global_admin': False}
+        assert not access.can_open_section(_ctx(user_id, 'operator', OOZ, groups=[40], status='fired'))
+    colleague = _ctx(524, 'operator', OOZ, groups=[40])
+    assert not access.can_open_section(colleague) and not access.can_view_request(colleague, request)
 
 
 def test_journal_tab_is_for_managers_and_card_operators():
