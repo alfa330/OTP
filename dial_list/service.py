@@ -650,6 +650,14 @@ MODE_SWITCH_DEPARTMENT_CODES = ("front_office",)
 PHONE_MODE_REMOTE_CC = "remote_cc"
 PHONE_MODE_PHONE = "phone"
 PHONE_MODES = (PHONE_MODE_REMOTE_CC, PHONE_MODE_PHONE)
+# Режим «Вход» (владелец 18.12.2026: «у тех, кто на удалённом КЦ, переключение режимов, чтобы они на линии могли
+# принимать вход»). Линия обзвона остаётся за человеком, а телефон работает на АТС его собственного отдела: у СЗоВ это
+# FreePBX и очереди линий таксопарков. Переключает он сам (пункт «Удалённый КЦ» в меню статуса, iCORE Phone
+# INBOUND_MODE_MIN_VERSION+) или руководитель во вкладке «Линии». Хранится там же, где режим обзвонов, — «отделом» 0:
+# отдела с таким номером нет, и запросы обзвонов такую строку не видят.
+INBOUND_UNIT = 0
+INBOUND_MODE_NAME = "Вход"
+INBOUND_MODE_MIN_VERSION = (3, 22, 83)
 
 # Сессия Oktell закрывается при подключении к обзвону (владелец 10.11.2026: «если у них активная
 # сессия октела есть, её нужно выкинуть в момент подключения к icore phone»). Касается отделов,
@@ -1618,6 +1626,14 @@ def phone_runs_remote_autodial(value):
     (3.22.78). Заголовка нет или он неразборчив — нет: старый телефон звонит вручную, как раньше."""
     version = parse_phone_version(value)
     return version is not None and version >= REMOTE_AUTODIAL_MIN_VERSION
+
+
+def phone_switches_station(value):
+    """Телефон сам переходит между обзвоном и АТС своего отдела (режим «Вход») — версия не ниже
+    INBOUND_MODE_MIN_VERSION: перечитывает учётку и перезапускается, без нового входа. Заголовка нет или он
+    неразборчив — нет: старый телефон остался бы на прежней АТС."""
+    version = parse_phone_version(value)
+    return version is not None and version >= INBOUND_MODE_MIN_VERSION
 
 
 def phone_shows_driver_id(value):
@@ -2966,21 +2982,27 @@ class DialListService:
     _LINE_MEMBER_SQL = """
         SELECT m.user_id, m.department_id, m.internal_number, m.sip_login, m.sip_password,
                COALESCE(dc.provider, 'asterisk'), COALESCE(dc.sip_server, ''),
-               dc.auto_answer, dc.auto_answer_delay
+               dc.auto_answer, dc.auto_answer_delay,
+               EXISTS (SELECT 1 FROM dial_list_operator_modes mo
+                       WHERE mo.user_id = m.user_id AND mo.department_id = 0
+                         AND mo.host_department_id = m.department_id)
         FROM dial_list_line_members m
         LEFT JOIN sip_department_config dc ON dc.department_id = m.department_id
         WHERE m.user_id = %s AND m.released_at IS NULL
     """
 
-    def line_member(self, user_id):
+    def line_member(self, user_id, seat=False):
         """Действующая привязка сотрудника к линии другого отдела или None.
+
+        В режиме «Вход» (INBOUND_UNIT) — тоже None: линия за ним остаётся, а телефон, обзвон и показатели живут по
+        его собственному отделу. seat=True — сама посадка, в каком бы режиме он ни был (посадить, снять, показать).
 
         Учётка линии отсюда уходит только телефону самого сотрудника
         (/api/operator/sip_settings); в ручки руководителя она не попадает."""
         with self.db._get_cursor() as cur:
             cur.execute(self._LINE_MEMBER_SQL, (int(user_id),))
             r = cur.fetchone()
-        if not r:
+        if not r or (r[9] and not seat):
             return None
         return {
             "user_id": int(r[0]), "department_id": int(r[1]),
@@ -2990,6 +3012,7 @@ class DialListService:
             # Ярус автоприёма отдела ЛИНИИ; None — отдел его не задавал.
             "auto_answer": None if r[7] is None else bool(r[7]),
             "auto_answer_delay": None if r[8] is None else int(r[8]),
+            "inbound": bool(r[9]),
         }
 
     def dial_operator(self, user_id, operator=None, member=MEMBER_NOT_GIVEN):
@@ -3475,7 +3498,7 @@ class DialListService:
         # Посадка здесь снимет его оттуда (один человек — одна линия), а снимать чужих
         # вправе не каждый руководитель раздела: без этой проверки право обходилось
         # назначением линии человеку в его же собственном отделе.
-        member = self.line_member(user_id)
+        member = self.line_member(user_id, seat=True)
         seated_elsewhere = bool(member) and member["department_id"] != department_id
         if (not own or seated_elsewhere) and not seat_anyone:
             raise DialListError(SEAT_ANYONE_DENIED, 403)
@@ -3541,7 +3564,7 @@ class DialListService:
         department_id = int(department_id)
         user_id = int(user_id)
         operator = self.db.get_sip_operator(user_id)
-        member = self.line_member(user_id) if operator else None
+        member = self.line_member(user_id, seat=True) if operator else None
         if member and member["department_id"] == department_id:
             if operator.get("department_id") != department_id and not seat_anyone:
                 raise DialListError(SEAT_ANYONE_DENIED, 403)
@@ -3569,7 +3592,51 @@ class DialListService:
     # (профиль 'tez' у «Активации» — без перезапуска), автоцикл «Активного» — со следующим обновлением настроек.
     MODE_ACTIVATION = "activation"
     MODE_HOST = "host"
+    MODE_INBOUND = "inbound"
     MODE_BUSY = "Идёт звонок или не поставлен итог прошлого разговора — переключится, как только освободится"
+    MODE_NO_STATION = "У сотрудника нет номера на АТС своего отдела — вход ему принимать негде"
+    # Человеку сменили АТС (режим «Вход» включили или выключили): on_station_changed(user_id, changed_by) — телефон
+    # переходит на неё. Ставит монолит; просьба «после итога» исполняется из ручек телефона, где руководителя нет.
+    on_station_changed = None
+
+    # Номер на АТС своего отдела есть у того, чей отдел на локальной АТС с сервером: у отдела на Binotel или без
+    # телефонии режим «Вход» включать некуда.
+    _STATION_NUMBERS_SQL = """
+        SELECT m.user_id, TRIM(u.sip_number)
+        FROM dial_list_line_members m
+        JOIN users u ON u.id = m.user_id
+        JOIN sip_department_config dc ON dc.department_id = u.department_id
+        WHERE m.released_at IS NULL AND m.department_id = %s AND u.department_id <> m.department_id
+          AND COALESCE(dc.provider, 'asterisk') = 'asterisk' AND TRIM(COALESCE(dc.sip_server, '')) <> ''
+          AND TRIM(COALESCE(u.sip_number, '')) <> '' AND LOWER(COALESCE(u.status, '')) <> ALL(%s)
+    """
+
+    def station_numbers(self, host_id):
+        """{id сотрудника: номер на АТС своего отдела} — кто из сидящих на линиях host_id может принимать вход."""
+        with self.db._get_cursor() as cur:
+            cur.execute(self._STATION_NUMBERS_SQL, (int(host_id), self._inactive_statuses()))
+            return {int(r[0]): r[1] for r in cur.fetchall()}
+
+    @staticmethod
+    def _inbound_ids(cur, host_id):
+        """Кто на линиях отдела host_id сейчас в режиме «Вход»."""
+        cur.execute("SELECT user_id FROM dial_list_operator_modes WHERE host_department_id = %s AND department_id = %s",
+                    (int(host_id), INBOUND_UNIT))
+        return {int(r[0]) for r in cur.fetchall()}
+
+    def _current_targets(self, cur, host_id, units):
+        """{id сотрудника: обзвон или INBOUND_UNIT} — кто не в обзвоне своей линии."""
+        return {**self._unit_modes(cur, host_id, units), **{uid: INBOUND_UNIT for uid in self._inbound_ids(cur, host_id)}}
+
+    def _station_changed(self, user_id, changed_by):
+        """Телефон — на другую АТС. Режим уже записан: сбой связи с телефоном его не отменяет."""
+        if self.on_station_changed is None:
+            return ""
+        try:
+            return self.on_station_changed(user_id, changed_by) or ""
+        except Exception:
+            log.exception("dial_list: телефон сотрудника %s не перешёл на другую АТС", user_id)
+            return ""
 
     # Обзвоны на линиях отдела (05.12.2026): их может быть несколько — «Активация», «Провайдер» и новые. Архивный обзвон
     # в режимах не участвует (в архив он уходит только без операторов — update_campaign).
@@ -3589,14 +3656,17 @@ class DialListService:
 
     def line_mode_context(self, department_id):
         """(отдел линий, обзвон) для вкладки «Линии» отдела department_id: у обзвона — он сам, у отдела линий — его
-        первый обзвон (все — line_modes_block['units']); None — у отдела режима линий нет."""
+        первый обзвон (все — line_modes_block['units']), без обзвонов — None, если есть кому включать «Вход»;
+        None — у отдела режима линий нет."""
         settings = self.department_settings(department_id)
         host = settings.get("host_department_id")
         if host is not None and is_activation(settings):
             return int(host), int(department_id)
         with self.db._get_cursor() as cur:
             units = self._host_units(cur, department_id)
-        return (int(department_id), units[0][0]) if units else None
+        if units:
+            return int(department_id), units[0][0]
+        return (int(department_id), None) if self.station_numbers(department_id) else None
 
     def line_modes(self, host_id, container_id=None):
         """{id сотрудника: 'activation'} — кто на линиях отдела host_id сейчас работает в обзвоне container_id
@@ -3604,8 +3674,8 @@ class DialListService:
         with self.db._get_cursor() as cur:
             cur.execute("""
                 SELECT user_id FROM dial_list_operator_modes
-                WHERE host_department_id = %s AND (%s::int IS NULL OR department_id = %s::int)
-            """, (int(host_id), container_id, container_id))
+                WHERE host_department_id = %s AND (%s::int IS NULL OR department_id = %s::int) AND department_id <> %s
+            """, (int(host_id), container_id, container_id, INBOUND_UNIT))
             return {int(r[0]): self.MODE_ACTIVATION for r in cur.fetchall()}
 
     def _unit_modes(self, cur, host_id, units):
@@ -3630,6 +3700,7 @@ class DialListService:
             cur.execute("SELECT name FROM departments WHERE id = %s", (host,))
             row = cur.fetchone()
             unit_modes = self._unit_modes(cur, host, [u for u, _n in units])
+            inbound = self._inbound_ids(cur, host)
             requests = self._mode_requests(cur, host)
         names = dict(units)
         if hosted and container not in names:
@@ -3642,7 +3713,10 @@ class DialListService:
                 "modes": modes,
                 "units": [{"id": unit, "name": name} for unit, name in units],
                 "unit_modes": {str(uid): unit for uid, unit in unit_modes.items()},
-                # Кого переключат «после итога» (09.12.2026) и куда: id обзвона или None — на свою линию.
+                # Режим «Вход» (18.12.2026): ready — кому его можно включить (номер на АТС своего отдела), users — кто в нём.
+                "inbound": {"name": INBOUND_MODE_NAME, "users": sorted(inbound),
+                            "ready": {str(uid): number for uid, number in self.station_numbers(host).items()}},
+                # Кого переключат «после итога» (09.12.2026) и куда: id обзвона, 0 — «Вход», None — на свою линию.
                 "requests": {str(uid): unit for uid, unit in requests.items()}}
 
     @staticmethod
@@ -3669,17 +3743,17 @@ class DialListService:
 
     def _switch_mode_tx(self, cur, user_id, now, target, host_id, changed_by):
         """Переключить режим оператора в транзакции вызывающего — замок оператора взят, он не занят (_operator_busy):
-        target — обзвон, None — своя линия. Выданные ему водители прежнего обзвона (now; None — своей линии, host_id),
-        по которым звонок не идёт, — в общий список; просьба «после итога» исполнена. Возвращает, сколько строк
-        вернули."""
+        target — обзвон, INBOUND_UNIT — «Вход», None — своя линия. Выданные ему водители прежнего обзвона (now; None —
+        своей линии, host_id), по которым звонок не идёт, — в общий список; просьба «после итога» исполнена. Уходя на
+        «Вход», запоминаем обзвон (back_unit): вернувшись, человек продолжит в нём. Возвращает, сколько строк вернули."""
         if target is not None:
             cur.execute("""
-                INSERT INTO dial_list_operator_modes (user_id, department_id, host_department_id, set_by, set_at)
-                VALUES (%s, %s, %s, %s, CURRENT_TIMESTAMP)
+                INSERT INTO dial_list_operator_modes (user_id, department_id, host_department_id, back_unit, set_by, set_at)
+                VALUES (%s, %s, %s, %s, %s, CURRENT_TIMESTAMP)
                 ON CONFLICT (user_id) DO UPDATE SET department_id = EXCLUDED.department_id,
-                    host_department_id = EXCLUDED.host_department_id, set_by = EXCLUDED.set_by,
-                    set_at = EXCLUDED.set_at
-            """, (int(user_id), int(target), int(host_id), changed_by))
+                    host_department_id = EXCLUDED.host_department_id, back_unit = EXCLUDED.back_unit,
+                    set_by = EXCLUDED.set_by, set_at = EXCLUDED.set_at
+            """, (int(user_id), int(target), int(host_id), now if target == INBOUND_UNIT else None, changed_by))
         else:
             cur.execute("DELETE FROM dial_list_operator_modes WHERE user_id = %s", (int(user_id),))
         self._drop_mode_request(cur, user_id)
@@ -3707,21 +3781,27 @@ class DialListService:
                 target = int(row[0]) if row[0] is not None else None
                 host, set_by = int(row[1]), row[2]
                 units = dict(self._host_units(cur, host))
-                now = self._unit_modes(cur, host, list(units)).get(int(user_id))
-                if (target is not None and target not in units) or now == target:
+                now = self._current_targets(cur, host, list(units)).get(int(user_id))
+                if target not in (None, INBOUND_UNIT, *units) or now == target:
                     self._drop_mode_request(cur, user_id)
                     log.info("dial_list: просьба переключить сотрудника %s в %s снята: %s", user_id,
-                             f"обзвон {target}" if target is not None else "свою линию",
-                             "он уже там" if now == target else "обзвона на линиях нет")
+                             self._target_text(target), "он уже там" if now == target else "обзвона на линиях нет")
                     return False
                 released = self._switch_mode_tx(cur, user_id, now, target, host, set_by)
             log.info("dial_list: сотрудник %s освободился — режим линий отдела %s → %s (просьба руководителя %s), "
-                     "строк вернули в общий список %d", user_id, host,
-                     f"обзвон {target}" if target is not None else "своя линия", set_by, released)
+                     "строк вернули в общий список %d", user_id, host, self._target_text(target), set_by, released)
+            if INBOUND_UNIT in (now, target):
+                self._station_changed(user_id, set_by)
             return True
         except Exception:
             log.exception("dial_list: просьба переключить режим сотрудника %s не исполнена", user_id)
             return False
+
+    @staticmethod
+    def _target_text(target):
+        if target == INBOUND_UNIT:
+            return "«Вход»"
+        return f"обзвон {target}" if target is not None else "свою линию"
 
     def clear_operator_mode(self, user_id):
         """Снять режим оператора (посадка на линию, снятие с неё). Пока у него звонок или не поставлен итог
@@ -3806,19 +3886,20 @@ class DialListService:
     def set_line_modes(self, department_id, mode, user_ids=None, all_lines=False, changed_by=None, unit_id=None):
         """Переключить режим операторам линий (вкладка «Линии» удалённого КЦ или обзвона): mode 'activation' — работать
         в обзвоне unit_id (из вкладки обзвона — в нём, у отдела линий с одним обзвоном — в нём), 'host' — в обзвоне своей
-        линии. user_ids — кому: их переключаем, в каком бы обзвоне они ни были (09.12.2026: из вкладки «Провайдера»
+        линии, 'inbound' — принимать вход на АТС своего отдела (18.12.2026; линия остаётся за человеком, строку без номера
+        на ней пропускаем — skipped). user_ids — кому: их переключаем, в каком бы обзвоне они ни были (09.12.2026: из вкладки «Провайдера»
         «Удаленный КЦ» у оператора «Активации» молча не делал ничего); all_lines — всем, кто сидит на линиях (из вкладки
         обзвона «все в обзвон» — только тем, кто на своей линии: операторов другого обзвона не забираем; «все на линию» —
         только операторам этого обзвона, others_kept — сколько осталось в других).
         Занятого звонком или итогом сразу не переключаем: просьба ждёт и исполняется, когда он освободится
         (_settle_mode_request; skipped с причиной и deferred). Выданные ему строки прежнего обзвона, по которым звонок не
         идёт, возвращаются в общий список. Возвращает {mode, unit_id, changed, skipped, released_rows, others_kept,
-        line_modes}."""
+        station_changed — кому сменили АТС, line_modes}."""
         mode = str(mode or "").strip().lower()
         if mode == PROFILE_REMOTE_CC:
             mode = self.MODE_HOST
-        if mode not in (self.MODE_ACTIVATION, self.MODE_HOST):
-            raise DialListError("mode: activation или host")
+        if mode not in (self.MODE_ACTIVATION, self.MODE_HOST, self.MODE_INBOUND):
+            raise DialListError("mode: activation, host или inbound")
         context = self.line_mode_context(department_id)
         if not context:
             raise DialListError("У отдела нет режима линий: заведите обзвон раздела «Обзвон СЗоК» на линиях удалённого КЦ",
@@ -3827,8 +3908,9 @@ class DialListService:
         hosted = int(department_id) == container
         with self.db._get_cursor() as cur:
             units = dict(self._host_units(cur, host))
-            current = self._unit_modes(cur, host, list(units))
-        target = None
+            current = self._current_targets(cur, host, list(units))
+        target = INBOUND_UNIT if mode == self.MODE_INBOUND else None
+        ready = self.station_numbers(host) if target == INBOUND_UNIT else {}
         if mode == self.MODE_ACTIVATION:
             if unit_id is not None:
                 try:
@@ -3843,7 +3925,7 @@ class DialListService:
                 raise DialListError("Такого обзвона на этих линиях нет", 404)
         operators = {int(u["id"]): u for u in self.department_users(host) if u.get("sip_number")}
         if all_lines:
-            wanted = list(operators)
+            wanted = [uid for uid in operators if target != INBOUND_UNIT or uid in ready]
         else:
             wanted = []
             for raw in user_ids or []:
@@ -3857,7 +3939,7 @@ class DialListService:
                     wanted.append(uid)
             if not wanted:
                 raise DialListError("Укажите, кому переключить режим")
-        changed, skipped, released, others_kept, settled = [], [], 0, 0, []
+        changed, skipped, released, others_kept, settled, station = [], [], 0, 0, [], []
         if all_lines and hosted and target is None:
             # «Все на свои линии» из вкладки обзвона: и просьбы перевести кого-то В этот обзвон «после итога» снимаются.
             with self.db._get_cursor() as cur:
@@ -3868,10 +3950,14 @@ class DialListService:
             if all_lines and hosted:
                 # Вкладка обзвона «всем» трогает только своих: «в обзвон» — тех, кто на своей линии (и уже в нём),
                 # «на свои линии» — операторов этого обзвона.
-                mine = (now is None or now == target) if target is not None else now == container
+                mine = now == container if target in (None, INBOUND_UNIT) else now is None or now == target
                 if not mine:
                     others_kept += 1 if now is not None and now != container else 0
                     continue
+            if target == INBOUND_UNIT and uid not in ready:
+                skipped.append({"user_id": uid, "name": operators[uid].get("name") or "", "reason": self.MODE_NO_STATION,
+                                "deferred": False})
+                continue
             if now == target:
                 # Уже там: прежняя просьба «после итога» (переключить в другое место) этим решением отменена.
                 settled.append(uid)
@@ -3887,6 +3973,8 @@ class DialListService:
                 # Водители прежнего обзвона (своей линии или другого обзвона), по которым звонок не идёт, — в общий список.
                 released += self._switch_mode_tx(cur, uid, now, target, host, changed_by)
             changed.append(uid)
+            if INBOUND_UNIT in (now, target):
+                station.append(uid)
         if settled:
             with self.db._get_cursor() as cur:
                 cur.execute("DELETE FROM dial_list_operator_mode_requests WHERE user_id = ANY(%s)", (settled,))
@@ -3896,7 +3984,7 @@ class DialListService:
                      f" (обзвон {target})" if target else "", len(changed), ", ".join(str(u) for u in changed),
                      len(skipped), ", ".join(str(s["user_id"]) for s in skipped), released, changed_by)
         return {"mode": mode, "unit_id": target, "changed": len(changed), "skipped": skipped, "released_rows": released,
-                "others_kept": others_kept, "line_modes": self.line_modes_block(department_id)}
+                "others_kept": others_kept, "station_changed": station, "line_modes": self.line_modes_block(department_id)}
 
     # ------------------------------------------------------------ «Сбросить список» (04.12.2026)
     # Владелец, 04.12.2026: «я подключил им декабрь, но список всё ещё ноябрьский… надо добавить возможность сбросить
@@ -4329,7 +4417,8 @@ class DialListService:
         department_id = operator.get("department_id")
         provider = operator.get("department_provider") or "asterisk"
         if provider != "binotel" or department_id is None:
-            return {"enabled": False}
+            # «Вход»: обзвона нет, а пункт «Удалённый КЦ» в меню статуса остаётся — им возвращаются к обзвону.
+            return {"enabled": False, "switchable": True} if self._inbound_seat(user_id, phone_version) else {"enabled": False}
         dept = self.department_settings(department_id)
         enabled = self._work_enabled(user_id, operator, dept)
         # Свой отдел сидящего на чужой линии: в карточке раздела он подменён отделом линии.
@@ -4350,7 +4439,8 @@ class DialListService:
         return {
             "enabled": enabled,
             # Телефон показывает переключатель «Удалённый КЦ» в меню статуса (3.22.45+).
-            "switchable": self._mode_switchable(user_id, operator, dept, own_code=own_code),
+            "switchable": (self._mode_switchable(user_id, operator, dept, own_code=own_code)
+                           or bool(operator.get("line_member") and self._inbound_seat(user_id, phone_version))),
             # Телефон при старте в режиме обзвона закрывает сессию Oktell на этом компьютере
             # (OKTELL_LOGOUT_DEPARTMENT_CODES). Только тем, у кого обзвон включён: в режиме
             # обычного телефона человек к обзвону не подключается.
@@ -4411,13 +4501,49 @@ class DialListService:
             own_code = self._own_department_code(user_id)
         return own_code in MODE_SWITCH_DEPARTMENT_CODES
 
+    def _inbound_seat(self, user_id, phone_version):
+        """Посадка на линию обзвона того, кому есть где принимать вход (номер на АТС своего отдела), или None.
+        Телефон, который между АТС не переходит сам (phone_switches_station), — None: его переводит руководитель
+        во вкладке «Линии», и он входит заново."""
+        if not phone_switches_station(phone_version):
+            return None
+        seat = self.line_member(user_id, seat=True)
+        return seat if seat and int(user_id) in self.station_numbers(seat["department_id"]) else None
+
+    def _switch_own_station(self, user_id, seat, mode):
+        """Сотрудник сам: «phone» — принимать вход на АТС своего отдела, «remote_cc» — снова обзвон, в том обзвоне,
+        из которого ушёл (его нет — своя линия). Телефон после ответа сам перечитает учётку и перезапустится."""
+        host = seat["department_id"]
+        with self.db._get_cursor() as cur:
+            self._lock_operator(cur, user_id)
+            units = dict(self._host_units(cur, host))
+            now = self._current_targets(cur, host, list(units)).get(int(user_id))
+            target = INBOUND_UNIT
+            if mode == PHONE_MODE_REMOTE_CC:
+                cur.execute("SELECT back_unit FROM dial_list_operator_modes WHERE user_id = %s", (int(user_id),))
+                row = cur.fetchone()
+                target = row[0] if now == INBOUND_UNIT and row and row[0] in units else (None if now == INBOUND_UNIT else now)
+            if now == target:
+                return
+            if self._operator_busy(cur, user_id):
+                raise DialListError("Сначала закончите звонок и поставьте итог разговора", 409)
+            released = self._switch_mode_tx(cur, user_id, now, target, host, user_id)
+        log.info("dial_list: сотрудник %s сам переключил телефон: %s (линия %s), строк вернули в общий список %d", user_id,
+                 self._target_text(target), seat["internal_number"], released)
+
     def set_phone_mode(self, user_id, mode, phone_version=None):
         """Сотрудник сам выбирает режим телефона: «remote_cc» — как у отдела линии (обзвон),
-        «phone» — обычный телефон (персональное «выключено»). Возвращает новый блок dial_list
+        «phone» — обычный телефон: у менеджера фронт-офиса — на той же линии (персональное «выключено»), у того, у
+        кого есть номер на АТС своего отдела, — вход на ней (_switch_own_station). Возвращает новый блок dial_list
         для телефона (phone_version — как у sip_settings); телефон после ответа перезапускается в выбранном режиме."""
         mode = str(mode or "").strip().lower()
         if mode not in PHONE_MODES:
             raise DialListError("Режим телефона: remote_cc или phone")
+        seat = self._inbound_seat(user_id, phone_version)
+        if seat:
+            self._switch_own_station(user_id, seat, mode)
+            # station_changed — телефону: учётка другая, взять её у сервера и перезапуститься (iCORE Phone 3.22.83).
+            return dict(self.phone_settings(user_id, phone_version=phone_version), station_changed=True)
         member = self.line_member(user_id)
         operator = self.dial_operator(user_id, member=member) or {}
         if operator.get("department_provider") != "binotel" or operator.get("department_id") is None:

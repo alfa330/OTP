@@ -6,8 +6,8 @@ import {
 import CustomSelect from '../ui/CustomSelect';
 import { assignedToast, buildLinePickerOptions, canAssignLine, canReleaseHolder, defaultPickedUser, isRobotLine, releasedToast } from './linePicker';
 import {
-    MODE_HOST, allModeOptions, lineModeOptions, lineModeRequestText, lineModeValue, modeCounts, modeCountsText, modeRequest,
-    modeResultToast,
+    MODE_HOST, MODE_INBOUND, allModeOptions, lineModeOptions, lineModeRequestText, lineModeValue, lineOptions, modeCounts,
+    modeCountsText, modeRequest, modeResultToast,
 } from './lineModes';
 import { ALL_DEPARTMENTS, departmentOptions, filterActive, filterLines, shownOperatorIds } from './linesFilter';
 
@@ -141,7 +141,7 @@ const DialListLinesPanel = ({ apiBaseUrl, authHeaders, departmentId, departmentN
         // операторов (обзвоны, 05.12.2026): чужой обзвон отсюда не трогаем.
         const scope = modes?.hosted
             ? (value === MODE_HOST ? 'Операторы этого обзвона вернутся на свои линии.' : 'Переключатся те, кто сейчас на своей линии; операторы других обзвонов останутся там.')
-            : 'Переключатся все занятые линии.';
+            : value === MODE_INBOUND ? 'Переключатся все, у кого есть номер на АТС своего отдела.' : 'Переключатся все занятые линии.';
         if (!window.confirm(`Перевести линии в режим «${name}»? ${scope} Кто сейчас в разговоре или не поставил итог, переключится сам, как только освободится.`)) return;
         switchMode({ ...modeRequest(value), all: true }, 'all');
     };
@@ -175,7 +175,6 @@ const DialListLinesPanel = ({ apiBaseUrl, authHeaders, departmentId, departmentN
     // Вкладка «Активации» без своих линий: сажать и снимать здесь нельзя — только режим.
     const hosted = Boolean(lineModes?.hosted);
     const seatEdit = canEdit && !hosted;
-    const modeOptions = lineModeOptions(lineModes);
     const counts = modeCounts(lines, lineModes);
     // Поиск и фильтр по отделам: отдел, которого после обновления не стало, — снова «Все отделы». ownDepartment —
     // отдел-хозяин линий: свой сотрудник у сервера до 05.12.2026 приходит без отдела.
@@ -207,7 +206,7 @@ const DialListLinesPanel = ({ apiBaseUrl, authHeaders, departmentId, departmentN
                 <section className="space-y-1.5">
                     <div className="flex items-center gap-1.5 px-1">
                         <span className={iosGroupLabel}>Режим линий</span>
-                        <IosHint text={`Линии общие: сотрудник и линия остаются прежними, меняется только то, что он видит в iCORE Phone. «${lineModes.host?.name || 'Удаленный КЦ'}» — обзвон удалённого КЦ, остальные — обзвоны раздела «Обзвон СЗоК» со своей базой и проверкой. Телефон переключится сам со следующим обновлением списка; автообзвон в «Активном» — в течение 10 минут или после перезапуска. Кто сейчас в разговоре или не поставил итог прошлого разговора, переключится сам, как только освободится: у его линии видно, куда. Выданные в прежнем режиме водители, которым ещё не звонили, возвращаются в общий список.`} />
+                        <IosHint text={`Линии общие: сотрудник и линия остаются прежними, меняется только то, что он видит в iCORE Phone. «${lineModes.host?.name || 'Удаленный КЦ'}» — обзвон удалённого КЦ, остальные — обзвоны раздела «Обзвон СЗоК» со своей базой и проверкой. Телефон переключится сам со следующим обновлением списка; автообзвон в «Активном» — в течение 10 минут или после перезапуска. ${lineModes.inbound ? `«${lineModes.inbound.name || 'Вход'}» — принимать входящие на линии своего отдела: линия обзвона остаётся за человеком, а телефон переходит на АТС отдела. ` : ''}Кто сейчас в разговоре или не поставил итог прошлого разговора, переключится сам, как только освободится: у его линии видно, куда. Выданные в прежнем режиме водители, которым ещё не звонили, возвращаются в общий список.`} />
                     </div>
                     <div className={`${iosCard} flex flex-wrap items-center justify-between gap-3 px-4 py-3`}>
                         <div className="text-[13px] text-slate-600">
@@ -303,6 +302,7 @@ const DialListLinesPanel = ({ apiBaseUrl, authHeaders, departmentId, departmentN
                         const busy = busyLine === line.internal_number;
                         // С линии звонит автоинформатор: строка серая, «Назначить» нет (см. isRobotLine).
                         const robot = isRobotLine(line);
+                        const modeOptions = lineOptions(line, lineModes);
                         return (
                             <div key={line.internal_number} className={`px-4 py-3 ${robot ? 'bg-slate-50' : ''}`}>
                                 <div className="flex items-center gap-3">

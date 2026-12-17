@@ -280,15 +280,3 @@ def test_hours_count_calls_of_the_line(cursor):
     billing_day(cursor)
     assert rows.call_counts(cursor, DAY, DAY) == {(ANNA, '2026-12-18'): 3, (BOLAT, '2026-12-18'): 1}
     assert rows.covered_days(cursor, DAY - timedelta(days=3), DAY) == [DAY]
-
-
-# ── первый рабочий день ───────────────────────────────────────────────────────
-
-def test_trial_calls_are_not_the_first_working_day(cursor):
-    from szov_station import rows
-    assert rows.first_day(cursor) is None
-    store(cursor, [call('in', day=DAY) for _ in range(5)])
-    assert rows.first_day(cursor) is None, 'пять пробных звонков — ещё не перенос'
-    working = DAY + timedelta(days=1)
-    store(cursor, [call('in', day=working) for _ in range(rows.FIRST_DAY_MIN_CALLS)], day=working)
-    assert rows.first_day(cursor) == working

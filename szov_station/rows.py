@@ -30,10 +30,6 @@ IN_LOST = touches_mod.TYPE_IN_MISSED
 IN_BEFORE_QUEUE = touches_mod.TYPE_IN_BEFORE_QUEUE
 OUTBOUND = touches_mod.TYPE_OUT
 
-# Рабочий день линии на станции: столько дошедших до очереди. Меньше — проба перед переносом, и
-# отказ Oktell за следующие сутки ещё нельзя считать нормой. У линии ~1 350 звонков в сутки.
-FIRST_DAY_MIN_CALLS = 200
-
 _TYPES = {'answered': IN_ANSWERED, 'lost': IN_LOST, 'before': IN_BEFORE_QUEUE, 'out': OUTBOUND}
 _WAIT = 'COALESCE(t.wait_seconds, 0)'
 _WHOLE = 'GREATEST(COALESCE(t.dial_seconds, 0), COALESCE(t.talk_seconds, 0))'
@@ -54,17 +50,6 @@ def ready(cursor):
     cursor.execute('SELECT to_regclass(%s) IS NOT NULL', ('public.' + TABLE,))
     row = cursor.fetchone()
     return bool(row and row[0])
-
-
-def first_day(cursor):
-    """Первый рабочий день линии на станции или None — перенос ещё не состоялся."""
-    if not ready(cursor):
-        return None
-    cursor.execute('SELECT MIN(d.call_day) FROM (SELECT t.call_day FROM ' + TABLE + ' t WHERE '
-                   + _ARRIVED + ' GROUP BY t.call_day HAVING COUNT(*) >= %(minimum)s) d',
-                   dict(_TYPES, minimum=FIRST_DAY_MIN_CALLS))
-    row = cursor.fetchone()
-    return row[0] if row else None
 
 
 # ── «Таксопарки», «Номера», «Группировка», почасовая отбивка, «Расчёт ресурсов» ─────────────────
@@ -332,6 +317,6 @@ def operator_rows(cursor, day_from, day_to, minute_from, minute_to, now):
     return calls, rows
 
 
-__all__ = ['TABLE', 'FIRST_DAY_MIN_CALLS', 'ready', 'first_day', 'billing_rows', 'hourly_rows',
+__all__ = ['TABLE', 'ready', 'billing_rows', 'hourly_rows',
            'resource_rows', 'detail_count', 'detail_rows', 'people', 'call_counts', 'covered_days',
            'operator_rows']

@@ -254,6 +254,9 @@ class SyncOperatorCallsTests(unittest.TestCase):
             STATUS_IMPORT_INVALID_ROWS_PREVIEW_LIMIT=30,
             _oktell_calls_sync_enabled=lambda: True,
             _oktell_api_ready=lambda: True,
+            # Дни до переноса линии на FreePBX: Oktell обязан ответить (szov_station.merge.oktell_optional).
+            _szov_oktell_part=lambda fetch, day_from, empty: fetch(),
+            _szov_station_first_day=lambda: None,
             _oktell_fetch_call_counts=fetch,
             _status_import_build_operator_lookup=lambda restrict_to_ids=None: {},
             _status_import_resolve_operator_matches=lambda name, lookup: list(self.NAMES.get(name, [])),

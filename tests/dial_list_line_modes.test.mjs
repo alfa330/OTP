@@ -6,8 +6,8 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 
 import {
-    MODE_ACTIVATION, MODE_HOST, allModeOptions, lineModeOptions, lineModeRequestText, lineModeValue, lineUnits, modeCounts,
-    modeCountsText, modeRequest, modeResultToast,
+    MODE_ACTIVATION, MODE_HOST, MODE_INBOUND, allModeOptions, lineModeOptions, lineModeRequestText, lineModeValue, lineOptions,
+    lineUnits, modeCounts, modeCountsText, modeRequest, modeResultToast,
 } from '../src/components/dial_list/lineModes.js';
 
 const HOST = { id: 1954, name: 'Удаленный КЦ' };
@@ -52,13 +52,13 @@ test('счёт: только занятые линии, по обзвонам', 
         { internal_number: '904', icore_user: null, mode: null },
     ];
     const counts = modeCounts(lines, AT_HOST);
-    assert.deepEqual(counts, { taken: 3, activation: 2, byUnit: { 1: 1, 1000000: 1 } });
+    assert.deepEqual(counts, { taken: 3, activation: 2, byUnit: { 1: 1, 1000000: 1 }, inbound: 0 });
     assert.equal(modeCountsText(counts, AT_HOST), 'В обзвонах: «Активация» 1 · «Провайдер» 1 — из 3 занятых линий');
     // Во вкладке обзвона видно и тех, кто в других обзвонах: их «Всем» отсюда не трогает (09.12.2026).
     assert.equal(modeCountsText(counts, IN_PROVIDER), 'В этом обзвоне — 1 из 3 занятых линий · в других обзвонах — 1');
     assert.equal(modeCountsText({ taken: 3, activation: 1, byUnit: { 1000000: 1 } }, IN_PROVIDER),
         'В этом обзвоне — 1 из 3 занятых линий');
-    assert.deepEqual(modeCounts(undefined), { taken: 0, activation: 0, byUnit: {} });
+    assert.deepEqual(modeCounts(undefined), { taken: 0, activation: 0, byUnit: {}, inbound: 0 });
 });
 
 test('переключение «после итога» (09.12.2026): тост зелёный, у строки — куда переключится', () => {
@@ -125,4 +125,41 @@ test('проводка: панель линий шлёт тело modeRequest и
     // Строка занятого — куда переключится; подтверждения не обещают «останется в прежнем режиме».
     assert.match(panel, /\{lineModeRequestText\(line, lineModes\)\}/);
     assert.doesNotMatch(panel, /останется в прежнем режиме/);
+});
+
+// Режим «Вход» (владелец 18.12.2026: «у тех, кто на удалённом КЦ, переключение режимов, чтобы они на линии могли
+// принимать вход»): линия обзвона за человеком, телефон — на АТС его отдела.
+const WITH_INBOUND = { ...AT_HOST, inbound: { name: 'Вход', users: [541], ready: { 541: '955' } } };
+
+test('«Вход» предлагается, когда его есть кому включить, а у строки — только тому, у кого есть номер', () => {
+    assert.deepEqual(lineModeOptions(WITH_INBOUND).map((o) => o.value), [MODE_HOST, 'unit:1', 'unit:1000000', MODE_INBOUND]);
+    assert.ok(allModeOptions({ ...IN_PROVIDER, inbound: WITH_INBOUND.inbound }).some((o) => o.value === MODE_INBOUND));
+    assert.ok(!lineModeOptions({ ...AT_HOST, inbound: { name: 'Вход', users: [], ready: {} } }).some((o) => o.value === MODE_INBOUND));
+    assert.ok(lineOptions({ inbound_ready: true }, WITH_INBOUND).some((o) => o.value === MODE_INBOUND));
+    assert.ok(!lineOptions({ inbound_ready: false }, WITH_INBOUND).some((o) => o.value === MODE_INBOUND));
+    // Номер забрали, пока человек был на входе: вернуть его к обзвону по-прежнему можно.
+    assert.ok(lineOptions({ inbound_ready: false, mode: 'inbound' }, WITH_INBOUND).some((o) => o.value === MODE_INBOUND));
+});
+
+test('«Вход»: значение строки, запрос, счёт и просьба «после итога»', () => {
+    const line = { icore_user: { id: 541 }, mode: 'inbound', mode_unit: null, inbound_ready: true };
+    assert.equal(lineModeValue(line, WITH_INBOUND), MODE_INBOUND);
+    assert.deepEqual(modeRequest(MODE_INBOUND), { mode: 'inbound' });
+    const counts = modeCounts([line, { icore_user: { id: 2 }, mode: 'host' }], WITH_INBOUND);
+    assert.deepEqual(counts, { taken: 2, activation: 0, byUnit: {}, inbound: 1 });
+    assert.match(modeCountsText(counts, WITH_INBOUND), /«Вход» 1 — из 2 занятых линий/);
+    assert.equal(lineModeRequestText({ mode_request: { unit_id: 0 } }, WITH_INBOUND), 'Переключится в «Вход», как только освободится');
+});
+
+test('«Вход»: тост говорит, что стало с телефоном и у кого нет номера', () => {
+    const one = (phone) => modeResultToast({ mode: 'inbound', changed: 1, skipped: [], phones: { 541: phone } }, WITH_INBOUND).text;
+    assert.equal(one('station'), 'Линия переведена в режим «Вход»');
+    assert.match(one('logout'), /Телефон попросит войти заново/);
+    assert.match(one('busy'), /после звонка пусть выйдет из аккаунта в телефоне и войдёт снова/);
+    assert.match(one('later'), /Телефон выключен — перейдёт при запуске/);
+    const many = modeResultToast({ mode: 'inbound', changed: 3, skipped: [{ user_id: 9, name: 'Оператор Б', deferred: false }],
+        phones: { 1: 'logout', 2: 'logout', 3: 'station' } }, WITH_INBOUND);
+    assert.match(many.text, /Телефон попросит войти заново: 2/);
+    assert.match(many.text, /Без номера на АТС своего отдела, вход принимать негде: Оператор Б/);
+    assert.equal(many.kind, 'success');
 });

@@ -11509,7 +11509,7 @@ def api_resource_fte_oktell_billing():
             params['minute_from'], params['minute_to'], sl_seconds, group_by)
     except Exception:
         logging.exception("Oktell billing report failed")
-        return jsonify({"error": "Не удалось получить данные из Oktell, попробуйте ещё раз"}), 502
+        return jsonify({"error": _szov_line_refusal(params)}), 502
 
     report = _oktell_billing_build_report(raw_rows, include_line=(group_by == 'line'))
     return jsonify({
@@ -11547,7 +11547,7 @@ def api_resource_fte_oktell_billing_operators():
             params['minute_from'], params['minute_to'])
     except Exception:
         logging.exception("Oktell billing operators report failed")
-        return jsonify({"error": "Не удалось получить данные из Oktell, попробуйте ещё раз"}), 502
+        return jsonify({"error": _szov_line_refusal(params)}), 502
 
     report = _oktell_billing_build_operator_report(calls_rows, states_rows)
     return jsonify({
@@ -11598,7 +11598,7 @@ def api_resource_fte_oktell_billing_details():
         )
     except Exception:
         logging.exception("Oktell billing details report failed")
-        return jsonify({"error": "Не удалось получить данные из Oktell, попробуйте ещё раз"}), 502
+        return jsonify({"error": _szov_line_refusal(params)}), 502
 
     return jsonify({
         "status": "success",
@@ -11630,7 +11630,7 @@ def api_resource_fte_oktell_billing_grouping():
             params['minute_from'], params['minute_to'], sl_seconds, 'hour')
     except Exception:
         logging.exception("Oktell billing grouping report failed")
-        return jsonify({"error": "Не удалось получить данные из Oktell, попробуйте ещё раз"}), 502
+        return jsonify({"error": _szov_line_refusal(params)}), 502
 
     report = _oktell_billing_grouping_report(params, raw_rows)
     return jsonify({
@@ -11792,7 +11792,7 @@ def api_resource_fte_oktell_billing_export():
             report = _oktell_billing_build_report(raw_rows, include_line=(mode == 'line'))
     except Exception:
         logging.exception("Oktell billing export failed")
-        return jsonify({"error": "Не удалось получить данные из Oktell, попробуйте ещё раз"}), 502
+        return jsonify({"error": _szov_line_refusal(params)}), 502
 
     if mode == 'grouping':
         output = _oktell_billing_grouping_workbook(report)
@@ -30369,6 +30369,10 @@ def sync_oktell_operator_statuses(day=None, date_from=None, date_to=None, trigge
     target_days = _oktell_sync_target_days(day, date_from=date_from, date_to=date_to)
     range_from = target_days[0]
     range_to = target_days[-1]
+    moved = _szov_station_first_day()
+    if moved is not None and range_from > moved:
+        # Линия на FreePBX: статусы этих суток шлёт iCORE Phone, в Oktell их нет.
+        return {'status': 'skipped', 'reason': 'moved'}
 
     if not STATUS_IMPORT_LOCK.acquire(blocking=False):
         logging.warning("Oktell operator statuses sync skipped: status import is already running")
@@ -30639,7 +30643,7 @@ def sync_oktell_operator_calls(day=None, date_from=None, date_to=None, triggered
     if not force and not _oktell_calls_sync_enabled():
         logging.info("Oktell calls sync skipped: disabled")
         return {'status': 'skipped', 'reason': 'disabled'}
-    if not _oktell_api_ready():
+    if not _oktell_api_ready() and _szov_station_first_day() is None:
         logging.warning("Oktell calls sync skipped: OKTELL_IP/OKTELL_API_TOKEN is not set")
         return {'status': 'skipped', 'reason': 'missing_token'}
 
@@ -30677,7 +30681,7 @@ def sync_oktell_operator_calls(day=None, date_from=None, date_to=None, triggered
         phone_calls_total, phone_days, phone_operators = _sync_softphone_calls(phone_from, range_to, is_phone_day)
 
         operator_lookup = _status_import_build_operator_lookup(restrict_to_ids=operator_model_op_ids)
-        rows = _oktell_fetch_call_counts(range_from, range_to)
+        rows = _szov_oktell_part(lambda: _oktell_fetch_call_counts(range_from, range_to), range_from, [])
 
         source_rows = len(rows)
         matched_operators = set()
@@ -31391,8 +31395,6 @@ def _oktell_fetch_billing_detail_export_rows(range_from, range_to, minute_from, 
 # --- Линия СЗоВ на FreePBX (перенос с Oktell, 12.2026) --------------------------------------------
 # Те же отчёты из двух источников сразу: строки Oktell плюс строки станции (пакет szov_station).
 # Выключателя «откуда брать» нет намеренно — почему, сказано в szov_station/__init__.py.
-_SZOV_STATION_FIRST_DAY_TTL = 300.0
-_szov_station_first_day_cache = {'ts': 0.0, 'value': None, 'known': False}
 # Oktell не ответил там, где он уже не нужен: столько его не спрашиваем, чтобы отчёт не ждал отказа.
 _SZOV_OKTELL_SKIP_SECONDS = 600.0
 _szov_oktell_skip = {'until': 0.0}
@@ -31405,18 +31407,23 @@ def _szov_station_read(reader, *args, **kwargs):
 
 
 def _szov_station_first_day():
-    """Первый рабочий день линии СЗоВ на станции или None; день не меняется — держим 5 минут."""
-    from szov_station import rows as station_rows
-    cache = _szov_station_first_day_cache
-    if cache['known'] and time.time() - cache['ts'] < _SZOV_STATION_FIRST_DAY_TTL:
-        return cache['value']
-    value = _szov_station_read(station_rows.first_day)
-    cache.update(ts=time.time(), value=value, known=True)
-    return value
+    """Сутки, с которых линия СЗоВ на станции (18.12.2026), или None — она в Oktell."""
+    from szov_station import merge as station_merge
+    return station_merge.moved_on()
+
+
+def _szov_line_refusal(params):
+    """Почему отчёт не собрался, словами для человека: за дни до переноса звонки — только в Oktell."""
+    moved = _szov_station_first_day()
+    if moved is not None and params['start_day'] < moved:
+        day = moved.strftime('%d.%m.%Y')
+        return ("Звонки до %s хранятся в Oktell, а он сейчас не отвечает. Выберите период с %s — "
+                "с этого дня отчёт считается по FreePBX." % (day, day))
+    return "Не удалось собрать отчёт, попробуйте ещё раз"
 
 
 def _szov_oktell_part(fetch, day_from, empty):
-    """Часть Oktell за период с day_from. Отказ прощается только за сутки после переноса."""
+    """Часть Oktell за период с day_from. Отказ прощается только с суток переноса."""
     from szov_station import merge as station_merge
     optional = station_merge.oktell_optional(day_from, _szov_station_first_day())
     if optional and time.time() < _szov_oktell_skip['until']:
@@ -31476,11 +31483,6 @@ def _szov_line_detail_page(range_from, range_to, minute_from, minute_to, page, p
     else:
         station_total, station_moment = _szov_station_read(
             station_rows.detail_count, range_from, range_to, minute_from, minute_to, station_moment)
-    if not station_total:
-        return _oktell_billing_build_detail_page(
-            _oktell_fetch_billing_detail_page(range_from, range_to, minute_from, minute_to, page, per_page,
-                                              oktell_snapshot),
-            page, per_page, oktell_snapshot)
 
     def oktell_page(number, size):
         return _szov_oktell_part(
@@ -31490,6 +31492,8 @@ def _szov_line_detail_page(range_from, range_to, minute_from, minute_to, page, p
                 number, size, oktell_snapshot),
             range_from, _oktell_billing_build_detail_page([], number, size, oktell_snapshot))
 
+    if not station_total:
+        return oktell_page(page, per_page)
     head = oktell_page(1, 1)
     oktell_total = head['pagination']['total']
     oktell_snapshot = head['snapshot_id']
@@ -33168,21 +33172,28 @@ def _szov_line_wallboard_fetch():
     /tablo: перенос линии не должен ни остановить их, ни занизить цифры дня. Пока на станции у СЗоВ
     никого, снимок ровно прежний."""
     from szov_station import merge as station_merge, rows as station_rows
-    board, hours = None, []
+    board, hours, today = None, [], None
     if _szov_line_board_snapshot is not None:
         try:
-            board = _szov_line_board_snapshot()
             today = datetime.now(ZoneInfo('Asia/Almaty')).date()
+            board = _szov_line_board_snapshot()
             hours = _szov_station_read(station_rows.hourly_rows, today, OKTELL_BILLING_SL_DEFAULT_SECONDS)
         except Exception:
             logging.exception("Табло СЗоВ: снимок станции не прочитался — показываю Oktell")
             board, hours = None, []
-    working = station_merge.board_working(board, hours)
+    # Линия на станции: там кто-то работает или сутки переноса уже наступили. Снимок станции не прочитался —
+    # нет: нули вместо прежнего снимка выглядели бы пустой линией.
+    working = board is not None and (station_merge.board_working(board, hours)
+                                     or station_merge.oktell_optional(today, _szov_station_first_day()))
+    if working and time.time() < _szov_oktell_skip['until']:
+        payload = station_merge.empty_line_snapshot(int(OKTELL_BILLING_SL_DEFAULT_SECONDS))
+        return station_merge.overlay_line_snapshot(payload, board, hours)
     try:
         payload = _szov_wallboard_fetch_snapshot()
     except Exception as exc:
         if not working:
             raise
+        _szov_oktell_skip['until'] = time.time() + _SZOV_OKTELL_SKIP_SECONDS
         logging.warning("Табло СЗоВ: Oktell не ответил, линия на станции — снимок по ней: %s", exc)
         payload = station_merge.empty_line_snapshot(int(OKTELL_BILLING_SL_DEFAULT_SECONDS))
     return station_merge.overlay_line_snapshot(payload, board, hours) if working else payload
@@ -59123,9 +59134,17 @@ try:
             return ''
         return phone_relogin.request(db, user_id, created_by=requester_id)
 
+    def _dial_list_phone_station(user_id, requester_id, wait=False):
+        """Режим «Вход» включили или выключили (владелец 18.12.2026): линия обзвона за человеком, а АТС у
+        телефона другая — он переходит на неё сам, прежние версии входят заново."""
+        from phone_control import relogin as phone_relogin
+        return phone_relogin.request(db, user_id, created_by=requester_id,
+                                     wait_seconds=phone_relogin.WAIT_SECONDS if wait else 0)
+
     _dial_list_bp = build_dial_list_blueprint(
         db=db,
         phone_relogin=_dial_list_phone_relogin,
+        phone_station=_dial_list_phone_station,
         require_api_key=require_api_key,
         build_cors_preflight_response=_build_cors_preflight_response,
         resolve_requester=_resolve_requester,
@@ -59168,6 +59187,8 @@ try:
     )
     app.register_blueprint(_dial_list_bp)
     _dial_list_service = _dial_list_bp.service
+    # Просьба «после итога» исполняется из ручек телефона — руководителя, который ждал бы ответа, там нет.
+    _dial_list_service.on_station_changed = _dial_list_phone_station
     logging.info("Раздел «Удаленный КЦ»: Blueprint подключён на /api/operator/dial_list")
     # «Воронка найма» слушает вебхук Binotel «API Call Completed» (владелец 30.10.2026): звонки с линий
     # рекрутеров и входящие на них ложатся в карточки кандидатов с исходом, длительностью и записью.
@@ -60321,14 +60342,17 @@ try:
 
     def _szov_line_live_statuses(operator_ids):
         """Статусы iCORE Phone; у сидящих на линиях удалённого КЦ рабочий статус — «Обзвон»: телефон
-        у них на другой АТС, и «Активный» из неё показал бы свободным того, кто звонка не примет."""
+        у них на другой АТС, и «Активный» из неё показал бы свободным того, кто звонка не примет. В режиме
+        «Вход» (dial_list.service.INBOUND_UNIT) телефон на линии СЗоВ — статус настоящий."""
         statuses = dict(db.get_operator_live_statuses(operator_ids) or {})
         if not statuses:
             return statuses
         try:
             with db._get_cursor() as cursor:
-                cursor.execute("SELECT user_id FROM dial_list_line_members"
-                               " WHERE released_at IS NULL AND user_id = ANY(%s)", (sorted(statuses),))
+                cursor.execute("SELECT m.user_id FROM dial_list_line_members m"
+                               " WHERE m.released_at IS NULL AND m.user_id = ANY(%s)"
+                               " AND NOT EXISTS (SELECT 1 FROM dial_list_operator_modes mo WHERE mo.user_id = m.user_id"
+                               " AND mo.department_id = 0 AND mo.host_department_id = m.department_id)", (sorted(statuses),))
                 seated = {int(row[0]) for row in cursor.fetchall()}
         except Exception:
             logging.exception("Табло СЗоВ · Линия: кто на обзвоне, не прочиталось")
