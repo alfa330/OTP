@@ -23,6 +23,8 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 
+from call_qa.providers import ZaiBalanceError
+
 from . import analyze as nt_analyze
 from . import contacts, media, report, rules, store, syntony
 from .syntony import ALMATY
@@ -349,6 +351,11 @@ def run_day(db, day, *, triggered_by='scheduler', do_collect=True, deps=None, bu
                     return 'skipped', None
                 try:
                     return 'ok', _process(db, lead, settings, deps, resolver, merged, day_leads, pool)
+                except ZaiBalanceError:
+                    # Отказал счёт модели, а не заявка: попытку не тратим — иначе пять тиков без
+                    # денег закрывают день как «не разобрана» (17.12.2026 — 93 заявки). Проход не
+                    # останавливаем: заявкам без разговоров модель не нужна, а записи — закажутся.
+                    return 'no_money', None
                 except Exception as exc:  # noqa: BLE001 — одна заявка не роняет проход
                     logger.exception('nontarget: заявка %s не разобрана', lead['lead_id'])
                     give_up = int(lead.get('attempts') or 0) + 1 >= MAX_ATTEMPTS
@@ -359,8 +366,8 @@ def run_day(db, day, *, triggered_by='scheduler', do_collect=True, deps=None, bu
             with ThreadPoolExecutor(max_workers=WORKERS, thread_name_prefix='nt-asr') as pool, \
                     ThreadPoolExecutor(max_workers=LEAD_WORKERS, thread_name_prefix='nt-lead') as leads_pool:
                 for lead, (kind, result) in zip(todo, leads_pool.map(one, todo)):
-                    if kind == 'skipped':
-                        tally['skipped'] = tally.get('skipped', 0) + 1
+                    if kind in ('skipped', 'no_money'):
+                        tally[kind] = tally.get(kind, 0) + 1
                     elif kind == 'failed':
                         tally['failed'] += 1
                         errors.append({'step': 'lead', 'lead_id': lead['lead_id'], 'error': result})
@@ -372,6 +379,11 @@ def run_day(db, day, *, triggered_by='scheduler', do_collect=True, deps=None, bu
             if tally.get('skipped'):
                 errors.append({'step': 'analyze', 'error': 'время прохода вышло — %d заявок разберёт следующий'
                                % tally['skipped']})
+            if tally.get('no_money'):
+                logger.error('nontarget: на счёте Z.ai кончились деньги, за %s ждут пополнения заявок: %d',
+                             day, tally['no_money'])
+                errors.append({'step': 'analyze', 'error': 'на счёте Z.ai кончились деньги, ждут '
+                               'пополнения заявок: %d' % tally['no_money']})
         finally:
             status = 'ok' if not errors else ('partial' if tally['done'] or counts else 'error')
             with db._get_cursor() as cursor:

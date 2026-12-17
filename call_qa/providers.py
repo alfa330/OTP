@@ -450,6 +450,29 @@ class ZaiError(RuntimeError):
         self.detail = detail
 
 
+class ZaiBalanceError(ZaiError):
+    """На счёте Z.ai кончились деньги: откажет ЛЮБОЙ запрос, пока счёт не пополнят.
+
+    Отдельный класс — потому что отказывает счёт, а не разговор: карточка называет
+    причину человеку, а ночные проходы не тратят на неё попытки разговоров."""
+
+
+# «Insufficient balance or no resource package. Please recharge.» Приходит тем же HTTP 429,
+# что и «слишком часто» (1302) и «сервис перегружен» (1305), поэтому отличить можно только
+# по коду в теле. 17.12.2026: счёт опустел, «Переоценить» по 105 секунд повторяла запрос с
+# паузами (поиск по вики, потом сама оценка) и отвечала «внутренняя ошибка ИИ-оценки».
+_ZAI_NO_BALANCE = "1113"
+
+
+def _zai_error_code(response) -> str:
+    """Код отказа из тела ответа ({"error": {"code": "1113", …}}); нет его — пусто."""
+    try:
+        error = response.json().get("error")
+        return str(error.get("code") or "")
+    except (ValueError, AttributeError):
+        return ""
+
+
 def _zai_http() -> httpx.Client:
     """Одно TLS-соединение на процесс — по той же причине, что и у Vertex."""
     global _ZAI_CLIENT
@@ -582,6 +605,8 @@ def _zai_post_body(body: dict, *, timeout=120.0, include_meta=False) -> dict:
             answer = response.json()
             break
         last = response
+        if _zai_error_code(response) == _ZAI_NO_BALANCE:
+            raise ZaiBalanceError(response.status_code, response.text[:400])
         if response.status_code in _RETRYABLE and attempt + 1 < config.ZAI_TRIES:
             time.sleep(config.ZAI_RETRY_BASE_S * (attempt + 1))
             continue

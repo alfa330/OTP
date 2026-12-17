@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import logging
 import random
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -48,6 +49,7 @@ from typing import Callable
 from zoneinfo import ZoneInfo
 
 from . import config
+from . import providers
 from . import subjects as subjects_mod
 
 ALMATY = ZoneInfo("Asia/Almaty")
@@ -545,6 +547,8 @@ def _evaluate_one(sample, evaluate, in_queue) -> str:
         # повтор его не изменит, место в выборке освобождаем сразу.
         _mark(sample["id"], STATUS_FAILED, error=str(exc), attempt=True)
         return STATUS_FAILED
+    except providers.ZaiBalanceError:
+        raise       # отказал счёт, а не разговор — попытку не тратим (_evaluate_batch)
     except Exception as exc:
         logging.warning("ai-qa выборка: оценка %s %s не удалась: %s",
                         sample["subject_kind"], sample["subject_id"], exc)
@@ -558,12 +562,21 @@ def _evaluate_one(sample, evaluate, in_queue) -> str:
     return STATUS_EVALUATED
 
 
-def _evaluate_batch(samples, evaluate, in_queue, deadline, monotonic) -> None:
+def _evaluate_batch(samples, evaluate, in_queue, deadline, monotonic) -> bool:
+    """Порция оценок. False — на счёте модели кончились деньги: дальше в этом проходе
+    откажет каждый разговор, поэтому остальные не трогаем и попыток ни у кого не
+    тратим — их оценит первый проход после пополнения. Иначе пустой счёт закрывает день
+    как сорвавшийся: 21–23.11.2026 так потеряны 572 разговора."""
+    no_money = threading.Event()
+
     def one(sample):
-        if monotonic() >= deadline:
+        if no_money.is_set() or monotonic() >= deadline:
             return None     # останется 'picked' — доделает следующий проход
         try:
             return _evaluate_one(sample, evaluate, in_queue)
+        except providers.ZaiBalanceError:
+            no_money.set()
+            return None
         except Exception:
             logging.exception("ai-qa выборка: сбой учёта оценки %s", sample["id"])
             return None
@@ -571,6 +584,7 @@ def _evaluate_batch(samples, evaluate, in_queue, deadline, monotonic) -> None:
     workers = max(1, min(config.AI_QA_DAILY_SAMPLE_WORKERS, len(samples)))
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="ai-qa-sample-eval") as pool:
         list(pool.map(one, samples))
+    return not no_money.is_set()
 
 
 def _audio_state(sources, sample) -> str:
@@ -622,7 +636,10 @@ def _evaluate_open(day, sources, evaluate, in_queue, deadline, *, sleep, monoton
         if ready:
             portion = ready[:chunk]
             tried.update(sample["id"] for sample in portion)
-            _evaluate_batch(portion, evaluate, in_queue, deadline, monotonic)
+            if not _evaluate_batch(portion, evaluate, in_queue, deadline, monotonic):
+                logging.error("ai-qa выборка %s: на счёте Z.ai кончились деньги — проход "
+                              "остановлен, разговоры ждут пополнения", day)
+                return
             continue    # пока шла оценка, записи могли доехать — перечитываем
         if not pending:
             return

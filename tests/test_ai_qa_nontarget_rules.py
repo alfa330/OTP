@@ -5,15 +5,18 @@
 Люди, номера и заявки выдуманы; номера — из учебного блока 7xx555xxxx.
 """
 
+import contextlib
 import re
 import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from call_qa.nontarget import analyze, contacts, notify, report, rules, syntony  # noqa: E402
+from call_qa.nontarget import analyze, contacts, notify, pipeline, report, rules, syntony  # noqa: E402
+from call_qa.providers import ZaiBalanceError  # noqa: E402
 
 SLA = rules.normalize_settings({})['sla']
 SETTINGS = rules.normalize_settings({})
@@ -397,6 +400,40 @@ def test_section_ui_has_no_emoji():
             if emoji.search(line):
                 found.append('%s:%d' % (path.name, number))
     assert not found, found
+
+
+# ── Пустой счёт модели ───────────────────────────────────────────────────────
+
+def test_empty_balance_spends_no_attempts_and_holds_nobody():
+    """17.12.2026 на счёте Z.ai кончились деньги: пять тиков по 10 минут — и 93 заявки дня закрылись
+    как «не разобрана». Отказ счёта — не попытка заявки; соседние заявки проход доделывает."""
+    answers = {'no-money-1': ZaiBalanceError(429, 'Please recharge'), 'broken': RuntimeError('сбой'),
+               'no-money-2': ZaiBalanceError(429, 'Please recharge'), 'done': rules.VERDICT_NO_CONTACT}
+    leads = [{'lead_id': lead_id, 'attempts': pipeline.MAX_ATTEMPTS - 1} for lead_id in answers]
+
+    def process(_db, lead, *_args):
+        answer = answers[lead['lead_id']]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    db = mock.Mock()
+    db._get_cursor = lambda: contextlib.nullcontext(mock.Mock())
+    deps = mock.Mock(lock=lambda: contextlib.nullcontext(True), directory=lambda cursor: {})
+    with mock.patch.object(pipeline, 'store') as store, \
+            mock.patch.object(pipeline, '_resolve_phones', return_value=({}, leads)), \
+            mock.patch.object(pipeline, '_resolver'), \
+            mock.patch.object(pipeline, '_process', side_effect=process):
+        store.load_settings.return_value = (SETTINGS, {})
+        store.leads_to_process.return_value = leads
+        out = pipeline.run_day(db, date(2026, 12, 16), do_collect=False, deps=deps)
+    # В «ошибки» с последней попыткой ушла только сломанная заявка.
+    assert [(call.args[1], call.args[3]) for call in store.save_error.call_args_list] == [('broken', True)]
+    tally = out['counts']['analyze']
+    assert (tally['done'], tally['failed'], tally['no_money']) == (1, 1, 2)
+    assert out['status'] == 'partial'
+    assert [item['error'] for item in out['errors'] if item['step'] == 'analyze'] == [
+        'на счёте Z.ai кончились деньги, ждут пополнения заявок: 2']
 
 
 # ── Когда уходит сводка ──────────────────────────────────────────────────────

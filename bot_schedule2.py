@@ -6056,6 +6056,7 @@ def api_ai_qa_call(call_id):
         scope = _ai_qa_direction_scope(requester_id)
         refresh = str(request.args.get('refresh', '')).lower() in ('1', 'true', 'yes')
         from call_qa import config as _qa_config
+        from call_qa import providers as _qa_providers
         from call_qa import subjects as _qa_subjects
         subject = _ai_qa_subject_kind(request.args.get('subject'),
                                       default=_qa_config.SUBJECT_CALL)
@@ -6131,6 +6132,13 @@ def api_ai_qa_call(call_id):
     except ValueError as error:
         # Ожидаемое («не найден» / «нет записи») — с текстом; это не сбой сервера.
         return jsonify({"error": str(error)}), 404
+    except _qa_providers.ZaiBalanceError as error:
+        # Кончились деньги у модели — это не сбой портала, и лечит его не разработчик, а
+        # пополнение счёта: причину называем прямо, иначе её ищут в журналах сервера.
+        logging.error("ai-qa call %s: на счёте Z.ai кончились деньги — %s", call_id, error)
+        return jsonify({"error": "На счёте сервиса ИИ (Z.ai) закончились деньги: новые оценки не "
+                                 "считаются, готовые не пропали. Сообщите администратору портала.",
+                        "reason": "ai_balance"}), 503
     except Exception:
         logging.exception("ai-qa call %s failed", call_id)
         return jsonify({"error": "внутренняя ошибка ИИ-оценки (детали в логах сервера)"}), 500

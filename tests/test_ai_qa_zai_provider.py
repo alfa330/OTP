@@ -15,12 +15,15 @@
 * себестоимость считается по префиксу ZAI_, а не по ставкам Claude (разница в 100 раз
   по выходному токену).
 """
+import ast
 import json
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
-from call_qa import config, llm, providers
+from call_qa import api, config, llm, providers
 from call_qa.evaluation import runtime_store
+from tests import source_cache
 
 
 SCHEMA = {
@@ -246,6 +249,105 @@ class PostBodyTests(unittest.TestCase):
             parsed = llm.post_body(self._body())
         self.assertEqual(parsed["per_criterion"], [])
         self.assertEqual(client.post.call_count, 2)
+
+    def _refusal(self, code, message, status=429):
+        """Отказ Z.ai в том виде, в каком он пришёл 17.12.2026."""
+        answer = {"error": {"code": code, "message": message}}
+        response = mock.Mock(status_code=status, text=json.dumps(answer))
+        response.json.return_value = answer
+        return response
+
+    def test_empty_balance_is_named_and_not_retried(self):
+        """1113 приходит тем же HTTP 429, что и «слишком часто», но паузами не лечится:
+        до 17.12.2026 карточка по 105 секунд повторяла запрос на пустом счёте."""
+        client = mock.Mock()
+        client.post.return_value = self._refusal(
+            "1113", "Insufficient balance or no resource package. Please recharge.")
+        with mock.patch.object(providers, "_zai_http", return_value=client), \
+                mock.patch.object(providers.time, "sleep") as sleep, \
+                self.assertRaises(providers.ZaiBalanceError) as ctx:
+            llm.post_body(self._body())
+        self.assertEqual(client.post.call_count, 1)
+        sleep.assert_not_called()
+        self.assertEqual(ctx.exception.status, 429)
+        self.assertIn("Please recharge", str(ctx.exception))
+
+    def test_other_429_is_still_a_passing_overload(self):
+        """Соседние коды того же 429 — «слишком часто» и «перегружен» — временные: их
+        повторяем, и пустым счётом не называем."""
+        for code in ("1302", "1305"):
+            with self.subTest(code=code):
+                client = mock.Mock()
+                client.post.return_value = self._refusal(code, "try again later")
+                with mock.patch.object(providers, "_zai_http", return_value=client), \
+                        mock.patch.object(providers.time, "sleep"), \
+                        self.assertRaises(providers.ZaiError) as ctx:
+                    llm.post_body(self._body())
+                self.assertEqual(client.post.call_count, config.ZAI_TRIES)
+                self.assertNotIsInstance(ctx.exception, providers.ZaiBalanceError)
+
+    def test_refusal_without_a_readable_code_keeps_the_old_path(self):
+        """Шлюз перед Z.ai отвечает не JSON, а JSON бывает и не объектом, и без «error»:
+        разбор кода не должен подменить настоящий отказ своей ошибкой."""
+        bodies = {"не JSON": ValueError("Expecting value"), "список": ["x"],
+                  "без error": {"detail": "x"}, "error строкой": {"error": "x"}}
+        for name, body in bodies.items():
+            with self.subTest(body=name):
+                response = mock.Mock(status_code=400, text="<html>bad</html>")
+                if isinstance(body, Exception):
+                    response.json.side_effect = body
+                else:
+                    response.json.return_value = body
+                patch, client = self._post(response)
+                with patch, self.assertRaises(providers.ZaiError) as ctx:
+                    llm.post_body(self._body())
+                self.assertEqual(client.post.call_count, 1)
+                self.assertEqual(ctx.exception.status, 400)
+                self.assertNotIsInstance(ctx.exception, providers.ZaiBalanceError)
+
+
+class CardAnswerTests(unittest.TestCase):
+    """Что карточка отвечает на отказ модели — настоящей функцией ручки."""
+
+    @classmethod
+    def setUpClass(cls):
+        node = source_cache.function_copy(source_cache.monolith_flat_path(), "api_ai_qa_call")
+        node.decorator_list = []
+        cls.log = mock.Mock()
+        namespace = {
+            "request": SimpleNamespace(method="GET", args={"refresh": "1", "subject": "imported_call"}),
+            "jsonify": lambda body: body, "logging": cls.log,
+            "_ai_qa_guard": lambda: (5, None), "_ai_qa_direction_scope": lambda uid: None,
+            "_ai_qa_subject_kind": lambda value, default=None: value or default,
+            "_ai_qa_direction_department_allowed": lambda uid, direction: True,
+            "_ensure_imported_call_audio": lambda call_id: True,
+        }
+        exec(compile(ast.Module(body=[node], type_ignores=[]), "<card>", "exec"), namespace)
+        cls.card = staticmethod(namespace["api_ai_qa_call"])
+
+    def _answer(self, error):
+        self.log.reset_mock()
+        with mock.patch.object(api, "call_in_scope", return_value=True), \
+                mock.patch.object(api, "subject_direction_id", return_value=73), \
+                mock.patch.object(api, "review_payload", side_effect=error):
+            return self.card(24470)
+
+    def test_empty_balance_is_told_to_the_reviewer(self):
+        """17.12.2026 проверяющие видели «внутренняя ошибка ИИ-оценки (детали в логах
+        сервера)» — а лечилось это пополнением счёта, а не разработчиком."""
+        body, status = self._answer(providers.ZaiBalanceError(429, "Please recharge"))
+        self.assertEqual(status, 503)
+        self.assertEqual(body["reason"], "ai_balance")
+        self.assertIn("закончились деньги", body["error"])
+        self.assertIn("Z.ai", body["error"])
+        self.assertNotIn("логах сервера", body["error"])
+        self.log.error.assert_called_once()
+
+    def test_other_model_failures_stay_internal(self):
+        body, status = self._answer(providers.ZaiError(429, "rate limit"))
+        self.assertEqual(status, 500)
+        self.assertIn("внутренняя ошибка ИИ-оценки", body["error"])
+        self.log.exception.assert_called_once()
 
 
 class MediaBlockTests(unittest.TestCase):

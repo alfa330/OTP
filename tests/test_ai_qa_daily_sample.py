@@ -24,7 +24,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from call_qa import config, daily_sample as ds
+from call_qa import config, daily_sample as ds, providers
 from call_qa import subjects as subjects_mod
 from tests import source_cache
 
@@ -408,6 +408,37 @@ class EvaluationTests(_DbCase):
         self.assertEqual(self.db.samples[0]["last_error"],
                          "запись длится 0,8 с — короче 5 с, оценивать нечего")
         self.assertEqual(self.evaluated, [40])
+
+    def test_empty_balance_stops_the_pass_and_spends_no_attempts(self):
+        # 21–23.11.2026 на счёте Z.ai не было денег: каждый проход тратил попытку каждого
+        # разговора, и 572 закрылись как сорвавшиеся — после пополнения их не оценил никто.
+        for subject_id in range(1, 21):
+            self.add(subject_id, attempts=config.AI_QA_DAILY_SAMPLE_MAX_ATTEMPTS - 1)
+        refused = providers.ZaiBalanceError(429, "Insufficient balance … Please recharge")
+        self.errors = {subject_id: refused for subject_id in range(3, 21)}
+        with mock.patch.object(config, "AI_QA_DAILY_SAMPLE_WORKERS", 1), \
+                self.assertLogs(level="ERROR") as logs:
+            self.run_pass()
+        self.assertEqual(self.evaluated, [1, 2, 3])         # после первого отказа — никого
+        self.assertIn("кончились деньги", logs.output[0])
+        left = config.AI_QA_DAILY_SAMPLE_MAX_ATTEMPTS - 1
+        self.assertEqual(self.status_of(2), (ds.STATUS_EVALUATED, left))
+        for subject_id in (3, 4, 20):
+            self.assertEqual(self.status_of(subject_id), (ds.STATUS_PICKED, left))
+        # Счёт пополнили — следующий проход доделывает всех.
+        self.errors = {}
+        self.run_pass()
+        self.assertEqual(len(self.db.by_status(ds.STATUS_EVALUATED)), 20)
+
+    def test_empty_balance_is_seen_by_parallel_workers(self):
+        for subject_id in range(1, 41):
+            self.add(subject_id)
+        self.errors = {n: providers.ZaiBalanceError(429, "recharge") for n in range(1, 41)}
+        with mock.patch.object(config, "AI_QA_DAILY_SAMPLE_WORKERS", 4), self.assertLogs(level="ERROR"):
+            self.run_pass()
+        # Не больше одной порции: вторая уже не начинается.
+        self.assertLessEqual(len(self.evaluated), 4 * ds._EVALUATE_CHUNK_PER_WORKER)
+        self.assertEqual({(x["status"], x["attempts"]) for x in self.db.samples}, {(ds.STATUS_PICKED, 0)})
 
     def test_attempts_run_out(self):
         self.add(5, attempts=config.AI_QA_DAILY_SAMPLE_MAX_ATTEMPTS - 1)
