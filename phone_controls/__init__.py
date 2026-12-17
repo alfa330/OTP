@@ -13,6 +13,12 @@
   выгрузка — это номера клиентов на флешке;
 * на СЗоВ переводит только Основа отдела продаж (группа статусов osnova): остальным группам ОП и другим отделам СЗоВ
   в списке «кому перевести» не показывается.
+Следом (выбор владельца в тот же час): у всех — без сообщений между номерами и голосовой почты; у операторов (роль
+оператора и стажёра) — без журнала телефона на диске (номера клиентов в файле) и без настроек телефона, кроме звука.
+Руководителям настройки остаются: им чинить звук и номер.
+И услуга, а не запрет: СЗоВ — номер входящего сразу в буфер обмена, без «+» в начале (copy_incoming; владелец:
+«у поступившего звонка номер сразу копировался в буфер обмена и без лидирующего +»). Другим отделам — по слову
+владельца, одной строкой в COPY_INCOMING: им копирование перезаписывало бы буфер посреди работы.
 Запись разговоров на станции остаётся: по ней работает оценка звонков.
 
 Телефон 3.22.83+ получает это ключом controls в /api/operator/sip_settings, прячет кнопки и не выполняет команды.
@@ -20,12 +26,18 @@
 *1, перевод из телефона, право transfer в FOP2): телефон закрывает кнопки, а не АТС.
 """
 
-CONTROLS = ('transfer', 'conference', 'record', 'video', 'contacts_io')
+CONTROLS = ('transfer', 'conference', 'record', 'video', 'contacts_io', 'messages', 'voicemail', 'local_log', 'settings')
 
 # Чего нет ни у кого.
-NOBODY = frozenset({'video', 'contacts_io'})
+NOBODY = frozenset({'video', 'contacts_io', 'messages', 'voicemail'})
+# Чего нет у операторов.
+OPERATORS = frozenset({'local_log', 'settings'})
+OPERATOR_ROLES = frozenset({'operator', 'trainee'})
 # Чего нет у отдела (departments.code).
 BY_DEPARTMENT = {'szov': frozenset({'transfer', 'conference', 'record'})}
+
+# Кому номер входящего сразу в буфер обмена (departments.code).
+COPY_INCOMING = frozenset({'szov'})
 
 SZOV = 'szov'
 SALES = 'op'
@@ -39,10 +51,15 @@ def _code(value):
     return str(value or '').strip().lower()
 
 
-def controls_for(department_code):
-    """{возможность: разрешена ли} для сотрудника отдела department_code (пусто — отдела нет: общие правила)."""
+def controls_for(department_code, role=None):
+    """{возможность: разрешена ли} для сотрудника отдела department_code с ролью role (пусто — отдела нет: общие
+    правила; роль не оператора — руководительская)."""
     off = NOBODY | BY_DEPARTMENT.get(_code(department_code), frozenset())
-    return {name: name not in off for name in CONTROLS}
+    if _code(role) in OPERATOR_ROLES:
+        off |= OPERATORS
+    controls = {name: name not in off for name in CONTROLS}
+    controls['copy_incoming'] = _code(department_code) in COPY_INCOMING
+    return controls
 
 
 def may_transfer_to_szov(department_code, status_group):
@@ -59,5 +76,5 @@ def filter_colleagues(colleagues, department_code, status_group, code_by_departm
             if to_szov or _code(code_by_department.get(row[4])) != SZOV]
 
 
-__all__ = ['CONTROLS', 'NOBODY', 'BY_DEPARTMENT', 'SZOV', 'SALES', 'SALES_GROUPS_TO_SZOV', 'TRANSFER_OFF_TEXT',
+__all__ = ['CONTROLS', 'NOBODY', 'OPERATORS', 'OPERATOR_ROLES', 'BY_DEPARTMENT', 'COPY_INCOMING', 'SZOV', 'SALES', 'SALES_GROUPS_TO_SZOV', 'TRANSFER_OFF_TEXT',
            'controls_for', 'may_transfer_to_szov', 'filter_colleagues']

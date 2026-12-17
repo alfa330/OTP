@@ -17,15 +17,26 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 class ControlsTests(unittest.TestCase):
 
-    def test_szov_has_no_transfer_conference_or_own_recording(self):
-        self.assertEqual(phone_controls.controls_for('szov'), {
-            'transfer': False, 'conference': False, 'record': False, 'video': False, 'contacts_io': False})
-        self.assertEqual(phone_controls.controls_for(' SZOV '), phone_controls.controls_for('szov'))
+    NOBODY = {'video': False, 'contacts_io': False, 'messages': False, 'voicemail': False}
 
-    def test_others_keep_calls_but_nobody_has_video_or_contacts_export(self):
+    def test_szov_has_no_transfer_conference_or_own_recording(self):
+        self.assertEqual(phone_controls.controls_for('szov', 'sv'), {
+            'transfer': False, 'conference': False, 'record': False, 'local_log': True, 'settings': True,
+            'copy_incoming': True, **self.NOBODY})
+        self.assertEqual(phone_controls.controls_for(' SZOV ', 'sv'), phone_controls.controls_for('szov', 'sv'))
+
+    def test_others_keep_calls_but_nobody_has_video_contacts_export_messages_or_voicemail(self):
         for code in ('op', 'tez', '', None):
             self.assertEqual(phone_controls.controls_for(code), {
-                'transfer': True, 'conference': True, 'record': True, 'video': False, 'contacts_io': False}, code)
+                'transfer': True, 'conference': True, 'record': True, 'local_log': True, 'settings': True,
+                'copy_incoming': False, **self.NOBODY}, code)
+
+    def test_operators_have_no_log_on_disk_and_no_phone_settings(self):
+        for role in ('operator', 'trainee', ' Operator '):
+            controls = phone_controls.controls_for('op', role)
+            self.assertEqual((controls['local_log'], controls['settings'], controls['transfer']), (False, False, True))
+        for role in ('sv', 'admin', 'super_admin', None):
+            self.assertTrue(phone_controls.controls_for('szov', role)['settings'], role)
 
     def test_only_sales_osnova_may_transfer_to_szov(self):
         self.assertTrue(phone_controls.may_transfer_to_szov('op', 'osnova'))
@@ -65,10 +76,14 @@ class MonolithTests(unittest.TestCase):
                 if isinstance(self.answer, Exception):
                     raise self.answer
                 return 1, self.answer
-        ns = {'logging': logging}
+
+            def get_user(self, id):
+                return (id, 'Линейная Анна', 'Анна', 'operator')
+        ns = {'logging': logging, '_normalize_user_role': lambda role: str(role or '').strip().lower()}
         exec(compile(ast.Module(body=[node], type_ignores=[]), '<controls>', 'exec'), ns)
         ns['db'] = Db('szov')
         self.assertFalse(ns['_icore_phone_controls'](7)['transfer'])
+        self.assertFalse(ns['_icore_phone_controls'](7)['settings'], 'роль оператора доходит до правила')
         ns['db'] = Db(RuntimeError('база недоступна'))
         self.assertIsNone(ns['_icore_phone_controls'](7))
         settings = self.body('operator_sip_settings_endpoint')

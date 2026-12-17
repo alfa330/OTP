@@ -59884,7 +59884,8 @@ def _icore_phone_controls(user_id):
     try:
         import phone_controls
         _department_id, department_code = db.get_user_department(int(user_id))
-        return phone_controls.controls_for(department_code)
+        user = db.get_user(id=int(user_id))
+        return phone_controls.controls_for(department_code, _normalize_user_role(user[3]) if user else None)
     except Exception:
         logging.exception("iCORE Phone: не удалось собрать controls для %s", user_id)
         return None
