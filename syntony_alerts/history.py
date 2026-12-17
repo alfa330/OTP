@@ -40,8 +40,10 @@ MARK_LIVE = 'ai_alerts_live'
 # передача техподдержки считалась регистрацией. 3 — отказом считались вопрос ИИ о номере, который
 # назвал сам водитель, и «в Вольт не регистрируем, зарегистрирую вас в „Жана такси“». 4 — и «позвоните
 # в поддержку, там зафиксируют случай»: непрямой отказ теперь решает переписка. 5 — и «ВНЖ не
-# занимаемся, оформляем только регистрацию», чужие сервисы (Kaspi, Яндекс Посылка).
-RULES = 5
+# занимаемся, оформляем только регистрацию», чужие сервисы (Kaspi, Яндекс Посылка). 6 — прописка;
+# номер поднимают и вместе с вопросом модели (judge.SYSTEM): 17.12 она подтверждала отказ в
+# перерегистрации, о которой водитель не спрашивал.
+RULES = 6
 MARK_RULES = 'ai_alerts_rules_%d' % RULES
 START_AFTER_SECONDS = 60        # приложение поднимается, бот и вебхуки — раньше истории
 BATCH = 100                     # диалогов за один запрос переписки
@@ -170,7 +172,8 @@ def _next_case(removed, conversation, messages):
 
 def recheck(db, *, now=None, sleep=time.sleep):
     """Случаи, заведённые прежними правилами, — по нынешним → сколько снято или None: уже
-    перепроверены. Снятое остаётся строкой «не случай» и уходит с уборкой."""
+    перепроверены. Снятое остаётся строкой «не случай» и уходит с уборкой. Отказы после этого заново
+    читает модель (verify_next)."""
     now = now or service._utcnow()
     with db._get_cursor() as cursor:
         if MARK_RULES in chat_store.get_marks(cursor):
@@ -217,6 +220,7 @@ def recheck(db, *, now=None, sleep=time.sleep):
         sleep(PAUSE_SECONDS)
     with db._get_cursor() as cursor:
         store.fill_human_replies(cursor, since)
+        store.forget_checks(cursor, now - timedelta(days=VERIFY_DAYS))
         chat_store.set_mark(cursor, MARK_RULES, now)
     logger.info('Отказы ИИ Syntony: случаи перепроверены по новым правилам — осталось: %s; вместо снятых взято '
                 'следующих в чате %s', ', '.join('%s %s из %s' % (

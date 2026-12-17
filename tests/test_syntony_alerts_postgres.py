@@ -777,6 +777,24 @@ def test_saved_refusals_are_verified_one_by_one(past):
     assert verify() is False
 
 
+def test_new_rules_make_the_model_read_confirmed_refusals_again(past):
+    """Вопрос модели поменялся вместе с правилами: подтверждённое прежним вопросом — спросить заново."""
+    _fill(past)
+    confirm = Judge(позвоните=judge.Verdict(True, 'прежний вопрос'))
+    while history.verify_next(past.db, check=confirm) is not False:
+        pass
+    asked = len(confirm.asked)
+    assert asked == 2 and {row[2] for row in checks(past) if row[1] == 'alert' and row[4]} == {True}
+    with past.db._get_cursor() as cur:
+        cur.execute('DELETE FROM syntony_chat_sync_marks WHERE name = %s', (history.MARK_RULES,))
+    _recheck(past)
+    deny = Judge(позвоните=judge.Verdict(False, 'новый вопрос'), жүргізілмейді=judge.Verdict(False, 'и этот'))
+    while history.verify_next(past.db, check=deny) is not False:
+        pass
+    assert len(deny.asked) == asked + 1, 'и тот, что числился повтором снятого'
+    assert [item for item in _table(past) if item['kind'] == 'refusal'] == []
+
+
 def test_verification_is_off_without_a_key(past, monkeypatch):
     _fill(past)
     monkeypatch.setattr(judge, 'is_configured', lambda: False)

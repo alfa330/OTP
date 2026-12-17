@@ -87,6 +87,14 @@ def next_unchecked(cursor, since):
     return _row(_ALERT_COLUMNS, cursor.fetchone())
 
 
+def forget_checks(cursor, since):
+    """Поменялся вопрос модели — подтверждённые ею отказы с момента since она прочтёт заново → сколько."""
+    cursor.execute("UPDATE syntony_ai_alerts SET checked_at = NULL, check_refused = NULL, check_why = NULL "
+                   "WHERE state = 'alert' AND kind = %s AND event_at >= %s AND checked_at IS NOT NULL",
+                   (rules.KIND_REFUSAL, since))
+    return cursor.rowcount
+
+
 def lock_conversation(cursor, conversation_id):
     """Решения по одному диалогу — по очереди: ИИ шлёт два-три сообщения в одну секунду, и два
     процесса завели бы по уведомлению."""
