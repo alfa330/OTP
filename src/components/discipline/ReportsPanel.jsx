@@ -2,6 +2,8 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { BarChart3, ChevronRight, Download, History } from 'lucide-react';
 import { IosPager } from '../ui/ios';
 import { IosDateRangePicker } from '../ui/DateRangePicker';
+import CustomSelect from '../ui/CustomSelect';
+import MonthPicker from '../trainings/MonthPicker';
 import { apiError, saveBlob } from './disciplineApi';
 import { dBtnSecondary, EmptyState, Group, LoadingRows, T } from './disciplineUi';
 import { fmtDate, fmtDateTime, fmtMoney, REPORT_PAGE_SIZE, reportPage, todayIso } from './disciplineRules';
@@ -24,10 +26,13 @@ const REPORTS = [
     { key: 'groups', title: 'По группам и линиям', text: 'Где с дисциплиной хуже' },
     { key: 'measures', title: 'По мерам (удержания)', text: 'Утверждённые меры с суммами — файл для расчёта' },
     { key: 'controls', title: 'Особый контроль', text: 'Поставлено, прошли без нарушений, сняты досрочно, до расторжения' },
+    // ТЗ IC-389, п. 6: штрафы за опоздания из «Учета часов» — за месяц, по группе.
+    { key: 'fines', title: 'Штрафы за месяц', text: 'Опоздания из «Учета часов»: минуты и сумма по каждому' },
     { key: 'audit', title: 'Журнал действий', text: 'Кто что сделал и что открывал', icon: History },
 ];
 
 const monthStart = () => `${todayIso().slice(0, 8)}01`;
+const FINES = 'fines';
 
 // Длинные тексты переносятся, остальное (ФИО, группа, числа, даты) — в строку.
 const WRAP_KEYS = new Set(['types', 'measures', 'reason', 'changes_text', 'decision_detail', 'measure_title', 'type_title',
@@ -48,18 +53,24 @@ const OPERATOR_KEY = 'operator_name';
 
 const ReportsPanel = ({ api, toast, departmentId, version, openOperator }) => {
     const [period, setPeriod] = useState({ from: monthStart(), to: todayIso() });
+    // «Штрафы за месяц» — свой период: месяц и группа (п. 6).
+    const [fines, setFines] = useState({ month: todayIso().slice(0, 7), group_id: '' });
     const [selected, setSelected] = useState('operators');
     const [data, setData] = useState(null);
     const [error, setError] = useState(null);
     const [exporting, setExporting] = useState(false);
 
+    const isFines = selected === FINES;
     const params = useMemo(() => ({
-        date_from: period.from, date_to: period.to, ...(departmentId ? { department_id: departmentId } : {}),
-    }), [period, departmentId]);
+        ...(isFines ? { month: fines.month, ...(fines.group_id ? { group_id: fines.group_id } : {}) }
+            : { date_from: period.from, date_to: period.to }),
+        ...(departmentId ? { department_id: departmentId } : {}),
+    }), [isFines, fines, period, departmentId]);
 
     // Страница принадлежит своему отчёту и периоду: сменили их — снова первая, и
     // сразу, без второго запроса со старой страницей.
-    const pageKey = `${selected}|${period.from}|${period.to}|${departmentId || ''}`;
+    const periodKey = isFines ? `${fines.month}|${fines.group_id}` : `${period.from}|${period.to}`;
+    const pageKey = `${selected}|${periodKey}|${departmentId || ''}`;
     const [pageState, setPageState] = useState({ key: pageKey, page: 1 });
     const page = pageState.key === pageKey ? pageState.page : 1;
     const setPage = (value) => setPageState({ key: pageKey, page: value });
@@ -118,8 +129,13 @@ const ReportsPanel = ({ api, toast, departmentId, version, openOperator }) => {
     return (
         <div className="grid gap-4 lg:grid-cols-[300px_minmax(0,1fr)] xl:grid-cols-[340px_minmax(0,1fr)] 2xl:gap-6">
             <div className="space-y-3">
-                <IosDateRangePicker roomy from={period.from} to={period.to} max={todayIso()}
-                                    onChange={({ from, to }) => setPeriod({ from: from || monthStart(), to: to || todayIso() })} />
+                {isFines ? (
+                    <MonthPicker value={fines.month} widthClass="w-full"
+                                 onChange={(month) => setFines((prev) => ({ ...prev, month: month || todayIso().slice(0, 7) }))} />
+                ) : (
+                    <IosDateRangePicker roomy from={period.from} to={period.to} max={todayIso()}
+                                        onChange={({ from, to }) => setPeriod({ from: from || monthStart(), to: to || todayIso() })} />
+                )}
                 <ul className="overflow-hidden rounded-2xl bg-white ring-1 ring-slate-200/70">
                     {REPORTS.map((report) => {
                         const Icon = report.icon || BarChart3;
@@ -146,11 +162,33 @@ const ReportsPanel = ({ api, toast, departmentId, version, openOperator }) => {
                     <h2 className={`text-[16px] font-semibold text-slate-900 ${T.body}`}>
                         {REPORTS.find((r) => r.key === selected)?.title}
                     </h2>
-                    <button type="button" className={dBtnSecondary} onClick={exportExcel} disabled={exporting}>
-                        <Download size={15} />
-                        {exporting ? 'Готовим файл…' : 'Excel'}
-                    </button>
+                    <div className="flex flex-wrap items-center gap-2">
+                        {isFines && ((data?.groups || []).length > 1 || fines.group_id) && (
+                            <div className="w-[220px] max-w-full">
+                                <CustomSelect roomy variant="ios" value={fines.group_id} ariaLabel="Группа" searchable
+                                              options={[{ value: '', label: 'Все группы' },
+                                                  ...(data?.groups || []).map((g) => ({ value: String(g.id), label: g.name }))]}
+                                              onChange={(value) => setFines((prev) => ({ ...prev, group_id: value || '' }))} />
+                            </div>
+                        )}
+                        <button type="button" className={dBtnSecondary} onClick={exportExcel} disabled={exporting}>
+                            <Download size={15} />
+                            {exporting ? 'Готовим файл…' : 'Excel'}
+                        </button>
+                    </div>
                 </div>
+
+                {isFines && data?.total && rows.length > 0 && (
+                    <div className="grid grid-cols-2 gap-2.5 sm:max-w-[480px]">
+                        {/* Итог за месяц (п. 6) — общая сумма; минуты рядом, тем же счётом. */}
+                        {[['Сумма штрафов', `${fmtMoney(data.total.amount)}`], ['Минут опоздания', data.total.minutes]].map(([label, value]) => (
+                            <div key={label} className="rounded-2xl bg-white px-4 py-3 ring-1 ring-slate-200/70">
+                                <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">{label}</div>
+                                <div className="mt-1 text-[22px] font-semibold tabular-nums text-slate-900">{value ?? 0}</div>
+                            </div>
+                        ))}
+                    </div>
+                )}
 
                 {selected === 'controls' && data?.summary && (
                     <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-5">
@@ -169,7 +207,7 @@ const ReportsPanel = ({ api, toast, departmentId, version, openOperator }) => {
                 )}
 
                 {error ? <Group><EmptyState title={error} /></Group> : !data ? <LoadingRows rows={6} /> : !rows.length ? (
-                    <Group><EmptyState title="За период данных нет" /></Group>
+                    <Group><EmptyState title={isFines ? 'Подтверждённых опозданий за месяц нет' : 'За период данных нет'} /></Group>
                 ) : (
                     <div className={`overflow-x-auto rounded-2xl bg-white ring-1 ring-slate-200/70 transition-opacity ${paging ? 'opacity-60' : ''}`}
                          aria-busy={paging || undefined}>

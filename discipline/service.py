@@ -161,8 +161,23 @@ class SettingsCache:
         self.cursor = cursor
         self.cache = {}
         self.versions = {}
+        self._by_type_since = False
+
+    def by_type_since(self):
+        """С какого момента записи считаются по типу (IC-389); None — всегда."""
+        if self._by_type_since is False:
+            self._by_type_since = queries.switch_since(self.cursor, catalog.COUNT_BY_TYPE_SWITCH)
+        return self._by_type_since
 
     def __call__(self, department_id, at=None):
+        rules = self._rules(department_id, at)
+        since = self.by_type_since() if at is not None else None
+        if since is not None and at < since:
+            # Запись до перехода считается как тогда — всеми видами вместе.
+            return dict(rules, count_scope=catalog.COUNT_ALL)
+        return rules
+
+    def _rules(self, department_id, at):
         key = int(department_id) if department_id is not None else None
         if key not in self.cache:
             self.cache[key] = (queries.get_settings(self.cursor, key) if key is not None
@@ -275,6 +290,10 @@ def enrich(cursor, ctx, records, now, *, settings_for=None):
         item.update({
             'ordinal': info.get('ordinal'),
             'weighted': info.get('weighted'),
+            # Номер и ступень — среди записей того же типа (IC-389).
+            'by_type': bool(info.get('by_type')),
+            'created_by_name': record.get('created_by_name') or (
+                catalog.AUTO_AUTHOR if record.get('auto_source') else record.get('created_by_name')),
             'action': action,
             'explanation_no': info.get('explanation_no'),
             'step_title': catalog.step_title(action, info.get('explanation_no')),
@@ -313,7 +332,7 @@ def _act_brief(act, record, steps):
         return None
     trigger = act.get('trigger_record_id')
     trigger_info = steps.get(trigger) or {}
-    basis_ok = trigger_info.get('action') == catalog.STEP_ACT
+    basis_ok = catalog.has_act(trigger_info.get('action'))
     return {
         'id': act['id'],
         'number': act['number'],
@@ -353,7 +372,14 @@ def public_record(item, ctx):
 # Плашка у поля «Оператор» (ТЗ п. 6.2)
 # ─────────────────────────────────────────────────────────────────────────────
 
-def operator_context(cursor, ctx, operator_id, at, today, *, type_weight=1):
+def _new_type(type_row):
+    """Тип будущей записи для счёта по типу: {'type_id', 'type_title'} или None."""
+    if not type_row:
+        return None
+    return {'type_id': type_row.get('id'), 'type_title': type_row.get('title')}
+
+
+def operator_context(cursor, ctx, operator_id, at, today, *, type_row=None):
     profile = queries.operator_profiles(cursor, [operator_id], today).get(int(operator_id))
     if not access.operator_in_scope(ctx, profile):
         raise DisciplineError('Этот сотрудник вне вашего доступа', 403)
@@ -361,8 +387,12 @@ def operator_context(cursor, ctx, operator_id, at, today, *, type_weight=1):
     settings = queries.get_settings(cursor, department_id)
     history = queries.operator_histories(cursor, [operator_id]).get(int(operator_id), [])
     triggers, members = history_act_sets(cursor, [history])
-    step = catalog.next_step(history, at, settings, new_weight=type_weight, settings_for=SettingsCache(cursor),
-                             act_triggers=triggers, act_members=members)
+    # Тип чужого отдела счёт не задаёт: у формы — справочник отдела человека.
+    if type_row and int(type_row.get('department_id') or 0) != int(department_id):
+        type_row = None
+    step = catalog.next_step(history, at, settings, new_weight=int((type_row or {}).get('weight') or 1),
+                             settings_for=SettingsCache(cursor), act_triggers=triggers, act_members=members,
+                             new_type=_new_type(type_row))
     active = controls_on(queries.active_controls_list(cursor, [operator_id]).get(int(operator_id)), at.date())
     control = active[0] if active else None
     plate = catalog.plate(step, control, also=active[1:])
@@ -378,7 +408,8 @@ def operator_context(cursor, ctx, operator_id, at, today, *, type_weight=1):
         'plate': plate,
         'step': {'action': step['action'], 'ordinal': step['ordinal'],
                  'explanation_no': step['explanation_no'],
-                 'title': catalog.step_title(step['action'], step['explanation_no'])},
+                 'title': catalog.step_title(step['action'], step['explanation_no']),
+                 'by_type': step['by_type'], 'type_known': step['type_known']},
         'previous': [{'id': r['id'], 'occurred_at': _iso(r['occurred_at']), 'type_title': r.get('type_title')}
                      for r in reversed(step['window'])],
         'control': {'id': control['id'], 'end_date': _iso(control['end_date']), 'reason': control['reason']}
@@ -456,7 +487,7 @@ def _checked_moment(raw, now, *, required):
     return moment
 
 
-def _checked_type(cursor, raw, department_id):
+def _checked_type(cursor, raw, department_id, keep_type_id=None):
     try:
         type_id = int(raw)
     except (TypeError, ValueError):
@@ -464,7 +495,30 @@ def _checked_type(cursor, raw, department_id):
     type_row = queries.get_type(cursor, type_id)
     if not type_row or type_row['is_archived'] or int(type_row['department_id']) != int(department_id):
         raise DisciplineError('Выберите тип нарушения из справочника', code='TYPE_ID')
+    if (type_row.get('auto_source') and str(type_id) != str(keep_type_id)
+            and is_auto_department(cursor, department_id)):
+        # IC-389: опоздание и отсутствие на смене фиксирует система — ручная запись
+        # того же нарушения шагнула бы по лестнице второй раз.
+        raise DisciplineError('«%s» фиксируется автоматически — вручную его не заводят' % type_row['title'],
+                              code='TYPE_AUTO')
     return type_row
+
+
+def is_auto_department(cursor, department_id):
+    """Отдел с автоматической фиксацией (catalog.AUTO_DEPARTMENT_CODES)."""
+    if department_id is None:
+        return False
+    names = queries.department_names(cursor, [department_id])
+    return catalog.is_auto_department((names.get(int(department_id)) or {}).get('code'))
+
+
+def fixable_types(cursor, department_id, keep_type_id=None):
+    """Типы для ручной фиксации: в отделе с автоматической фиксацией — без тех,
+    что заводит система (кроме типа самой записи, которую правят)."""
+    types = queries.list_types(cursor, [department_id])
+    if not is_auto_department(cursor, department_id):
+        return types
+    return [t for t in types if not t.get('auto_source') or str(t['id']) == str(keep_type_id)]
 
 
 def replayed_record(cursor, ctx, payload):
@@ -607,6 +661,144 @@ def create_record(cursor, ctx, payload, uploads, *, now, today, base_url=None, o
     return record_id
 
 
+# ─────────────────────────────────────────────────────────────────────────────
+# Запись системы (ТЗ IC-389, п. 2): опоздание и отсутствие на смене
+# ─────────────────────────────────────────────────────────────────────────────
+
+# Автор записи системы: без учётки, в журнале — «Автоматически».
+SYSTEM_CTX = {'user_id': None, 'name': catalog.AUTO_AUTHOR, 'role': 'system', 'group_ids': []}
+
+
+def create_auto_record(cursor, item, type_row, profile, *, now, today, base_url=None, outbox=None):
+    """Запись, которую заводит система. item — {'operator_id', 'source', 'key',
+    'occurred_at', 'shift_label', 'minutes', 'amount', 'description'}; type_row —
+    тип отдела с тем же auto_source; profile — operator_profiles на сегодня.
+    Дальше всё как у ручной записи: лестница, акт, особый контроль, уведомления."""
+    operator_id = int(item['operator_id'])
+    department_id = int(profile['department_id'])
+    queries.lock_operator(cursor, operator_id)
+    before = _ladder_snapshot(cursor, operator_id)
+    occurred_at = item['occurred_at']
+    active = controls_on(queries.active_controls_list(cursor, [operator_id]).get(operator_id), occurred_at.date())
+    control = active[0] if active else None
+    group = queries.group_at(cursor, operator_id, occurred_at.date()) or {}
+    number = queries.next_number(cursor, 'Д', now.year)
+    data = {
+        'number': number,
+        'operator_id': operator_id,
+        'department_id': department_id,
+        'group_id': group.get('group_id'),
+        'group_name': group.get('group_name') or profile.get('group_name'),
+        'direction_name': group.get('direction_name') or profile.get('direction_name'),
+        'shift_label': item.get('shift_label') or shift_label_at(cursor, operator_id, occurred_at) or '—',
+        'occurred_at': occurred_at,
+        'type_id': type_row['id'],
+        'type_title': type_row['title'],
+        'weight': int(type_row.get('weight') or 1),
+        'needs_explanation': bool(type_row.get('needs_explanation', True)),
+        'description': item['description'],
+        'control_id': control['id'] if control else None,
+        'created_by': None,
+        'created_at': now,
+        'updated_at': now,
+        'auto_source': item['source'],
+        'auto_key': item['key'],
+        'auto_minutes': item.get('minutes'),
+        'auto_amount': item.get('amount'),
+    }
+    record_id = queries.insert_record(cursor, data)
+    settings_for = SettingsCache(cursor)
+    settings = settings_for(department_id)
+    history, steps = operator_steps(cursor, operator_id, settings_for)
+    info = dict(steps.get(record_id) or {})
+    actions, _acts = operator_actions(cursor, history, steps)
+    info['action'] = actions.get(record_id, info.get('action'))
+    record = dict(data, id=record_id)
+    queries.audit(cursor, SYSTEM_CTX, 'create_record', 'record', entity_id=record_id, operator_id=operator_id,
+                  department_id=department_id, record_id=record_id, changes={
+                      'number': number, 'type': type_row['title'], 'occurred_at': occurred_at,
+                      'step': catalog.step_title(info.get('action'), info.get('explanation_no')),
+                      'ordinal': info.get('ordinal'), 'minutes': item.get('minutes'), 'amount': item.get('amount')})
+    settle_ladder(cursor, SYSTEM_CTX, operator_id, before, since=occurred_at, now=now, today=today,
+                  base_url=base_url, outbox=outbox, new_record_id=record_id)
+    _notify_new_record(cursor, SYSTEM_CTX, record, info, profile, settings, control, now=now, today=today,
+                       base_url=base_url, outbox=outbox)
+    return record_id
+
+
+def update_auto_record(cursor, record, item, *, now):
+    """Источник уточнился (минуты опоздания пересчитали, штраф изменился): числа
+    и текст записи — по нему. Лестницу это не двигает."""
+    changes = {'auto_minutes': item.get('minutes'), 'auto_amount': item.get('amount'),
+               'description': item['description']}
+    diff = {key: [record.get(key), value] for key, value in changes.items()
+            if _comparable(record.get(key)) != _comparable(value)}
+    if not diff:
+        return False
+    queries.update_record(cursor, record['id'], {key: changes[key] for key in diff})
+    queries.audit(cursor, SYSTEM_CTX, 'update_record', 'record', entity_id=record['id'],
+                  operator_id=record['operator_id'], department_id=record.get('department_id'),
+                  record_id=record['id'], changes=diff)
+    return True
+
+
+def _comparable(value):
+    if value is None:
+        return None
+    try:
+        return round(float(value), 2)
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def cancel_auto_record(cursor, record, reason, *, now, base_url=None, outbox=None):
+    """Источник пропал (опоздание сняли в «Учете часов», после пересчёта статусов
+    перерывы уложились в положенное, смену поменяли) — запись отменяет система.
+    Отменённую так запись сменит новая, если источник вернётся; отменённую
+    руководителем система не трогает."""
+    before = _ladder_snapshot(cursor, record['operator_id'])
+    queries.update_record(cursor, record['id'], {'cancelled_at': now, 'cancelled_by': None, 'cancel_reason': reason})
+    queries.audit(cursor, SYSTEM_CTX, 'cancel_record', 'record', entity_id=record['id'],
+                  operator_id=record['operator_id'], department_id=record.get('department_id'),
+                  record_id=record['id'], changes={'reason': reason})
+    queries.clear_kind(cursor, record_id=record['id'],
+                       kinds=['explanation_required', 'explanation_overdue', 'recorded', 'group_recorded', 'act',
+                              'pre_act', 'under_control'])
+    settle_ladder(cursor, SYSTEM_CTX, record['operator_id'], before, since=record['occurred_at'], now=now,
+                  today=now.date(), base_url=base_url, outbox=outbox)
+
+
+IC389_LADDER_REASON = 'ТЗ IC-389, п. 8: первая ступень — предупреждение вместо тренинга'
+
+
+def apply_ic389_warning_step(cursor, department_id, *, now):
+    """ТЗ IC-389, п. 8: «ступень 1 «Тренинг» переименовать в «Предупреждение»». Один
+    раз на отдел с автоматической фиксацией: если первая ступень действующей
+    лестницы — тренинг, с этого момента она — предупреждение. Это обычная правка
+    правил счёта: прежние записи считаются по правилам своего дня. Дальше лестницу
+    руководитель собирает сам — сочетания мероприятий в «Настройках»."""
+    marker = 'ic389_ladder:%d' % int(department_id)
+    if queries.switch_since(cursor, marker) is not None:
+        return False
+    queries.set_switch(cursor, marker, since=now)
+    if not is_auto_department(cursor, department_id):
+        return False
+    before = queries.get_settings(cursor, department_id)
+    active = catalog.active_ladder(before) or {}
+    steps = list(active.get('steps') or [])
+    if not steps or steps[0] != catalog.STEP_TRAINING:
+        return False
+    steps[0] = catalog.STEP_WARNING
+    ladders = [dict(item, steps=steps) if item.get('id') == active.get('id') else item for item in before['ladders']]
+    after = catalog.normalize_settings({'ladders': ladders, 'active_ladder': active.get('id')}, base=before)
+    save_counting_change(cursor, department_id, before, after, now=now, user_id=None)
+    queries.save_settings(cursor, department_id, after, None)
+    queries.audit(cursor, SYSTEM_CTX, 'settings_update', 'settings', entity_id=department_id,
+                  department_id=department_id,
+                  changes={'ladder': [before['ladder'], after['ladder']], 'reason': IC389_LADDER_REASON})
+    return True
+
+
 def _file_row(upload, kind, ctx, *, record_id=None, act_id=None, department_id=None, now=None):
     return {
         'record_id': record_id, 'act_id': act_id, 'department_id': department_id, 'kind': kind,
@@ -668,7 +860,7 @@ def sync_acts(cursor, ctx, operator_id, *, since, settings_for, now):
         info = steps.get(record['id']) or {}
         action = catalog.effective_step(info.get('action'), controls.get(record.get('control_id')), record['id'],
                                         steps, triggers, members)
-        if action != catalog.STEP_ACT:
+        if not catalog.has_act(action):
             continue
         number = queries.next_number(cursor, 'А', now.year)
         act_id = queries.insert_act(cursor, number=number, operator_id=operator_id,
@@ -754,7 +946,7 @@ def _ladder_snapshot(cursor, operator_id):
     history, steps = operator_steps(cursor, operator_id, settings_for)
     actions, acts_map = operator_actions(cursor, history, steps)
     acts = {act['id']: act for act in acts_map.values()}
-    basis = {act_id: (steps.get(act['trigger_record_id']) or {}).get('action') == catalog.STEP_ACT
+    basis = {act_id: catalog.has_act((steps.get(act['trigger_record_id']) or {}).get('action'))
              for act_id, act in acts.items()}
     return {'history': {r['id']: r for r in history}, 'steps': steps, 'actions': actions, 'acts': acts,
             'basis': basis}
@@ -767,6 +959,45 @@ def _push_act_basis(cursor, outbox, act, body, settings_for, base_url):
     notify.push(cursor, outbox, event='act_basis', user_ids=managers, settings=settings_for(act.get('department_id')),
                 title='Проверить основание акта %s' % act['number'], body=body,
                 record_id=act['trigger_record_id'], tone='warning', base_url=base_url)
+
+
+WARNING_CLOSE_REASON = 'Предупреждение — запись закрывается сразу'
+WARNING_REOPEN_REASON = 'Ступень сдвинулась: раньше этой записи зафиксировано нарушение того же типа'
+
+
+def _settle_warnings(cursor, ctx, operator_id, before, after, attached, *, now, new_record_id=None):
+    """Предупреждение (ТЗ IC-389, п. 4): проводится сразу, в системе — сразу
+    «Закрыто». Запись, вставшая на эту ступень (новая или после сдвига лестницы),
+    закрывается, если её ничего не держит (под особым контролем нужна мера).
+    Закрытая так запись, которую сдвинуло на объяснительную или акт (раньше неё
+    задним числом легло нарушение того же типа), открывается снова — дальше её
+    ведут как обычную; закрытую человеком не трогаем.
+
+    Меняет after['history'] на месте: код дальше видит записи уже такими."""
+    history = after['history']
+    for record_id, action in after['actions'].items():
+        record = history.get(record_id)
+        if not record or record.get('cancelled'):
+            continue
+        was = before['actions'].get(record_id)
+        if catalog.is_warning_only(action) and not record.get('closed_at') and (
+                record_id == new_record_id or not catalog.is_warning_only(was)):
+            under_control = record.get('control_id') is not None or record_id in attached
+            if catalog.close_blockers(record, action, under_control=under_control):
+                continue
+            queries.update_record(cursor, record_id, {'closed_at': now, 'closed_by': None, 'auto_closed': True})
+            queries.clear_kind(cursor, record_id=record_id, kinds=['explanation_required', 'explanation_overdue'])
+            queries.audit(cursor, ctx, 'close_record', 'record', entity_id=record_id, operator_id=operator_id,
+                          department_id=record.get('department_id'), record_id=record_id,
+                          changes={'reason': WARNING_CLOSE_REASON})
+            history[record_id] = dict(record, closed_at=now, auto_closed=True)
+        elif (catalog.is_warning_only(was) and not catalog.is_warning_only(action) and record.get('closed_at')
+              and record.get('auto_closed')):
+            queries.update_record(cursor, record_id, {'closed_at': None, 'closed_by': None, 'auto_closed': False})
+            queries.audit(cursor, ctx, 'reopen_record', 'record', entity_id=record_id, operator_id=operator_id,
+                          department_id=record.get('department_id'), record_id=record_id,
+                          changes={'reason': WARNING_REOPEN_REASON})
+            history[record_id] = dict(record, closed_at=None, auto_closed=False)
 
 
 def settle_ladder(cursor, ctx, operator_id, before, *, since, now, today, base_url=None, outbox=None,
@@ -792,6 +1023,7 @@ def settle_ladder(cursor, ctx, operator_id, before, *, since, now, today, base_u
     history = after['history']
     name = queries.user_names(cursor, [operator_id]).get(int(operator_id)) or 'Сотрудник'
     me = ctx.get('user_id')
+    attached_now = set()
     for record_id, act_id in sorted(created.items(), key=lambda item: (history[item[0]]['occurred_at'], item[0])):
         record = history[record_id]
         settings = settings_for(record.get('department_id'))
@@ -809,6 +1041,7 @@ def settle_ladder(cursor, ctx, operator_id, before, *, since, now, today, base_u
                 control = None
         if not control:
             _control_id, attached = _auto_control(cursor, ctx, record, info, act_id, settings, now=now, today=today)
+        attached_now.update(attached)
         for other_id in attached:
             other = history.get(other_id) or {}
             notify.push(cursor, outbox, event='under_control', user_ids=managers, settings=settings,
@@ -821,6 +1054,7 @@ def settle_ladder(cursor, ctx, operator_id, before, *, since, now, today, base_u
                         body='%s. Ступень сдвинулась после записи задним числом или правки'
                              % notify.describe(record),
                         record_id=record_id, tone='warning', base_url=base_url, exclude=[me])
+    _settle_warnings(cursor, ctx, operator_id, before, after, attached_now, now=now, new_record_id=new_record_id)
     for record_id, action in after['actions'].items():
         if record_id == new_record_id or record_id not in before['actions']:
             continue
@@ -858,20 +1092,21 @@ def settle_ladder(cursor, ctx, operator_id, before, *, since, now, today, base_u
                             settings_for, base_url)
 
 
-def _next_is_act(cursor, operator_id, settings, now):
+def _next_is_act(cursor, operator_id, settings, now, new_type=None):
     """Следующее нарушение человека действительно потребует акта (п. 12: «второе
     нарушение за период — руководителю группы»): период, уже покрытый составленным
     актом, второго акта не требует, и под контролем после акта ступень «акт» —
     объяснительная (effective_action). На испытательном сроке и под контролем
     решением руководителя лестница идёт как есть — весть уходит. Иначе СВ получал
-    «следующее нарушение — акт», а следующая запись шла объяснительной или мерой."""
+    «следующее нарушение — акт», а следующая запись шла объяснительной или мерой.
+    new_type — при счёте по типу (IC-389) «следующее» того же типа."""
     history = queries.operator_histories(cursor, [operator_id], since=now - timedelta(days=HISTORY_DAYS)).get(
         int(operator_id), [])
     triggers, members = history_act_sets(cursor, [history])
     step = catalog.next_step(history, now, settings, settings_for=SettingsCache(cursor),
-                             act_triggers=triggers, act_members=members)
+                             act_triggers=triggers, act_members=members, new_type=new_type)
     control = queries.active_controls(cursor, [operator_id]).get(int(operator_id))
-    return catalog.effective_action(step['action'], control) == catalog.STEP_ACT
+    return catalog.has_act(catalog.effective_action(step['action'], control))
 
 
 def _notify_new_record(cursor, ctx, record, info, profile, settings, control, *, now, today, base_url, outbox):
@@ -892,6 +1127,14 @@ def _notify_new_record(cursor, ctx, record, info, profile, settings, control, *,
         notify.push(cursor, outbox, event='recorded', user_ids=[record['operator_id']], settings=settings,
                     title='Зафиксировано нарушение', body=line, record_id=record_id, base_url=base_url,
                     exclude=[me])
+    # ТЗ IC-389, п. 5: СВ группы человека — о каждой записи, и о предупреждении
+    # тоже. Адресата решает группа оператора, а не тот, кто зафиксировал.
+    group_supervisors = queries.group_supervisors(cursor, [record.get('group_id')], today)
+    author = ('зафиксировано автоматически' if record.get('auto_source')
+              else 'зафиксировал(а): %s' % (ctx.get('name') or '—'))
+    notify.push(cursor, outbox, event='group_recorded', user_ids=group_supervisors, settings=settings,
+                title='%s — %s' % (name, catalog.step_title(action, info.get('explanation_no')) or 'нарушение'),
+                body='%s; %s' % (line, author), record_id=record_id, base_url=base_url, exclude=[me])
     managers = queries.department_managers(cursor, [record['department_id']])
     ladder = settings.get('ladder') or []
     act_index = catalog.act_step(ladder)
@@ -902,16 +1145,16 @@ def _notify_new_record(cursor, ctx, record, info, profile, settings, control, *,
         notify.push(cursor, outbox, event='under_control', user_ids=managers, settings=settings,
                     title='%s: нарушение на особом контроле' % name, body=body, record_id=record_id,
                     tone='warning', base_url=base_url, exclude=[me])
-    if action == catalog.STEP_ACT:
+    if catalog.has_act(action):
         notify.push(cursor, outbox, event='act', user_ids=managers, settings=settings,
                     title='%s: %s — нужен акт' % (name, notify.ordinal_text(info).lower()),
                     body=line, record_id=record_id, tone='warning', base_url=base_url, exclude=[me])
-    elif act_index and info.get('weighted') == act_index - 1 and _next_is_act(cursor, record['operator_id'],
-                                                                                settings, now):
-        supervisors = queries.group_supervisors(cursor, [record.get('group_id')], today)
-        notify.push(cursor, outbox, event='pre_act', user_ids=supervisors, settings=settings,
-                    title='%s: следующее нарушение — акт' % name, body=line, record_id=record_id,
-                    base_url=base_url, exclude=[me])
+    elif act_index and info.get('weighted') == act_index - 1 and _next_is_act(
+            cursor, record['operator_id'], settings, now,
+            new_type={'type_id': record.get('type_id'), 'type_title': record.get('type_title')}):
+        notify.push(cursor, outbox, event='pre_act', user_ids=group_supervisors, settings=settings,
+                    title='%s: следующее нарушение%s — акт' % (name, ' этого типа' if info.get('by_type') else ''),
+                    body=line, record_id=record_id, base_url=base_url, exclude=[me])
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -955,7 +1198,8 @@ def edit_record(cursor, ctx, record, payload, *, now, today=None, base_url=None,
             changes.update({'group_id': group.get('group_id'), 'group_name': group.get('group_name'),
                             'direction_name': group.get('direction_name')})
     if 'type_id' in payload:
-        type_row = _checked_type(cursor, payload.get('type_id'), record['department_id'])
+        type_row = _checked_type(cursor, payload.get('type_id'), record['department_id'],
+                                 keep_type_id=record.get('type_id'))
         title = type_row['title']
         if type_row['is_other']:
             title = _text(payload.get('other_title'), 200)
@@ -1006,8 +1250,8 @@ def cancel_record(cursor, ctx, record, reason, *, now, base_url=None, outbox=Non
     queries.audit(cursor, ctx, 'cancel_record', 'record', entity_id=record['id'], operator_id=record['operator_id'],
                   department_id=record['department_id'], record_id=record['id'], changes={'reason': reason})
     queries.clear_kind(cursor, record_id=record['id'],
-                       kinds=['explanation_required', 'explanation_overdue', 'recorded', 'act', 'pre_act',
-                              'under_control'])
+                       kinds=['explanation_required', 'explanation_overdue', 'recorded', 'group_recorded', 'act',
+                              'pre_act', 'under_control'])
     settle_ladder(cursor, ctx, record['operator_id'], before, since=record['occurred_at'], now=now,
                   today=now.date(), base_url=base_url, outbox=outbox)
 
@@ -1102,7 +1346,7 @@ def record_training(cursor, ctx, record, payload, *, now, today):
     if not access.can_work_record(ctx, record):
         raise DisciplineError('Отметить тренинг вам не разрешено', 403)
     info, _settings_for = record_step(cursor, record)
-    if info.get('action') != catalog.STEP_TRAINING:
+    if not catalog.has_training(info.get('action')):
         raise DisciplineError('Тренинг на этой ступени лестницы не нужен')
     if record.get('training_id'):
         raise DisciplineError('Тренинг по записи уже отмечен')

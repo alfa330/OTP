@@ -230,16 +230,21 @@ def _period_words(context, trigger):
 
 
 def _record_tail(record):
-    """Что с объяснительной по записи — для строки списка нарушений периода."""
+    """Что было по записи — для строки списка нарушений периода: объяснительная,
+    тренинг, предупреждение (ступень бывает их сочетанием)."""
+    action = record.get('action')
+    parts = []
     if record.get('refused_at'):
-        return 'отказ от объяснения, акт об отказе от %s' % _fmt_date(record['refused_at'])
-    if record.get('explanation_received_at'):
-        return 'объяснительная получена %s' % _fmt_date(record['explanation_received_at'])
-    if record.get('action') == catalog.STEP_TRAINING:
-        return 'проведён тренинг' if record.get('training_id') else ''
-    if record.get('needs_explanation_now', True):
-        return 'объяснительная не предоставлена'
-    return ''
+        parts.append('отказ от объяснения, акт об отказе от %s' % _fmt_date(record['refused_at']))
+    elif record.get('explanation_received_at'):
+        parts.append('объяснительная получена %s' % _fmt_date(record['explanation_received_at']))
+    elif (not action or catalog.has_explanation(action)) and record.get('needs_explanation_now', True):
+        parts.append('объяснительная не предоставлена')
+    if catalog.has_training(action) and record.get('training_id'):
+        parts.append('проведён тренинг')
+    if catalog.STEP_WARNING in catalog.step_parts(action):
+        parts.append('вынесено предупреждение')
+    return ', '.join(parts)
 
 
 def _decision(act):

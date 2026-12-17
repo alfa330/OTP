@@ -7,11 +7,12 @@ import {
     daysLeftText, fmtDateTime, fmtMoney, groupSummary, groupTone, hasTimecode, isFullMoment, isOvernight, joinMoment,
     joinShift, joinTimecodes, ladderName, ladderProblems, momentProblem, ordinalWord, pluralViolations, REPORT_PAGE_SIZE,
     reportPage, shiftParts, shiftProblem, splitMoment,
-    stepChip, stepTitle, timecodeRows, timecodesProblem,
+    stepChip, stepCode, stepLabel, stepParts, stepTitle, timecodeRows, timecodesProblem,
 } from '../src/components/discipline/disciplineRules.js';
 
 test('подписи ступеней — как на скриншоте заказчика', () => {
     assert.equal(stepTitle('training'), 'Тренинг');
+    assert.equal(stepTitle('warning'), 'Предупреждение');
     assert.equal(stepTitle('explanation', 2), 'Объясн. №2');
     assert.equal(stepTitle('act', 3), 'Объясн. №3 + акт');
 });
@@ -19,6 +20,8 @@ test('подписи ступеней — как на скриншоте зак�
 test('тон чипа ступени несёт смысл', () => {
     assert.deepEqual(stepChip({ action: 'training', state: 'training_required' }), { label: 'Провести тренинг', tone: 'rose' });
     assert.deepEqual(stepChip({ action: 'training', state: 'training_done' }), { label: 'Тренинг', tone: 'green' });
+    // Предупреждение выносится сразу — сделано, зелёное.
+    assert.deepEqual(stepChip({ action: 'warning', state: 'closed' }), { label: 'Предупреждение', tone: 'green' });
     assert.equal(stepChip({ action: 'explanation', state: 'explanation_requested', step_title: 'Объясн. №1' }).tone, 'amber');
     assert.equal(stepChip({ action: 'explanation', state: 'explanation_received', step_title: 'Объясн. №1' }).tone, 'green');
     assert.deepEqual(stepChip({ action: 'explanation', state: 'explanation_refused' }), { label: 'Отказ от объяснения', tone: 'amber' });
@@ -33,7 +36,7 @@ test('шапка группы «по сотрудникам»', () => {
     const pre = [{ action: 'explanation', state: 'explanation_received', weighted: 3, act_step: 4, explanation_no: 2 }];
     assert.equal(groupTone(pre), 'yellow');
     assert.equal(groupSummary(pre), '1 нарушение · следующее — акт');
-    // Как у Дмитрия на скриншоте: тренинг и объяснительная №1 — жёлтая шапка.
+    // Как у Дмитрия на скриншоте: предупреждение и объяснительная №1 — жёлтая шапка.
     const dmitry = [{ action: 'explanation', state: 'explanation_requested', weighted: 2, act_step: 4, explanation_no: 1 },
         { action: 'training', state: 'training_done', weighted: 1, act_step: 4 }];
     assert.equal(groupTone(dmitry), 'yellow');
@@ -41,8 +44,42 @@ test('шапка группы «по сотрудникам»', () => {
     const fresh = [{ action: 'training', state: 'training_required', weighted: 1, act_step: 4 }];
     assert.equal(groupTone(fresh), 'normal');
     assert.equal(groupSummary(fresh), '1 нарушение · тренинг не проведён');
+    assert.equal(groupSummary([{ action: 'warning', state: 'closed', weighted: 1, act_step: 4 }]), '1 нарушение');
     // Отменённые в счёт не идут.
     assert.equal(groupSummary([{ action: 'act', state: 'cancelled', weighted: 4, act_step: 4 }]), '0 нарушений');
+});
+
+test('IC-389: «следующее» — того типа, что ближе всего к акту', () => {
+    // Счёт по типу: опоздания дошли до объясн. №2, сон — только предупреждение.
+    const items = [
+        { action: 'warning', state: 'closed', weighted: 1, act_step: 4, by_type: true, type_id: 2, type_title: 'Сон на рабочем месте' },
+        { action: 'explanation', state: 'explanation_requested', weighted: 2, act_step: 4, explanation_no: 1, by_type: true,
+            type_id: 1, type_title: 'Опоздание к началу смены' },
+        { action: 'warning', state: 'closed', weighted: 1, act_step: 4, by_type: true, type_id: 1, type_title: 'Опоздание к началу смены' },
+    ];
+    assert.equal(groupSummary(items), '3 нарушения · следующее «Опоздание к началу смены» — объясн. №2');
+    const pre = [{ action: 'explanation', state: 'explanation_received', weighted: 3, act_step: 4, explanation_no: 2, by_type: true,
+        type_id: 1, type_title: 'Опоздание к началу смены' }];
+    assert.equal(groupSummary(pre), '1 нарушение · следующее «Опоздание к началу смены» — акт');
+});
+
+test('сочетания мероприятий: код, подпись, тон', () => {
+    // Владелец, 17.12.2026: «объяснительная + тренинг, тренинг + предупреждение».
+    assert.equal(stepCode(['warning', 'training']), 'training+warning');
+    assert.equal(stepCode(['act', 'explanation']), 'act');
+    assert.equal(stepCode(['explanation', 'training', 'act']), 'training+act');
+    assert.deepEqual([...stepParts('act')].sort(), ['act', 'explanation']);
+    assert.equal(stepLabel('explanation+training'), 'Объяснительная + тренинг');
+    assert.equal(stepLabel('training+warning'), 'Тренинг + предупреждение');
+    assert.equal(stepLabel('training+act'), 'Объяснительная + тренинг + акт');
+    assert.equal(stepTitle('explanation+training', 1), 'Объясн. №1 + тренинг');
+    assert.equal(stepTitle('training+act', 3), 'Объясн. №3 + тренинг + акт');
+    const combo = { action: 'explanation+training', explanation_no: 1, step_title: 'Объясн. №1 + тренинг' };
+    assert.deepEqual(stepChip({ ...combo, state: 'explanation_requested' }), { label: 'Объясн. №1 + тренинг', tone: 'amber' });
+    assert.deepEqual(stepChip({ ...combo, state: 'training_required' }), { label: 'Объясн. №1 + тренинг', tone: 'rose' });
+    assert.deepEqual(stepChip({ ...combo, state: 'training_done' }), { label: 'Объясн. №1 + тренинг', tone: 'green' });
+    assert.equal(groupTone([{ ...combo, state: 'training_required' }]), 'yellow');
+    assert.equal(groupTone([{ action: 'training+act', state: 'act_required' }]), 'red');
 });
 
 test('слова и числа', () => {

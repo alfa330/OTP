@@ -178,7 +178,8 @@ export const useOperatorCard = ({ operatorId, open = true, api, version, onOpenR
                     </div>
                     <div className={`text-[12.5px] opacity-80 ${T.sub}`}>
                         {period?.kind === 'month' ? 'С начала месяца' : `За ${period?.days || 30} дней`}
-                        {period?.next_title ? ` · следующее — ${period.next_title.toLowerCase()}` : ''}
+                        {period?.next_title
+                            ? ` · следующее${period.next_type ? ` «${period.next_type}»` : ''} — ${period.next_title.toLowerCase()}` : ''}
                     </div>
                 </div>
             )}

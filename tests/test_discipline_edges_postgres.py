@@ -84,8 +84,8 @@ def test_heavy_backdated_record_creates_one_act(db):
     with db.cursor() as cur:
         heavy = type_id(cur, SZOV, 'Сон на рабочем месте')
         cur.execute('UPDATE discipline_types SET weight = 2 WHERE id = %s', (heavy,))
-        r1 = create(cur, SV_A, OP_A, NOW - timedelta(days=10), title='Опоздание к началу смены')
-        r2 = create(cur, SV_A, OP_A, NOW - timedelta(days=8), title='Опоздание к началу смены')
+        r1 = create(cur, SV_A, OP_A, NOW - timedelta(days=10), title='Использование личного телефона на линии')
+        r2 = create(cur, SV_A, OP_A, NOW - timedelta(days=8), title='Использование личного телефона на линии')
         create(cur, SV_A, OP_A, NOW - timedelta(days=12))     # вес 2: r1 — третья, r2 — четвёртая
         assert _acts(cur) == [r1]
         assert queries.get_record(cur, r2, TODAY)['control_id'] is not None
@@ -208,9 +208,9 @@ def test_late_request_gets_a_fresh_deadline(db):
 
 def test_type_edit_turns_explanation_request_on_and_off(db):
     with db.cursor() as cur:
-        loose = type_id(cur, SZOV, 'Опоздание к началу смены')
+        loose = type_id(cur, SZOV, 'Использование личного телефона на линии')
         cur.execute('UPDATE discipline_types SET needs_explanation = FALSE WHERE id = %s', (loose,))
-        rid = create(cur, HEAD_SZOV, OP_A, NOW - timedelta(days=1), title='Опоздание к началу смены')
+        rid = create(cur, HEAD_SZOV, OP_A, NOW - timedelta(days=1), title='Использование личного телефона на линии')
         assert not enriched(cur, HEAD_SZOV, rid)['needs_explanation_now']
         assert _unread(cur, OP_A, 'explanation_required') == []
         head = ctx_of(cur, HEAD_SZOV)

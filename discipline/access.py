@@ -250,10 +250,17 @@ def _open(record):
     return not record.get('cancelled_at') and not record.get('closed_at')
 
 
+def _correctable(record):
+    """Запись можно поправить или отменить: открытая — и предупреждение, которое
+    закрыла система (IC-389, п. 4: в системе сразу «Закрыто»). Иначе ошибочное
+    предупреждение — не тот человек, не то время — было бы не исправить."""
+    return _open(record) or (not record.get('cancelled_at') and bool(record.get('auto_closed')))
+
+
 def can_edit_record(ctx, record):
     """Править поля записи. ТЗ п. 3: «Супервайзер не должен иметь возможности
     удалить или отредактировать запись, созданную другим супервайзером»."""
-    if not _open(record):
+    if not _correctable(record):
         return False
     if manages_record(ctx, record):
         return True
@@ -262,7 +269,7 @@ def can_edit_record(ctx, record):
 
 def can_cancel_record(ctx, record):
     """Отменить ошибочную запись — только руководитель и с обоснованием (п. 3)."""
-    return _open(record) and manages_record(ctx, record)
+    return _correctable(record) and manages_record(ctx, record)
 
 
 def can_close_record(ctx, record, *, under_control=False):
@@ -361,6 +368,9 @@ def capabilities(ctx):
         'can_reports': manager,
         'can_audit': manager,
         'is_operator': is_operator(ctx),
+        # «Моя группа» в журнале (IC-389, п. 5) — тому, кто видит больше своих групп
+        # СВ: руководителю, который сам ведёт группу. СВ и так видит только свои.
+        'my_group_filter': bool(ctx.get('group_ids')) and (manager or is_super_admin(ctx)),
     }
 
 

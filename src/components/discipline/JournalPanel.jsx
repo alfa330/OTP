@@ -75,7 +75,7 @@ const defaultFrom = () => shiftIsoDays(todayIso(), -89);
 const JournalPanel = ({ api, toast, departmentId, version, openRecord, openOperator, caps }) => {
     const [filters, setFilters] = useState({
         date_from: defaultFrom(), date_to: todayIso(), search: '', type_title: '', group_id: '', direction: '',
-        created_by: '', state: '', explanation: '', act: '', include_cancelled: false,
+        created_by: '', state: '', explanation: '', act: '', include_cancelled: false, my_group: false,
     });
     const [searchDraft, setSearchDraft] = useState('');
     const [moreOpen, setMoreOpen] = useState(false);
@@ -161,7 +161,7 @@ const JournalPanel = ({ api, toast, departmentId, version, openRecord, openOpera
     };
 
     const activeExtra = ['group_id', 'direction', 'created_by', 'explanation', 'act'].filter((key) => filters[key]).length
-        + (filters.include_cancelled ? 1 : 0);
+        + (filters.include_cancelled ? 1 : 0) + (filters.my_group ? 1 : 0);
 
     return (
         <div className="space-y-3 xl:space-y-4">
@@ -218,6 +218,14 @@ const JournalPanel = ({ api, toast, departmentId, version, openRecord, openOpera
                         <IosSegmented value={filters.act} options={ACT_OPTIONS} stretch
                                       onChange={(value) => setFilters((prev) => ({ ...prev, act: value }))} />
                     </div>
+                    {/* ТЗ IC-389, п. 5: люди групп, где я СВ, — по их группе, а не по тому, кто зафиксировал. */}
+                    {caps?.my_group_filter && (
+                        <div className="flex items-center justify-between gap-3 rounded-xl bg-slate-50 px-3.5 py-2.5 sm:self-end">
+                            <span className={`text-[13px] text-slate-700 ${T.sub}`}>Моя группа</span>
+                            <IosToggle checked={filters.my_group}
+                                       onChange={(value) => setFilters((prev) => ({ ...prev, my_group: value }))} />
+                        </div>
+                    )}
                     <div className="flex items-center justify-between gap-3 rounded-xl bg-slate-50 px-3.5 py-2.5 sm:self-end">
                         <span className={`text-[13px] text-slate-700 ${T.sub}`}>Показывать отменённые</span>
                         <IosToggle checked={filters.include_cancelled}

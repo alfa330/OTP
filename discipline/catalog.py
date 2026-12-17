@@ -24,8 +24,20 @@
 * **Статус записи выводится из фактов** (есть объяснительная, акт, мера,
   закрыта), а не хранится машиной из восьми состояний: так у записи не бывает
   статуса, противоречащего её же полям.
+
+Дополнение к ТЗ IC-389 (СЗоВ, 15.12.2026):
+
+* **Счёт — по оператору и типу нарушения** (п. 4): ступень записи считается по
+  записям того же типа в окне, кто бы их ни завёл. Записи, сделанные до
+  перехода, считаются как прежде — всеми видами вместе (count_scope, момент
+  перехода хранит база: queries.switch_since).
+* **Первая ступень — «Предупреждение»** (п. 8, бывший «Тренинг»): проводится
+  сразу, устно или онлайн, и запись в системе сразу закрыта (п. 4).
+* **Автоматическая фиксация** (п. 2) — в отделах AUTO_DEPARTMENT_CODES:
+  опоздание из «Учета часов» и отсутствие на смене по статусам (discipline/auto.py).
 """
 
+import os
 import re
 from datetime import datetime, timedelta
 
@@ -57,6 +69,52 @@ DEFAULT_TYPES = (
 )
 
 MAX_WEIGHT = 5
+
+# ── Автоматическая фиксация (ТЗ IC-389, п. 2) ────────────────────────────────
+# Опоздание — подтверждённое в «Учете часов» (там же штраф 50 ₸ за минуту);
+# отсутствие на смене — перерывы по статусам сверх положенного, одна запись на
+# смену. Только в отделе заказчика: ТЗ прислала СЗоВ, ОП и Тез — по слову их глав.
+AUTO_LATE = 'late'
+AUTO_ABSENCE = 'absence'
+AUTO_SOURCES = (AUTO_LATE, AUTO_ABSENCE)
+AUTO_DEPARTMENT_CODES = ('szov',)
+LATE_TYPE_TITLE = 'Опоздание к началу смены'
+ABSENCE_TYPE_TITLE = 'Отсутствие на смене'
+# Виды из таблицы п. 2, которых нет в стартовом наборе, — отделу с автоматической
+# фиксацией (стартовым набором при первом обращении или дополнением один раз).
+# «Опоздание к началу смены» уже есть в стартовом наборе — оно становится
+# автоматическим. Вид «Отсутствие на рабочем месте сверх регламента перерывов»
+# остаётся ручным: СВ видит отсутствие глазами, а статус при этом «Готов».
+AUTO_DEPARTMENT_TYPES = (
+    {'title': ABSENCE_TYPE_TITLE, 'severity': 'medium', 'auto_source': AUTO_ABSENCE},
+    {'title': 'Без телефона / на исходе / без входа', 'severity': 'light'},
+)
+AUTO_AUTHOR = 'Автоматически'
+# Штраф за минуту опоздания — та же ставка, что у «Учета часов» (db/core.py):
+# сумма берётся из штрафа дня, ставка — только если строки штрафа нет.
+FINE_RATE_PER_MINUTE = float(os.getenv('SCHEDULE_AUTO_FINE_RATE_PER_MINUTE', '50'))
+
+# Положенные перерывы (ТЗ IC-389, п. 3): 6 часов — 30 минут, 9–10 часов — 60.
+# Для других длительностей ТЗ правила ещё уточняет — до тех пор положено столько,
+# сколько плановых перерывов стоит в графике (их проставляет сам портал).
+ALLOWED_BREAKS = (
+    (360, 360, 30),
+    (540, 600, 60),
+)
+
+
+def allowed_break_minutes(shift_minutes, planned_minutes=0):
+    """Положенный перерыв смены, минут; None — правила для такой смены нет."""
+    shift_minutes = int(shift_minutes or 0)
+    for low, high, allowed in ALLOWED_BREAKS:
+        if low <= shift_minutes <= high:
+            return allowed
+    planned = int(planned_minutes or 0)
+    return planned if planned > 0 else None
+
+
+def is_auto_department(code):
+    return str(code or '').strip().lower() in AUTO_DEPARTMENT_CODES
 
 # ── Меры воздействия (ТЗ п. 5.2) ─────────────────────────────────────────────
 
@@ -94,25 +152,92 @@ DEFAULT_MEASURES = (
 
 # ── Лестница эскалации (ТЗ п. 7.3) ───────────────────────────────────────────
 
+# Ступень — одно мероприятие или их сочетание (владелец, 17.12.2026: «есть разные
+# виды наказаний — предупреждение, тренинг, акт… возможность комбинаций:
+# объяснительная + тренинг, тренинг + предупреждение»). Код ступени — мероприятия
+# через «+» в порядке STEP_ORDER; акт всегда с объяснительной, и в коде её при акте
+# не пишут: прежние коды остаются прежними — «act» это «объяснительная + акт»,
+# «training» — тренинг (занятие отмечается в «Тренингах» и идёт в часы).
+STEP_WARNING = 'warning'
 STEP_TRAINING = 'training'
 STEP_EXPLANATION = 'explanation'
 STEP_ACT = 'act'
-STEP_ACTIONS = (STEP_TRAINING, STEP_EXPLANATION, STEP_ACT)
-STEP_LABELS = {
-    STEP_TRAINING: 'Тренинг',
+# Порядок и в коде, и в подписи: «Объясн. №1 + тренинг», «Тренинг + предупреждение».
+STEP_ORDER = (STEP_EXPLANATION, STEP_TRAINING, STEP_WARNING, STEP_ACT)
+STEP_ACTIONS = STEP_ORDER
+STEP_PART_LABELS = {
     STEP_EXPLANATION: 'Объяснительная',
-    STEP_ACT: 'Объяснительная + акт',
+    STEP_TRAINING: 'Тренинг',
+    STEP_WARNING: 'Предупреждение',
+    STEP_ACT: 'Акт',
 }
-EXPLANATION_STEPS = (STEP_EXPLANATION, STEP_ACT)
+# Что мероприятие значит для записи — подсказка в настройках лестницы.
+STEP_PART_HINTS = {
+    STEP_EXPLANATION: 'Оператор сдаёт объяснительную в срок; без неё или акта об отказе запись не закрыть',
+    STEP_TRAINING: 'СВ отмечает проведённый тренинг — он ложится в «Тренинги» и идёт в часы',
+    STEP_WARNING: 'Проводится сразу, устно или онлайн; ступень из одного предупреждения закрывается сама',
+    STEP_ACT: 'Черновик акта, испытательный срок и особый контроль; объяснительная обязательна',
+}
+
+
+def step_parts(action):
+    """Мероприятия ступени: frozenset кодов. Акт всегда вместе с объяснительной."""
+    parts = {part for part in str(action or '').strip().lower().split('+') if part}
+    if STEP_ACT in parts:
+        parts.add(STEP_EXPLANATION)
+    return frozenset(parts)
+
+
+def step_code(parts):
+    """Код ступени из мероприятий: порядок STEP_ORDER, при акте объяснительную не пишем."""
+    parts = set(parts or ())
+    if STEP_ACT in parts:
+        parts.discard(STEP_EXPLANATION)
+    return '+'.join(part for part in STEP_ORDER if part in parts)
+
+
+def has_act(action):
+    return STEP_ACT in step_parts(action)
+
+
+def has_explanation(action):
+    return STEP_EXPLANATION in step_parts(action)
+
+
+def has_training(action):
+    return STEP_TRAINING in step_parts(action)
+
+
+def is_warning_only(action):
+    """Ступень из одного предупреждения: в системе запись сразу «Закрыто» (IC-389, п. 4)."""
+    return step_parts(action) == {STEP_WARNING}
+
+
+def without_act(action):
+    """Та же ступень без акта: второй акт на тот же период не составляется."""
+    parts = set(step_parts(action)) - {STEP_ACT}
+    return step_code(parts or {STEP_EXPLANATION})
+
+
+def step_label(action):
+    """Полная подпись ступени: «Объяснительная + тренинг», «Тренинг + предупреждение»."""
+    parts = step_parts(action)
+    words = [STEP_PART_LABELS[part] for part in STEP_ORDER if part in parts]
+    return ' + '.join([words[0]] + [word.lower() for word in words[1:]]) if words else ''
+
+
+STEP_LABELS = {code: step_label(code) for code in (STEP_WARNING, STEP_TRAINING, STEP_EXPLANATION, STEP_ACT)}
 
 # Порядок п. 7.3 ТЗ: объяснительная, объяснительная, объяснительная + акт. По
 # нему написаны критерии приёмки 2–4 (красная плашка при двух нарушениях,
 # третье не закрыть без акта), поэтому он — у лестницы по умолчанию.
 LADDER_TZ = (STEP_EXPLANATION, STEP_EXPLANATION, STEP_ACT)
-# Порядок со скриншота заказчика: 1-е — тренинг, 2–4-е — объяснительные №1–3,
-# на 4-м акт. Готовым вариантом не предлагается (лестницу руководитель
-# собирает сам); остаётся образцом другой лестницы для тестов.
+# Порядок со скриншота заказчика: 1-е — тренинг, 2–4-е — объяснительные, на 4-м
+# акт. Готовым вариантом не предлагается (лестницу руководитель собирает сам);
+# остаётся образцом другой лестницы для тестов.
 LADDER_SAMPLE = (STEP_TRAINING, STEP_EXPLANATION, STEP_EXPLANATION, STEP_ACT)
+# Лестница ТЗ IC-389 (п. 4): предупреждение → объясн. №1 → объясн. №2 → объясн. + акт.
+LADDER_IC389 = (STEP_WARNING, STEP_EXPLANATION, STEP_EXPLANATION, STEP_ACT)
 DEFAULT_LADDER = LADDER_TZ
 MAX_LADDER = 10
 
@@ -128,6 +253,12 @@ MAX_LADDERS = 10
 LADDER_NAME_MAX = 60
 _LADDER_ID = re.compile(r'^[a-z0-9][a-z0-9_-]{0,31}$')
 
+# Чем считается счётчик (ТЗ IC-389, п. 4): по оператору и типу нарушения. Записи,
+# сделанные до перехода, считаются как раньше — всеми видами вместе.
+COUNT_BY_TYPE = 'type'
+COUNT_ALL = 'all'
+COUNT_BY_TYPE_SWITCH = 'count_by_type'
+
 PERIOD_ROLLING = 'rolling'
 PERIOD_MONTH = 'month'
 PERIOD_KINDS = (
@@ -141,6 +272,9 @@ PERIOD_KINDS = (
 # (код, событие, кому, Telegram по умолчанию)
 NOTIFY_EVENTS = (
     ('recorded', 'Зафиксировано нарушение', 'Оператору', False),
+    # ТЗ IC-389, п. 5: о каждой записи, и о предупреждении тоже, — СВ группы
+    # оператора, кто бы её ни завёл (в том числе система).
+    ('group_recorded', 'Нарушение в группе', 'Супервайзеру группы', True),
     ('explanation_required', 'Требуется объяснительная', 'Оператору', False),
     ('pre_act', 'Нарушение за шаг до акта', 'Супервайзеру группы', False),
     ('act', 'Нарушение на шаге акта', 'Руководителю', True),
@@ -164,6 +298,7 @@ DEFAULT_SETTINGS = {
     'explanation_days': 2,
     'telegram': {code: default for code, _label, _who, default in NOTIFY_EVENTS},
     'explanation_addressee': '',
+    'count_scope': COUNT_BY_TYPE,
 }
 
 # Кому адресована объяснительная — шапка бланка (шаблон организации:
@@ -316,16 +451,27 @@ class SettingsError(ValueError):
     pass
 
 
+def normalize_step(raw):
+    """Ступень из формы или из сохранённого: код («act», «explanation+training») или
+    список мероприятий (['training', 'warning']) → канонический код."""
+    if isinstance(raw, (list, tuple, set, frozenset)):
+        parts = {str(part or '').strip().lower() for part in raw}
+    else:
+        parts = {part for part in str(raw or '').strip().lower().split('+')}
+    parts.discard('')
+    if not parts:
+        raise SettingsError('Выберите, что входит в ступень')
+    if parts - set(STEP_ORDER):
+        raise SettingsError('Неизвестная ступень лестницы')
+    return step_code(parts)
+
+
 def normalize_ladder(raw):
     if not isinstance(raw, (list, tuple)) or not raw:
         raise SettingsError('В лестнице должна быть хотя бы одна ступень')
-    steps = [str(item or '').strip().lower() for item in raw]
-    if len(steps) > MAX_LADDER:
+    if len(raw) > MAX_LADDER:
         raise SettingsError('В лестнице не больше %d ступеней' % MAX_LADDER)
-    for step in steps:
-        if step not in STEP_ACTIONS:
-            raise SettingsError('Неизвестная ступень лестницы')
-    return steps
+    return [normalize_step(item) for item in raw]
 
 
 def _ladder_name(raw):
@@ -434,6 +580,9 @@ def normalize_settings(raw, base=None):
         'explanation_days': int(source.get('explanation_days') or 2),
         'telegram': dict(DEFAULT_SETTINGS['telegram']),
         'explanation_addressee': normalize_addressee(source.get('explanation_addressee'), strict=False),
+        # Не настройка отдела: счёт по типу — правило раздела (IC-389). Записям до
+        # перехода SettingsCache отдаёт COUNT_ALL.
+        'count_scope': COUNT_BY_TYPE,
     }
     result['telegram'].update({k: bool(v) for k, v in (source.get('telegram') or {}).items()
                                if k in NOTIFY_EVENT_CODES})
@@ -494,7 +643,7 @@ def rules_at(versions, at):
 def act_step(ladder):
     """Номер (с 1) первой ступени с актом или None, если акта в лестнице нет."""
     for index, step in enumerate(ladder or (), start=1):
-        if step == STEP_ACT:
+        if has_act(step):
             return index
     return None
 
@@ -519,9 +668,9 @@ def effective_action(action, control=None, record_id=None):
     пока по ней не составлен акт: контроль решением руководителя акт продолжает,
     а во время испытательного срока у акта свой контроль рядом (п. 19.5).
     Сама запись-основание акта остаётся актом."""
-    if action == STEP_ACT and control and control.get('act_id') and (
+    if has_act(action) and control and control.get('act_id') and (
             record_id is None or control.get('act_record_id') != record_id):
-        return STEP_EXPLANATION
+        return without_act(action)
     return action
 
 
@@ -547,20 +696,24 @@ def effective_step(action, control=None, record_id=None, steps=None, act_trigger
     """Ступень записи со всеми поправками: контроль после акта и период,
     уже покрытый актом, — объяснительная вместо второго акта."""
     action = effective_action(action, control, record_id)
-    if action == STEP_ACT and covered_by_act(record_id, steps, act_triggers, act_members):
-        return STEP_EXPLANATION
+    if has_act(action) and covered_by_act(record_id, steps, act_triggers, act_members):
+        return without_act(action)
     return action
 
 
 def step_title(action, explanation_no=None):
-    """Подпись ступени в строке журнала — как на скриншоте заказчика."""
-    if action == STEP_TRAINING:
-        return 'Тренинг'
-    if action == STEP_EXPLANATION:
-        return 'Объясн. №%d' % explanation_no if explanation_no else 'Объяснительная'
-    if action == STEP_ACT:
-        return 'Объясн. №%d + акт' % explanation_no if explanation_no else 'Объяснительная + акт'
-    return ''
+    """Подпись ступени в строке журнала — как на скриншоте заказчика: «Объясн. №2»,
+    «Объясн. №3 + акт», сочетания — «Объясн. №1 + тренинг», «Тренинг + предупреждение»."""
+    parts = step_parts(action)
+    words = []
+    for part in STEP_ORDER:
+        if part not in parts:
+            continue
+        if part == STEP_EXPLANATION:
+            words.append('Объясн. №%d' % explanation_no if explanation_no else STEP_PART_LABELS[part])
+        else:
+            words.append(STEP_PART_LABELS[part])
+    return ' + '.join([words[0]] + [word.lower() for word in words[1:]]) if words else ''
 
 
 # ── Окно подсчёта (ТЗ п. 7.1) ────────────────────────────────────────────────
@@ -592,45 +745,71 @@ def _order_key(record):
     return (record['occurred_at'], int(record['id']))
 
 
+def type_key(record):
+    """Чем записи «одного типа» для счётчика (ТЗ IC-389, п. 4): тип из
+    справочника отдела — его переименование счёт не рвёт; без ссылки на
+    справочник — название, как его записали."""
+    type_id = (record or {}).get('type_id')
+    if type_id is not None:
+        try:
+            return 'id:%d' % int(type_id)
+        except (TypeError, ValueError):
+            pass
+    return 'title:' + ' '.join(str((record or {}).get('type_title') or '').split()).casefold()
+
+
+def by_type(settings):
+    return (settings or {}).get('count_scope') == COUNT_BY_TYPE
+
+
 def compute_steps(records, settings_for):
     """Номер, сумма весов и ступень каждой НЕотменённой записи ОДНОГО оператора.
 
-    records — [{'id', 'occurred_at', 'created_at', 'weight', 'department_id', 'cancelled'}].
+    records — [{'id', 'occurred_at', 'created_at', 'weight', 'department_id', 'cancelled',
+    'type_id', 'type_title'}].
     settings_for(department_id, at) — настройки отдела записи: лестница и окно
     берутся по отделу, где нарушение зафиксировано, и по правилам, которые
     действовали в момент фиксации (at — created_at записи). История при этом
     общая — в счётчик идут все записи человека, в каком бы отделе их ни завели
     (при переводе история едет вместе с ним).
 
-    Возвращает {id: {'ordinal', 'weighted', 'action', 'explanation_no', 'window_ids'}}.
+    Счёт по типу (count_scope = COUNT_BY_TYPE, ТЗ IC-389): в окно записи идут
+    только записи того же типа; записи до перехода считаются всеми видами вместе.
+
+    Возвращает {id: {'ordinal', 'weighted', 'action', 'explanation_no', 'window_ids', 'by_type'}}.
     """
     live = sorted((r for r in records or () if not r.get('cancelled')), key=_order_key)
     result = {}
     for index, record in enumerate(live):
         settings = settings_for(record.get('department_id'), record.get('created_at'))
+        key = type_key(record) if by_type(settings) else None
         window = [item for item in live[:index + 1]
-                  if in_window(item['occurred_at'], record['occurred_at'], settings)]
+                  if in_window(item['occurred_at'], record['occurred_at'], settings)
+                  and (key is None or type_key(item) == key)]
         weighted = sum(_weight(item) for item in window)
         result[record['id']] = {
             'ordinal': len(window),
             'weighted': weighted,
             'action': step_action(weighted, settings.get('ladder')),
             'window_ids': [item['id'] for item in window],
+            'by_type': key is not None,
         }
     for record in live:
         info = result[record['id']]
-        if info['action'] in EXPLANATION_STEPS:
+        if has_explanation(info['action']):
             info['explanation_no'] = sum(
-                1 for item_id in info['window_ids'] if result[item_id]['action'] in EXPLANATION_STEPS)
+                1 for item_id in info['window_ids'] if has_explanation(result[item_id]['action']))
         else:
             info['explanation_no'] = None
     return result
 
 
-def current_window(records, at, settings):
-    """Неотменённые записи человека в окне, которое заканчивается моментом at."""
+def current_window(records, at, settings, key=None):
+    """Неотменённые записи человека в окне, которое заканчивается моментом at;
+    key — только записи этого типа (type_key)."""
     return sorted((r for r in records or () if not r.get('cancelled')
-                   and in_window(r['occurred_at'], at, settings)), key=_order_key)
+                   and in_window(r['occurred_at'], at, settings)
+                   and (key is None or type_key(r) == key)), key=_order_key)
 
 
 # Запись, которой ещё нет: для «что будет, если зафиксировать сейчас». Номер
@@ -640,12 +819,13 @@ NEW_RECORD_ID = 2 ** 62
 _NEW_RECORD_DEPARTMENT = '__new__'
 
 
-def _new_record_covered(records, at, settings, new_weight, settings_for, act_triggers, act_members):
+def _new_record_covered(records, at, settings, new_weight, settings_for, act_triggers, act_members, new_type=None):
     """Будет ли новая запись на ступени «акт» покрыта уже составленным актом —
     тем же правилом, что сохранённая (covered_by_act): её окно и окна актов
     пересчитываются вместе с ней."""
     virtual = {'id': NEW_RECORD_ID, 'occurred_at': at, 'created_at': None, 'weight': new_weight,
-               'department_id': _NEW_RECORD_DEPARTMENT, 'cancelled': False}
+               'department_id': _NEW_RECORD_DEPARTMENT, 'cancelled': False,
+               'type_id': (new_type or {}).get('type_id'), 'type_title': (new_type or {}).get('type_title')}
 
     def rules(department_id, created_at):
         if department_id == _NEW_RECORD_DEPARTMENT:
@@ -656,45 +836,79 @@ def _new_record_covered(records, at, settings, new_weight, settings_for, act_tri
     return covered_by_act(NEW_RECORD_ID, steps, act_triggers, act_members)
 
 
-def next_step(records, at, settings, new_weight=1, settings_for=None, act_triggers=(), act_members=()):
+def next_step(records, at, settings, new_weight=1, settings_for=None, act_triggers=(), act_members=(),
+              new_type=None):
     """Что будет, если зафиксировать нарушение сейчас: номер, ступень, № объяснительной.
 
     records — вся история человека: ступени записей окна считаются так же, как
     после сохранения (по всей истории и по правилам своего дня), иначе номер
     объяснительной на плашке расходился бы с номером в журнале.
 
+    new_type — {'type_id', 'type_title'} новой записи. При счёте по типу (IC-389)
+    без него ступень не определить: окно — все нарушения периода, action — None,
+    кроме пустого окна (тогда любое нарушение — первое).
+
     act_triggers / act_members — записи-основания актов и записи из их состава
     (service._act_sets). Период, уже покрытый актом, второго акта не требует
     (covered_by_act): без них плашка обещала бы «потребуется акт», а сохранённая
     запись шла бы объяснительной — так и было после досрочного снятия контроля."""
-    window = current_window(records, at, settings)
+    counted_by_type = by_type(settings)
+    key = type_key(new_type) if counted_by_type and new_type else None
+    type_known = not counted_by_type or new_type is not None
+    window = current_window(records, at, settings, key)
     settings_for = settings_for or (lambda *_: settings)
     infos = compute_steps(records, settings_for)
-    weighted = sum(_weight(item) for item in window) + max(1, int(new_weight or 1))
+    weight = max(1, int(new_weight or 1))
+    weighted = sum(_weight(item) for item in window) + weight
     action = step_action(weighted, settings.get('ladder'))
-    if action == STEP_ACT and act_triggers and _new_record_covered(
-            records, at, settings, max(1, int(new_weight or 1)), settings_for, act_triggers, act_members):
-        action = STEP_EXPLANATION
+    if not type_known and window:
+        action = None
+    if has_act(action) and act_triggers and _new_record_covered(
+            records, at, settings, weight, settings_for, act_triggers, act_members, new_type):
+        action = without_act(action)
     explanation_no = None
-    if action in EXPLANATION_STEPS:
+    if has_explanation(action):
         explanation_no = 1 + sum(1 for item in window
-                                 if (infos.get(item['id']) or {}).get('action') in EXPLANATION_STEPS)
+                                 if has_explanation((infos.get(item['id']) or {}).get('action')))
     return {
         'count': len(window),
-        'weighted': weighted - max(1, int(new_weight or 1)),
+        'weighted': weighted - weight,
         'ordinal': len(window) + 1,
         'action': action,
         'explanation_no': explanation_no,
         'window': window,
+        'by_type': counted_by_type,
+        'type_known': type_known,
     }
 
 
+def next_steps_by_type(records, at, settings, settings_for=None, act_triggers=(), act_members=()):
+    """При счёте по типу (IC-389) — «что будет дальше» по каждому типу, который
+    есть в окне: [(тип, next_step)], ближний к акту первым. Для «Сводки» (кто за
+    шаг до акта) и шапки карточки человека, где тип будущей записи не выбран."""
+    latest = {}
+    for record in current_window(records, at, settings):
+        latest[type_key(record)] = {'type_id': record.get('type_id'), 'type_title': record.get('type_title')}
+    result = [(new_type, next_step(records, at, settings, settings_for=settings_for, act_triggers=act_triggers,
+                                   act_members=act_members, new_type=new_type))
+              for new_type in latest.values()]
+    result.sort(key=lambda pair: (not has_act(pair[1]['action']), -pair[1]['weighted'], -pair[1]['count'],
+                                  str(pair[0].get('type_title') or '')))
+    return result
+
+
 def _step_suffix(action, explanation_no):
-    if action == STEP_TRAINING:
-        return ' — тренинг'
-    if action == STEP_EXPLANATION:
-        return ' — объяснительная №%d' % explanation_no if explanation_no else ' — объяснительная'
-    return ''
+    """« — объяснительная №1 + тренинг» для текста плашки."""
+    parts = step_parts(action)
+    words = []
+    for part in STEP_ORDER:
+        if part not in parts or part == STEP_ACT:
+            continue
+        if part == STEP_EXPLANATION and explanation_no:
+            words.append('объяснительная №%d' % explanation_no)
+        else:
+            words.append(STEP_PART_LABELS[part].lower())
+    return ' — ' + ' + '.join(words) if words else ''
 
 
 def _short_date(value):
@@ -736,15 +950,25 @@ def plate(step, control=None, also=()):
 
 
 def _count_plate(step):
-    """Плашка счёта за период: 0, 1, 2 и «потребуется акт» (ТЗ п. 6.2)."""
+    """Плашка счёта за период: 0, 1, 2 и «потребуется акт» (ТЗ п. 6.2). При счёте
+    по типу (IC-389) — нарушения этого типа; пока тип не выбран, ступень не
+    обещается: только сколько нарушений за период всего."""
     count = step['count']
     action = step['action']
     ordinal = ordinal_word(step['ordinal'])
     window = step['window']
-    if action == STEP_ACT:
+    of_type = ' этого типа' if step.get('by_type') and step.get('type_known', True) else ''
+    if step.get('by_type') and not step.get('type_known', True) and count:
+        return {
+            'tone': 'yellow',
+            'title': 'За период уже %d %s' % (count, plural_violations(count)),
+            'text': 'Ступень считается по каждому типу отдельно — выберите тип нарушения.',
+            'count': count,
+        }
+    if has_act(action):
         return {
             'tone': 'red',
-            'title': 'За период уже %d %s' % (count, plural_violations(count)),
+            'title': 'За период уже %d %s%s' % (count, plural_violations(count), of_type),
             'text': 'Это %s — потребуется акт. Объяснительная обязательна, запись нельзя будет '
                     'закрыть без прикреплённого акта.' % ordinal,
             'count': count,
@@ -752,17 +976,18 @@ def _count_plate(step):
     if count == 0:
         return {
             'tone': 'gray',
-            'title': 'Нарушений за период нет',
+            'title': 'Нарушений%s за период нет' % of_type,
             'text': 'Это будет первое%s.' % _step_suffix(action, step['explanation_no']),
             'count': 0,
         }
     last = window[-1]
     detail = ''
     if count == 1:
-        detail = ' (%s, %s)' % (_short_date(last['occurred_at']), last.get('type_title') or '')
+        detail = (' (%s)' % _short_date(last['occurred_at']) if of_type
+                  else ' (%s, %s)' % (_short_date(last['occurred_at']), last.get('type_title') or ''))
     return {
         'tone': 'yellow',
-        'title': 'За период уже %d %s%s' % (count, plural_violations(count), detail),
+        'title': 'За период уже %d %s%s%s' % (count, plural_violations(count), of_type, detail),
         'text': 'Это будет %s%s.' % (ordinal, _step_suffix(action, step['explanation_no'])),
         'count': count,
     }
@@ -804,7 +1029,7 @@ def add_working_days(moment, days):
 # ── Статус записи (ТЗ п. 5.3) ────────────────────────────────────────────────
 
 def needs_explanation(record, action):
-    return action in EXPLANATION_STEPS and bool(record.get('needs_explanation', True))
+    return has_explanation(action) and bool(record.get('needs_explanation', True))
 
 
 def explanation_done(record):
@@ -813,7 +1038,8 @@ def explanation_done(record):
 
 def record_state(record, action, *, act_has_file=False, under_control=False):
     """Код статуса записи по её фактам. Порядок — как в ТЗ: объяснительная →
-    акт → мера → закрыто; тренинг — первая ступень образца заказчика."""
+    акт → тренинг → мера → закрыто. Ступень из одного предупреждения закрывается
+    сразу (IC-389), у сочетаний — по каждому мероприятию."""
     if record.get('cancelled_at'):
         return 'cancelled'
     if record.get('closed_at'):
@@ -821,9 +1047,9 @@ def record_state(record, action, *, act_has_file=False, under_control=False):
     expl_needed = needs_explanation(record, action)
     if expl_needed and not explanation_done(record):
         return 'explanation_requested'
-    if action == STEP_ACT and not act_has_file:
+    if has_act(action) and not act_has_file:
         return 'act_required'
-    if action == STEP_TRAINING and not record.get('training_id'):
+    if has_training(action) and not record.get('training_id'):
         return 'training_required'
     measure_state = record.get('measure_state')
     if under_control or measure_state:
@@ -833,13 +1059,13 @@ def record_state(record, action, *, act_has_file=False, under_control=False):
             return 'measure_pending'
         if under_control:
             return 'measure_required'
-    if action == STEP_ACT:
+    if has_act(action):
         return 'act_done'
     if record.get('refused_at'):
         return 'explanation_refused'
     if expl_needed:
         return 'explanation_received'
-    if action == STEP_TRAINING:
+    if has_training(action) and record.get('training_id'):
         return 'training_done'
     return 'recorded'
 
@@ -849,9 +1075,9 @@ def close_blockers(record, action, *, act_has_file=False, under_control=False):
     blockers = []
     if needs_explanation(record, action) and not explanation_done(record):
         blockers.append('explanation')
-    if action == STEP_TRAINING and not record.get('training_id'):
+    if has_training(action) and not record.get('training_id'):
         blockers.append('training')
-    if action == STEP_ACT and not act_has_file:
+    if has_act(action) and not act_has_file:
         blockers.append('act')
     if under_control and record.get('measure_state') != 'approved':
         blockers.append('measure')

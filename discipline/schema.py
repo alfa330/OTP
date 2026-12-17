@@ -18,6 +18,9 @@ SAVEPOINT, как у «Жалоб»: сломанная миграция раз�
     discipline_notifications  колокол: одно событие — одному человеку
     discipline_audit          журнал действий, только дописывается
     discipline_counters       сквозные номера Д-ГГГГ-NNNN и А-ГГГГ-NNNN
+    discipline_switches       разовые переходы: с какого момента действует правило
+                              (счёт по типу IC-389) и какие дополнения справочников
+                              уже сделаны — второй раз не повторяются
 
 Решения, которые видны в DDL:
 
@@ -126,6 +129,16 @@ _STATEMENTS = [
         year              INTEGER NOT NULL,
         last_no           INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (kind, year)
+    )
+    """,
+
+    # Разовые переходы. 'count_by_type' — с какого момента запись считается по
+    # своему типу (ТЗ IC-389, п. 4): записи раньше него — по-старому, всеми
+    # видами вместе, чтобы их ступени и акты не переписались задним числом.
+    """
+    CREATE TABLE IF NOT EXISTS discipline_switches (
+        key               VARCHAR(80) PRIMARY KEY,
+        since             TIMESTAMP NOT NULL DEFAULT %(now)s
     )
     """,
 
@@ -247,6 +260,18 @@ _STATEMENTS = [
     """
     CREATE UNIQUE INDEX IF NOT EXISTS ux_discipline_records_client_token
         ON discipline_records (created_by, client_token) WHERE client_token IS NOT NULL
+    """,
+    # Автоматическая запись (IC-389): одна живая на источник — опоздание дня или
+    # отсутствие на смене. Отменённую системой (источник пропал) может сменить
+    # новая, когда источник вернулся.
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS ux_discipline_records_auto
+        ON discipline_records (operator_id, auto_source, auto_key)
+        WHERE auto_source IS NOT NULL AND cancelled_at IS NULL
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_discipline_records_auto_day
+        ON discipline_records (auto_source, occurred_at) WHERE auto_source IS NOT NULL
     """,
 
     # ── Акт ────────────────────────────────────────────────────────────────
@@ -414,6 +439,26 @@ _MIGRATIONS = [
     # Прежнее правило «один действующий контроль на человека» — его индекс
     # заменён двумя (испытательный срок и остальные, см. выше).
     "DROP INDEX IF EXISTS ux_discipline_controls_active",
+    # ТЗ IC-389. Тип, который фиксирует система: 'late' — опоздание из «Учета
+    # часов», 'absence' — отсутствие на смене по статусам.
+    "ALTER TABLE discipline_types ADD COLUMN IF NOT EXISTS auto_source VARCHAR(16)",
+    # Запись системы: источник, ключ источника (день опоздания, смена), минуты
+    # и сумма штрафа на момент сверки.
+    "ALTER TABLE discipline_records ADD COLUMN IF NOT EXISTS auto_source VARCHAR(16)",
+    "ALTER TABLE discipline_records ADD COLUMN IF NOT EXISTS auto_key VARCHAR(80)",
+    "ALTER TABLE discipline_records ADD COLUMN IF NOT EXISTS auto_minutes INTEGER",
+    "ALTER TABLE discipline_records ADD COLUMN IF NOT EXISTS auto_amount NUMERIC(12, 2)",
+    # Предупреждение закрывается сразу (IC-389, п. 4). Отметка — что закрыла его
+    # система: ступень сдвинулась на объяснительную (запись задним числом) —
+    # запись открывается снова, а закрытую человеком никто не трогает.
+    "ALTER TABLE discipline_records ADD COLUMN IF NOT EXISTS auto_closed BOOLEAN NOT NULL DEFAULT FALSE",
+    # С этого момента запись считается по своему типу (IC-389). Первый запуск
+    # нового кода ставит время один раз; записи раньше него считаются как прежде.
+    """
+    INSERT INTO discipline_switches (key, since)
+    VALUES ('count_by_type', (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Almaty'))
+    ON CONFLICT (key) DO NOTHING
+    """,
     # Ссылка контроля на акт — после того, как таблица актов существует.
     """
     DO $$
@@ -447,8 +492,8 @@ _MIGRATIONS = [
 
 TABLES = (
     'discipline_settings', 'discipline_counting_rules', 'discipline_types', 'discipline_measures',
-    'discipline_counters', 'discipline_controls', 'discipline_records', 'discipline_acts', 'discipline_act_records',
-    'discipline_files', 'discipline_notifications', 'discipline_audit',
+    'discipline_counters', 'discipline_switches', 'discipline_controls', 'discipline_records', 'discipline_acts',
+    'discipline_act_records', 'discipline_files', 'discipline_notifications', 'discipline_audit',
 )
 
 

@@ -9,7 +9,8 @@ import {
     INVALID_RING, LoadingRows, Spinner, T,
 } from './disciplineUi';
 import {
-    addresseeProblem, filesProblem, fmtDateTime, ladderName, ladderProblems, ordinalWord, stepTitle,
+    addresseeProblem, AUTO_SOURCE_CHIPS, filesProblem, fmtDateTime, ladderName, ladderProblems, ordinalWord, stepCode,
+    stepParts, stepTitle,
 } from './disciplineRules';
 
 /*
@@ -137,6 +138,49 @@ const DictionaryEditor = ({ kind, item, catalog, departmentId, api, toast, onClo
 /* id новой лестницы — латиница и цифры, как ждёт сервер (catalog._LADDER_ID). */
 const newLadderId = () => `l${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
 
+/* Мероприятия ступени (владелец, 17.12.2026): ступень — одно мероприятие или их
+   сочетание, «объяснительная + тренинг», «тренинг + предупреждение». Метки —
+   мягкой голубой заливкой с галочкой, как плашки лестниц выше; порядок — от
+   лёгкого к тяжёлому. Акт всегда с объяснительной: включили акт — объяснительная
+   включается сама и не снимается, пока он стоит. Пустой ступени не бывает:
+   последнюю метку не снять. Что значит мероприятие — во всплывающей подсказке. */
+const STEP_CHIP_ORDER = ['warning', 'training', 'explanation', 'act'];
+
+const StepPartsPicker = ({ value, catalog, onChange, label }) => {
+    const parts = stepParts(value);
+    const byValue = Object.fromEntries((catalog.steps || []).map((item) => [item.value, item]));
+    const toggle = (part) => {
+        const next = new Set(parts);
+        if (next.has(part)) {
+            if (part === 'explanation' && next.has('act')) return;
+            next.delete(part);
+            if (!next.size) return;
+        } else {
+            next.add(part);
+        }
+        onChange(stepCode(next));
+    };
+    return (
+        <div className="flex flex-wrap gap-1.5" role="group" aria-label={label}>
+            {STEP_CHIP_ORDER.filter((part) => byValue[part]).map((part) => {
+                const on = parts.has(part);
+                const locked = on && ((part === 'explanation' && parts.has('act')) || parts.size === 1);
+                return (
+                    <button key={part} type="button" aria-pressed={on} onClick={() => toggle(part)}
+                            title={part === 'explanation' && parts.has('act')
+                                ? 'С актом объяснительная обязательна' : byValue[part].hint}
+                            className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1.5 text-[12.5px] font-medium transition ${T.sub} ${
+                                on ? 'bg-blue-50 text-blue-700 ring-1 ring-blue-200' : 'bg-slate-100 text-slate-600 hover:bg-slate-200/60'} ${
+                                locked ? 'cursor-default' : 'active:scale-[0.97]'}`}>
+                        {on ? <Check size={13} className="shrink-0 text-blue-600" /> : null}
+                        {byValue[part].label}
+                    </button>
+                );
+            })}
+        </div>
+    );
+};
+
 /* Лестницы отдела: плашки с названиями (выбранная — мягкой голубой заливкой с
    галочкой, у действующей — «действует»), под ними название и ступени
    выбранной. Новая лестница — копия выбранной: её называют и правят. Удалить
@@ -201,16 +245,15 @@ const LadderLibrary = ({ draft, setDraft, catalog, pickedId, onPick, problems, o
             </Field>
             <ol className="space-y-2">
                 {picked.steps.map((step, index) => (
-                    <li key={index} className="flex items-center gap-2">
-                        {/* На телефоне подпись уже и без стрелки: иначе «Объяснительная + акт» обрезается. */}
-                        <span className={`w-[76px] shrink-0 text-[13px] text-slate-600 sm:w-[118px] ${T.sub}`}>
+                    <li key={index} className="flex items-start gap-2">
+                        {/* На телефоне подпись уже и без стрелки: метки переносятся под неё. */}
+                        <span className={`w-[76px] shrink-0 pt-1.5 text-[13px] text-slate-600 sm:w-[96px] ${T.sub}`}>
                             {ordinalWord(index + 1).replace(/^./, (c) => c.toUpperCase())}
                         </span>
-                        <ArrowRight size={14} className="hidden shrink-0 text-slate-300 sm:block" />
+                        <ArrowRight size={14} className="mt-2 hidden shrink-0 text-slate-300 sm:block" />
                         <div className="min-w-0 flex-1">
-                            <CustomSelect variant="ios" value={step} ariaLabel={`Ступень ${index + 1}`}
-                                          options={catalog.steps}
-                                          onChange={(value) => setSteps(picked.steps.map((s, i) => (i === index ? value : s)))} />
+                            <StepPartsPicker value={step} catalog={catalog} label={`Ступень ${index + 1}`}
+                                             onChange={(value) => setSteps(picked.steps.map((s, i) => (i === index ? value : s)))} />
                         </div>
                         <button type="button" aria-label="Убрать ступень" disabled={picked.steps.length <= 1}
                                 onClick={() => setSteps(picked.steps.filter((_, i) => i !== index))}
@@ -395,7 +438,7 @@ const SettingsPanel = ({ api, toast, departments, version, userId = null }) => {
                     <>
                         <div className="grid gap-5 xl:grid-cols-2 xl:gap-6">
                             <Group title="Лестница эскалации"
-                                   right={<IosHint align="right" text="По действующей лестнице считаются номер и ступень новых нарушений; за последней ступенью повторяется последняя. Новая действующая лестница или новые ступени действуют на нарушения, зафиксированные после сохранения: у прежних записей номер, ступень и акт остаются как были. Название на счёт не влияет." />}>
+                                   right={<IosHint align="right" text="Ступень — одно мероприятие или их сочетание: предупреждение, тренинг, объяснительная, акт. Акт всегда с объяснительной; ступень из одного предупреждения закрывается сама, тренинг отмечают в записи. По действующей лестнице считаются номер и ступень новых нарушений; за последней ступенью повторяется последняя. Новая действующая лестница или новые ступени действуют на нарушения, зафиксированные после сохранения: у прежних записей номер, ступень и акт остаются как были. Название на счёт не влияет." />}>
                                 <LadderLibrary draft={draft} setDraft={setDraft} catalog={data.catalog}
                                                pickedId={ladderPick[departmentId]} onPick={pickLadder}
                                                problems={errors.ladders}
@@ -488,6 +531,8 @@ const SettingsPanel = ({ api, toast, departments, version, userId = null }) => {
                                             <button type="button" onClick={() => setEditor({ kind: 'type', item: type })}
                                                     className={`flex w-full items-center gap-2 px-4 py-2.5 text-left hover:bg-slate-50 ${type.is_archived ? 'opacity-50' : ''}`}>
                                                 <span className={`min-w-0 flex-1 truncate text-[13px] text-slate-800 ${T.sub}`}>{type.title}</span>
+                                                {/* IC-389: этот тип заводит система — вручную его не фиксируют. */}
+                                                {data.auto_department && type.auto_source ? <Chip>{AUTO_SOURCE_CHIPS[type.auto_source] || 'Автоматически'}</Chip> : null}
                                                 {type.weight > 1 ? <Chip tone="amber">×{type.weight}</Chip> : null}
                                                 <Chip tone={type.severity === 'gross' ? 'red' : 'slate'}>
                                                     {(data.catalog.severities.find((s) => s.value === type.severity) || {}).label}

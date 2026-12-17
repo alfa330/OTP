@@ -414,6 +414,7 @@ def ensure_department_defaults(cursor, department_id):
                 VALUES (%s, %s, %s, %s, %s)
                 ON CONFLICT DO NOTHING
                 """, (department_id, item['title'], item['severity'], bool(item.get('is_other')), position))
+    _ensure_auto_types(cursor, department_id)
     cursor.execute("SELECT EXISTS (SELECT 1 FROM discipline_measures WHERE department_id = %s)",
                    (department_id,))
     if not cursor.fetchone()[0]:
@@ -428,8 +429,204 @@ def ensure_department_defaults(cursor, department_id):
                       item['value_kind'], position))
 
 
+def _ensure_auto_types(cursor, department_id):
+    """ТЗ IC-389: отделу с автоматической фиксацией — виды из таблицы п. 2 и
+    отметка «фиксирует система» у опоздания. Один раз на отдел (метка в
+    discipline_switches): тип, который руководитель потом убрал в архив или
+    переименовал, не вернётся."""
+    marker = 'ic389_types:%d' % int(department_id)
+    if switch_since(cursor, marker) is not None:
+        return
+    cursor.execute('SELECT code FROM departments WHERE id = %s', (int(department_id),))
+    row = cursor.fetchone()
+    if row and catalog.is_auto_department(row[0]):
+        cursor.execute(
+            """
+            UPDATE discipline_types SET auto_source = %s, updated_at = """ + _NOW + """
+             WHERE department_id = %s AND NOT is_archived AND lower(title) = lower(%s)
+               AND NOT EXISTS (SELECT 1 FROM discipline_types t
+                                WHERE t.department_id = %s AND t.auto_source = %s)
+            """, (catalog.AUTO_LATE, int(department_id), catalog.LATE_TYPE_TITLE, int(department_id),
+                  catalog.AUTO_LATE))
+        for item in catalog.AUTO_DEPARTMENT_TYPES:
+            # Свой стоит в справочнике (и архивный тоже) — не дублируем.
+            cursor.execute(
+                """
+                INSERT INTO discipline_types (department_id, title, severity, auto_source, position)
+                SELECT %(dep)s, %(title)s, %(severity)s, %(auto)s,
+                       COALESCE((SELECT MAX(position) FROM discipline_types
+                                  WHERE department_id = %(dep)s AND NOT is_other), -1) + 1
+                 WHERE NOT EXISTS (SELECT 1 FROM discipline_types
+                                    WHERE department_id = %(dep)s AND (lower(title) = lower(%(title)s)
+                                       OR (%(auto)s::text IS NOT NULL AND auto_source = %(auto)s::text)))
+                """, {'dep': int(department_id), 'title': item['title'], 'severity': item['severity'],
+                      'auto': item.get('auto_source')})
+        # «Иное» — последним в списке, как в стартовом наборе.
+        cursor.execute(
+            """
+            UPDATE discipline_types SET position = (SELECT MAX(position) + 1 FROM discipline_types
+                                                     WHERE department_id = %s)
+             WHERE department_id = %s AND is_other AND position < (SELECT MAX(position) FROM discipline_types
+                                                                    WHERE department_id = %s AND NOT is_other)
+            """, (int(department_id), int(department_id), int(department_id)))
+    set_switch(cursor, marker)
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Автоматическая фиксация (ТЗ IC-389): источники и записи системы
+# ─────────────────────────────────────────────────────────────────────────────
+
+def auto_departments(cursor):
+    """Отделы раздела с автоматической фиксацией: [{'id', 'code'}]."""
+    cursor.execute(
+        "SELECT id, code FROM departments WHERE lower(code) = ANY(%s) AND COALESCE(is_active, TRUE) ORDER BY id",
+        (list(catalog.AUTO_DEPARTMENT_CODES),))
+    return [{'id': int(row[0]), 'code': row[1]} for row in cursor.fetchall()]
+
+
+def department_operator_ids(cursor, department_id):
+    """Работающие операторы и стажёры отдела — им система заводит записи."""
+    cursor.execute(
+        """
+        SELECT id FROM users
+         WHERE department_id = %s AND lower(COALESCE(role, '')) IN ('operator', 'trainee')
+           AND COALESCE(status, 'working') NOT IN ('fired', 'dismissal')
+         ORDER BY id
+        """, (int(department_id),))
+    return [int(row[0]) for row in cursor.fetchall()]
+
+
+def confirmed_lateness(cursor, operator_ids, date_from, date_to):
+    """Опоздания, подтверждённые в «Учете часов»: минуты и штраф дня (тот, что
+    «Учет часов» сам записал в daily_fines по late_fine_id), и первая смена дня."""
+    ids = _int_list(operator_ids)
+    if not ids:
+        return []
+    cursor.execute(
+        """
+        SELECT dh.operator_id, dh.day, COALESCE(dh.late_minutes, 0) AS late_minutes, df.amount AS fine_amount,
+               ws.start_time AS shift_start, ws.end_time AS shift_end
+          FROM daily_hours dh
+          LEFT JOIN daily_fines df ON df.id = dh.late_fine_id
+          LEFT JOIN LATERAL (
+              SELECT start_time, end_time FROM work_shifts
+               WHERE operator_id = dh.operator_id AND shift_date = dh.day
+               ORDER BY start_time LIMIT 1
+          ) ws ON TRUE
+         WHERE dh.operator_id = ANY(%s) AND dh.day >= %s AND dh.day <= %s
+           AND dh.late_status = 'confirmed' AND COALESCE(dh.late_minutes, 0) > 0
+         ORDER BY dh.operator_id, dh.day
+        """, (ids, date_from, date_to))
+    return _rows(cursor)
+
+
+def shifts_with_planned_breaks(cursor, operator_ids, date_from, date_to):
+    """Смены людей с суммой плановых перерывов, минут (перерыв через полночь — тоже)."""
+    ids = _int_list(operator_ids)
+    if not ids:
+        return []
+    cursor.execute(
+        """
+        SELECT ws.id, ws.operator_id, ws.shift_date, ws.start_time, ws.end_time,
+               COALESCE(SUM(CASE WHEN sb.end_minutes >= sb.start_minutes THEN sb.end_minutes - sb.start_minutes
+                                 ELSE sb.end_minutes + 1440 - sb.start_minutes END), 0) AS planned_minutes
+          FROM work_shifts ws
+          LEFT JOIN shift_breaks sb ON sb.shift_id = ws.id
+         WHERE ws.operator_id = ANY(%s) AND ws.shift_date >= %s AND ws.shift_date <= %s
+           AND COALESCE(ws.shift_type, 'regular') = 'regular'
+         GROUP BY ws.id
+         ORDER BY ws.operator_id, ws.shift_date, ws.start_time
+        """, (ids, date_from, date_to))
+    return _rows(cursor)
+
+
+def status_segments(cursor, operator_ids, start_at, end_at, status_keys):
+    """Сегменты статусов людей с этими ключами, задевающие [start_at, end_at)."""
+    ids = _int_list(operator_ids)
+    keys = sorted({str(key).strip().lower() for key in status_keys or () if key})
+    if not ids or not keys:
+        return []
+    cursor.execute(
+        """
+        SELECT operator_id, start_at, end_at, lower(status_key) AS status_key
+          FROM operator_status_segments
+         WHERE operator_id = ANY(%s) AND start_at < %s AND end_at > %s AND lower(status_key) = ANY(%s)
+         ORDER BY operator_id, start_at
+        """, (ids, end_at, start_at, keys))
+    return _rows(cursor)
+
+
+def month_fines(cursor, department_ids, month_start, month_end, fine_rate):
+    """Штрафы за опоздания из «Учета часов» за месяц (ТЗ IC-389, п. 6): по
+    оператору — минуты подтверждённых опозданий и сумма штрафов дня (daily_fines
+    по late_fine_id; строки нет — минуты по ставке). Группа — по последнему дню
+    с опозданием. Люди — нынешние сотрудники отделов руководителя."""
+    ids = _int_list(department_ids)
+    if not ids:
+        return []
+    cursor.execute(
+        """
+        WITH late AS (
+            SELECT dh.operator_id, dh.day, COALESCE(dh.late_minutes, 0) AS minutes,
+                   COALESCE(df.amount, COALESCE(dh.late_minutes, 0) * %(rate)s) AS amount
+              FROM daily_hours dh
+              JOIN users u ON u.id = dh.operator_id
+              LEFT JOIN daily_fines df ON df.id = dh.late_fine_id
+             WHERE u.department_id = ANY(%(departments)s)
+               AND dh.day >= %(month_start)s AND dh.day < %(month_end)s
+               AND dh.late_status = 'confirmed' AND COALESCE(dh.late_minutes, 0) > 0
+        ), agg AS (
+            SELECT operator_id, SUM(minutes) AS minutes, SUM(amount) AS amount, MAX(day) AS last_day
+              FROM late GROUP BY operator_id
+        )
+        SELECT a.operator_id, u.name AS operator_name, g.id AS group_id, g.name AS group_name,
+               a.minutes, a.amount
+          FROM agg a
+          JOIN users u ON u.id = a.operator_id
+          LEFT JOIN LATERAL (
+              SELECT gr.id, gr.name
+                FROM group_operator_memberships gom
+                JOIN groups gr ON gr.id = gom.group_id
+               WHERE gom.operator_id = a.operator_id AND gom.start_date <= a.last_day
+                 AND (gom.end_date IS NULL OR gom.end_date >= a.last_day)
+               ORDER BY gom.start_date DESC LIMIT 1
+          ) g ON TRUE
+         ORDER BY a.amount DESC, u.name
+        """, {'departments': ids, 'month_start': month_start, 'month_end': month_end, 'rate': float(fine_rate)})
+    return _rows(cursor)
+
+
+def auto_records(cursor, source, operator_ids, occurred_from, occurred_to):
+    """Записи системы одного источника (и отменённые) за период — для сверки."""
+    ids = _int_list(operator_ids)
+    if not ids:
+        return []
+    cursor.execute(
+        """
+        SELECT id, number, operator_id, department_id, occurred_at, auto_source, auto_key, auto_minutes,
+               auto_amount, description, cancelled_at, cancelled_by
+          FROM discipline_records
+         WHERE auto_source = %s AND operator_id = ANY(%s) AND occurred_at >= %s AND occurred_at < %s
+         ORDER BY id
+        """, (str(source), ids, occurred_from, occurred_to))
+    return _rows(cursor)
+
+
+def switch_since(cursor, key):
+    """С какого момента действует разовый переход (discipline_switches) или None."""
+    cursor.execute('SELECT since FROM discipline_switches WHERE key = %s', (str(key),))
+    row = cursor.fetchone()
+    return row[0] if row else None
+
+
+def set_switch(cursor, key, since=None):
+    cursor.execute(
+        'INSERT INTO discipline_switches (key, since) VALUES (%s, COALESCE(%s, ' + _NOW + ')) '
+        'ON CONFLICT (key) DO NOTHING', (str(key), since))
+
+
 _TYPE_COLUMNS = ('id, department_id, title, severity, needs_explanation, needs_evidence, weight, '
-                 'is_other, is_archived, position')
+                 'is_other, is_archived, position, auto_source')
 _MEASURE_COLUMNS = 'id, department_id, title, needs_approval, finance, value_kind, is_archived, position'
 
 
@@ -653,9 +850,20 @@ def _record_where(ctx, today, filters):
     if filters.get('direction'):
         clauses.append('r.direction_name = %(direction)s')
         params['direction'] = str(filters['direction'])
-    if filters.get('created_by'):
+    if filters.get('created_by') == AUTO_CREATOR:
+        clauses.append('r.auto_source IS NOT NULL')
+    elif str(filters.get('created_by') or '').isdigit():
         clauses.append('r.created_by = %(created_by)s')
         params['created_by'] = int(filters['created_by'])
+    # «Моя группа» (ТЗ IC-389, п. 5): люди, которые сейчас в группах, где я СВ, —
+    # группа решается по человеку, а не по тому, кто зафиксировал.
+    if filters.get('my_group'):
+        clauses.append(
+            """EXISTS (SELECT 1 FROM group_operator_memberships gmy
+                        WHERE gmy.operator_id = r.operator_id AND gmy.group_id = ANY(%(my_groups)s)
+                          AND gmy.start_date <= %(today)s
+                          AND (gmy.end_date IS NULL OR gmy.end_date >= %(today)s))""")
+        params['my_groups'] = _int_list(ctx.get('group_ids')) or [0]
     # Выгрузка на удержания — по дате утверждения меры, а не нарушения: мера,
     # утверждённая в октябре по сентябрьскому нарушению, идёт в октябрьский файл.
     if filters.get('approved_from'):
@@ -686,6 +894,8 @@ def list_records(cursor, ctx, today, filters=None, limit=500):
 # Фильтры, которые сами выбираются из списков журнала: варианты считаются без
 # них, иначе после выбора одного типа в списке остался бы только он.
 _CHOICE_FILTERS = ('type_title', 'group_id', 'direction', 'created_by', 'search')
+# «Зафиксировал: Автоматически» — записи системы (IC-389), у них нет автора.
+AUTO_CREATOR = 'auto'
 
 
 def journal_choices(cursor, ctx, today, filters=None):
@@ -706,6 +916,9 @@ def journal_choices(cursor, ctx, today, filters=None):
     cursor.execute('SELECT DISTINCT r.created_by, cb.name' + joins + where
                    + ' AND r.created_by IS NOT NULL ORDER BY cb.name', params)
     creators = [{'id': int(row[0]), 'name': row[1] or '—'} for row in cursor.fetchall()]
+    cursor.execute('SELECT EXISTS (SELECT 1' + joins + where + ' AND r.auto_source IS NOT NULL)', params)
+    if cursor.fetchone()[0]:
+        creators.append({'id': AUTO_CREATOR, 'name': catalog.AUTO_AUTHOR})
     return {'types': types, 'groups': groups, 'directions': directions, 'creators': creators}
 
 
@@ -762,9 +975,10 @@ def operator_histories(cursor, operator_ids, since=None):
         return {}
     cursor.execute(
         """
-        SELECT id, number, operator_id, occurred_at, created_at, weight, department_id, type_title, control_id,
-               needs_explanation, explanation_received_at, explanation_requested_at, refused_at, training_id,
-               closed_at, cancelled_at IS NOT NULL AS cancelled
+        SELECT id, number, operator_id, occurred_at, created_at, weight, department_id, type_id, type_title,
+               control_id, needs_explanation, explanation_received_at, explanation_requested_at, refused_at,
+               training_id, measure_state, closed_at, auto_closed, auto_source, group_id,
+               cancelled_at IS NOT NULL AS cancelled
           FROM discipline_records
          WHERE operator_id = ANY(%s) AND (%s::timestamp IS NULL OR occurred_at >= %s::timestamp)
          ORDER BY operator_id, occurred_at, id
@@ -789,7 +1003,8 @@ _RECORD_EDITABLE = frozenset({
     'refusal_witness_ids', 'training_id', 'measure_id', 'measure_title', 'measure_finance',
     'measure_value_kind', 'measure_amount', 'measure_percent', 'measure_state', 'measure_proposed_by',
     'measure_approved_by', 'measure_approved_at', 'manager_comment', 'closed_at', 'closed_by',
-    'cancelled_at', 'cancelled_by', 'cancel_reason', 'explanation_requested_at',
+    'cancelled_at', 'cancelled_by', 'cancel_reason', 'explanation_requested_at', 'auto_closed',
+    'auto_minutes', 'auto_amount',
 })
 
 

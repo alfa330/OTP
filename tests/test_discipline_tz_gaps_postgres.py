@@ -18,7 +18,7 @@ import pytest
 from discipline import queries, service
 from tests.test_discipline_postgres import (  # noqa: F401 — фикстуры db и section_open_for_all
     HEAD_SZOV, NOW, OP_A, OP_B, PORT, SUPER, SV_A, SV_B, SZOV, TODAY, bell_titles, create, ctx_of, db,
-    enriched, measure_id, section_open_for_all, upload)
+    enriched, measure_id, plate_context, section_open_for_all, upload)
 from tests.test_discipline_routes_postgres import PNG, _create, client, h  # noqa: F401 — фикстура client
 
 pytestmark = pytest.mark.skipif(not PORT, reason='needs local PostgreSQL (DISCIPLINE_TEST_PORT)')
@@ -169,7 +169,7 @@ def test_plate_after_early_control_removal_matches_the_saved_record(db):
         _ids, _act, control = _act_and_control(cur)
         service.decide_control(cur, ctx_of(cur, HEAD_SZOV), control['id'], {'decision': 'removed'},
                                now=NOW, today=TODAY)
-        context = service.operator_context(cur, ctx_of(cur, SV_A), OP_A, NOW, TODAY)
+        context = plate_context(cur, SV_A, OP_A)
         # Период уже покрыт актом: не «потребуется акт», а четвёртое — объяснительная.
         assert context['step']['action'] == 'explanation'
         assert context['plate']['tone'] == 'yellow' and 'акт' not in context['plate']['text']

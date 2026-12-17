@@ -44,6 +44,8 @@ REPORTS = OrderedDict([
     ('groups', 'По группам и линиям'),
     ('measures', 'По мерам (удержания)'),
     ('controls', 'Особый контроль'),
+    # ТЗ IC-389, п. 6: штрафы за опоздания из «Учета часов» за месяц.
+    ('fines', 'Штрафы за месяц'),
 ])
 
 
@@ -375,6 +377,29 @@ def report_controls(controls, date_from, date_to):
     return started, summary
 
 
+FINES_COLUMNS = [
+    ('Оператор', 'operator_name', 30), ('Группа', 'group_name', 22), ('Минут опоздания', 'minutes', 16),
+    ('Сумма штрафа, ₸', 'amount', 16),
+]
+
+
+def report_fines(rows, group_id=None):
+    """Штрафы за опоздания за месяц (ТЗ IC-389, п. 6): строка на оператора,
+    сначала самые большие суммы; итог — минуты и сумма. rows — queries.month_fines."""
+    picked = [row for row in rows or () if not group_id or str(row.get('group_id')) == str(group_id)]
+    result = [{
+        'operator_id': row['operator_id'], 'operator_name': row.get('operator_name'),
+        'group_id': row.get('group_id'), 'group_name': row.get('group_name'),
+        'minutes': int(row.get('minutes') or 0), 'amount': round(float(row.get('amount') or 0), 2),
+    } for row in picked]
+    result.sort(key=lambda row: (-row['amount'], -row['minutes'], str(row['operator_name'] or '')))
+    total = {'minutes': sum(row['minutes'] for row in result),
+             'amount': round(sum(row['amount'] for row in result), 2)}
+    groups = sorted({(row.get('group_id'), row.get('group_name') or 'Без группы') for row in rows or ()
+                     if row.get('group_id')}, key=lambda pair: str(pair[1]))
+    return result, total, [{'id': group, 'name': name} for group, name in groups]
+
+
 CONTROLS_COLUMNS = [
     ('Оператор', 'operator_name', 28), ('Группа', 'group_name', 18), ('Основание', 'source_label', 18),
     ('Причина', 'reason', 40), ('Начало', 'start_date', 12), ('Окончание', 'end_date', 12),
@@ -395,6 +420,7 @@ AUDIT_ACTIONS = {
     'update_record': 'Запись изменена',
     'cancel_record': 'Запись отменена',
     'close_record': 'Запись закрыта',
+    'reopen_record': 'Запись открыта снова',
     'manager_comment': 'Комментарий руководителя',
     'upload_explanation': 'Загружена объяснительная',
     'refusal': 'Отказ от объяснения',
@@ -452,6 +478,7 @@ CHANGE_LABELS = {
     'active_ladder': 'Действующая лестница', 'ladder': 'Лестница', 'ladders': 'Лестницы отдела',
     'control_days': 'Контроль после акта, дней', 'explanation_days': 'Срок объяснительной',
     'explanation_addressee': 'Бланк объяснительной: кому',
+    'minutes': 'Минут', 'auto_minutes': 'Минут', 'auto_amount': 'Штраф, ₸',
     'telegram': 'Telegram', 'version': None, 'sha256': None, 'training_id': None, 'file_id': None,
     'type_id': None, 'approved_by': None, 'composed_by': None, 'decision_measure_id': None,
     # Вид удержания и чем выражена мера — повтор названия меры: шум в строке журнала.
@@ -484,7 +511,7 @@ def _human(key, value):
     if key in _VALUE_LABELS and value in _VALUE_LABELS[key]:
         return _VALUE_LABELS[key][value]
     if key == 'ladder' and isinstance(value, list):
-        return ', '.join(catalog.STEP_LABELS.get(step, step).lower() for step in value)
+        return ', '.join((catalog.step_label(step) or str(step)).lower() for step in value)
     if key == 'ladders' and isinstance(value, list):
         return ' · '.join('%s: %s' % (item.get('name'), _human('ladder', item.get('steps') or []))
                           for item in value if isinstance(item, dict))

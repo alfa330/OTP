@@ -35,8 +35,14 @@ def rec(record_id, days_ago, weight=1, cancelled=False, department=1, title='О�
             'cancelled': cancelled, 'department_id': department, 'type_title': title}
 
 
-SAMPLE = catalog.normalize_settings({'ladder': list(catalog.LADDER_SAMPLE)})
-TZ = catalog.normalize_settings({})
+def legacy(settings):
+    """Правила записей до перехода IC-389: счётчик по всем видам вместе. Тесты
+    #254 ниже проверяют их; счёт по типу — в ByTypeCountingTests."""
+    return dict(settings, count_scope=catalog.COUNT_ALL)
+
+
+SAMPLE = legacy(catalog.normalize_settings({'ladder': list(catalog.LADDER_SAMPLE)}))
+TZ = legacy(catalog.normalize_settings({}))
 
 
 class LadderTests(unittest.TestCase):
@@ -142,6 +148,15 @@ class StateTests(unittest.TestCase):
         self.assertEqual(catalog.close_blockers({'needs_explanation': True}, 'training'), ['training'])
         self.assertEqual(catalog.record_state({'needs_explanation': True, 'training_id': 3}, 'training'),
                          'training_done')
+
+    def test_warning_step_needs_nothing_to_close(self):
+        # IC-389: предупреждение проводится сразу — закрыть ничего не мешает (закрывает система).
+        self.assertEqual(catalog.record_state({'needs_explanation': True}, 'warning'), 'recorded')
+        self.assertEqual(catalog.close_blockers({'needs_explanation': True}, 'warning'), [])
+        self.assertEqual(catalog.close_blockers({'needs_explanation': True}, 'warning', under_control=True),
+                         ['measure'])
+        self.assertTrue(catalog.is_warning_only('warning'))
+        self.assertFalse(catalog.is_warning_only('training+warning'))
 
     def test_type_can_switch_explanation_off(self):
         self.assertFalse(catalog.needs_explanation({'needs_explanation': False}, 'explanation'))

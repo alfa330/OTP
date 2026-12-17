@@ -23,7 +23,7 @@ import pytest
 from discipline import queries, service
 from tests.test_discipline_postgres import (  # noqa: F401 — фикстуры db и section_open_for_all
     HEAD_SZOV, NOW, OP_A, OP_B, PORT, SUPER, SV_A, SV_B, SZOV, TODAY, bell_titles, create, ctx_of, db,
-    enriched, measure_id, section_open_for_all, upload)
+    enriched, measure_id, plate_context, section_open_for_all, upload)
 from tests.test_discipline_routes_postgres import _create, client, h  # noqa: F401 — фикстура client
 
 pytestmark = pytest.mark.skipif(not PORT, reason='needs local PostgreSQL (DISCIPLINE_TEST_PORT)')
@@ -131,7 +131,7 @@ def test_control_plate_keeps_the_count_under_it(db):
         remark = measure_id(cur, SZOV, 'Устное замечание')
         for days in (6, 4):
             create(cur, HEAD_SZOV, OP_A, NOW - timedelta(days=days), measure_id=remark)
-        context = service.operator_context(cur, ctx_of(cur, SV_A), OP_A, NOW, TODAY)
+        context = plate_context(cur, SV_A, OP_A)
         plate = context['plate']
         assert plate['tone'] == 'red' and plate['title'].startswith('Оператор на особом контроле до')
         assert context['measure_required'] is True
@@ -252,7 +252,7 @@ def test_pre_act_bell_skips_a_period_already_covered_by_an_act(db):
                                now=NOW, today=TODAY)
         # В окне снова два нарушения, но следующее — в периоде акта: акта не будет.
         create(cur, HEAD_SZOV, OP_A, NOW - timedelta(hours=1))
-        assert service.operator_context(cur, ctx_of(cur, SV_A), OP_A, NOW, TODAY)['step']['action'] != 'act'
+        assert plate_context(cur, SV_A, OP_A)['step']['action'] != 'act'
         assert not any(PRE_ACT in t for t in bell_titles(cur, SV_A))
 
 

@@ -58004,7 +58004,8 @@ def discipline_reminders_job():
     """«Дисциплина» (#254): срок объяснительной (повтор оператору за 4 часа,
     просрочка — СВ и руководителю), 3 дня до конца особого контроля и «примите
     решение» по его окончании. Одно напоминание на срок — повторный прогон
-    ничего не дублирует. Telegram уходит после фиксации транзакции."""
+    ничего не дублирует. Telegram уходит после фиксации транзакции.
+    IC-389: там же сверка записей системы — опоздания и отсутствие на смене."""
     try:
         from discipline import notify as discipline_notify
         from discipline import service as discipline_service
@@ -58014,6 +58015,7 @@ def discipline_reminders_job():
             discipline_service.run_reminders(
                 cursor, now=discipline_service.now_almaty(), today=discipline_service.today_almaty(),
                 base_url=TASK_WEB_APP_BASE_URL, outbox=outbox)
+        _discipline_auto_records(outbox)
         for chat_id, text, markup in outbox.messages:
             try:
                 _send_telegram_text_message(chat_id, text, parse_mode='HTML', reply_markup=markup)
@@ -58021,6 +58023,37 @@ def discipline_reminders_job():
                 logging.warning("Дисциплина: Telegram не принял напоминание для %s", chat_id, exc_info=True)
     except Exception:
         logging.exception("Дисциплина: напоминания не отработали")
+
+
+def _discipline_auto_records(outbox):
+    """«Дисциплина» (IC-389): опоздания, подтверждённые в «Учете часов», и
+    отсутствие на смене по статусам — записи системы (discipline/auto.py). Своя
+    транзакция: сбой сверки не откатывает напоминания."""
+    try:
+        from db.core import SCHEDULE_AUTO_FINE_RATE_PER_MINUTE
+        from discipline import auto as discipline_auto
+        from discipline import notify as discipline_notify
+        from discipline import service as discipline_service
+
+        today = discipline_service.today_almaty()
+
+        def break_keys_for(cursor, operator_ids):
+            # Те же статусы перерыва, что у «Учета часов», — по модели расчёта человека,
+            # одним запросом на всех.
+            models = db._load_operator_calculation_models_tx(cursor, operator_ids, as_of=today)
+            return {int(operator_id): db._status_profile_for_calculation_model(model).get('break') or set()
+                    for operator_id, model in (models or {}).items()}
+
+        local = discipline_notify.Outbox()
+        with db._get_cursor() as cursor:
+            totals = discipline_auto.run(
+                cursor, now=discipline_service.now_almaty(), today=today, break_keys_for=break_keys_for,
+                base_url=TASK_WEB_APP_BASE_URL, outbox=local, fine_rate=SCHEDULE_AUTO_FINE_RATE_PER_MINUTE)
+        outbox.messages.extend(local.messages)
+        if any(totals.values()):
+            logging.info("Дисциплина: записи системы %s", totals)
+    except Exception:
+        logging.exception("Дисциплина: автоматическая фиксация не отработала")
 
 
 async def discipline_reminders_async():

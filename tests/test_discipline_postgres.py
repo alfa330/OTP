@@ -187,6 +187,13 @@ def create(cur, actor, operator, at, *, title='Сон на рабочем мес
     return service.create_record(cur, ctx, payload, [], now=NOW, today=TODAY)
 
 
+def plate_context(cur, actor, operator, at=None, *, title='Сон на рабочем месте', department=SZOV):
+    """Плашка формы с выбранным типом — как её спрашивает форма (IC-389: ступень
+    считается по типу нарушения)."""
+    type_row = queries.get_type(cur, type_id(cur, department, title))
+    return service.operator_context(cur, ctx_of(cur, actor), operator, at or NOW, TODAY, type_row=type_row)
+
+
 def enriched(cur, actor, record_id):
     ctx = ctx_of(cur, actor)
     record = service.load_record(cur, ctx, record_id, TODAY)
@@ -359,7 +366,7 @@ def test_default_ladder_passes_acceptance_2_3_4(db):
         second = create(cur, SV_A, OP_A, NOW - timedelta(days=8))
         assert enriched(cur, SV_A, second)['step_title'] == 'Объясн. №2'
         # Критерий 2: при двух нарушениях — красная плашка «потребуется акт».
-        step = service.operator_context(cur, ctx_of(cur, SV_A), OP_A, NOW, TODAY)
+        step = plate_context(cur, SV_A, OP_A)
         assert step['plate']['tone'] == 'red' and 'потребуется акт' in step['plate']['text']
         third = create(cur, SV_A, OP_A, NOW - timedelta(days=6))
         item = enriched(cur, SV_A, third)
@@ -435,7 +442,7 @@ def test_pre_act_warns_group_supervisor(db):
             create(cur, HEAD_SZOV, OP_A, NOW - timedelta(days=days))
         # Вторая запись — за шаг до акта: СВ группы получает предупреждение (п. 7.3).
         assert any('следующее нарушение — акт' in title for title in bell_titles(cur, SV_A))
-        step = service.operator_context(cur, ctx_of(cur, SV_A), OP_A, NOW, TODAY)
+        step = plate_context(cur, SV_A, OP_A)
         assert step['plate']['tone'] == 'red'
         assert 'потребуется акт' in step['plate']['text']
 
@@ -444,7 +451,7 @@ def test_violation_under_control_requires_measure(db):
     with db.cursor() as cur:
         for days in (12, 10, 8):
             create(cur, SV_A, OP_A, NOW - timedelta(days=days))
-        context = service.operator_context(cur, ctx_of(cur, SV_A), OP_A, NOW, TODAY)
+        context = plate_context(cur, SV_A, OP_A)
         assert context['measure_required'] and context['plate']['title'].startswith('Оператор на особом контроле')
         with pytest.raises(service.DisciplineError) as error:
             create(cur, SV_A, OP_A, NOW - timedelta(hours=2))
@@ -802,7 +809,7 @@ def test_plate_number_matches_journal(db):
         use_sample_ladder(cur)
         for days in (40, 25, 10):
             create(cur, SV_A, OP_A, NOW - timedelta(days=days))
-        preview = service.operator_context(cur, ctx_of(cur, SV_A), OP_A, NOW, TODAY)['step']
+        preview = plate_context(cur, SV_A, OP_A)['step']
         record_id = create(cur, SV_A, OP_A, NOW)
         item = enriched(cur, SV_A, record_id)
         assert (preview['ordinal'], preview['explanation_no']) == (item['ordinal'], item['explanation_no'])
@@ -962,7 +969,10 @@ def test_after_transfer_bell_and_reminders_follow_the_operator(db):
         create(cur, HEAD_SZOV, OP_A, NOW - timedelta(days=10))
         late = create(cur, HEAD_SZOV, OP_A, NOW - timedelta(days=9))
         total, rows = queries.bell(cur, ctx_of(cur, SV_A), 10, TODAY)
-        assert total == 1 and 'следующее нарушение — акт' in rows[0]['title']
+        # IC-389, п. 5: СВ группы — о каждой записи, плюс «следующее — акт».
+        titles = [row['title'] for row in rows]
+        assert total == 3 and any('следующее нарушение — акт' in title for title in titles)
+        assert sum(title.startswith('Оператор Анна — Объясн.') for title in titles) == 2
         cur.execute("UPDATE group_operator_memberships SET end_date = %s WHERE operator_id = %s",
                     (TODAY - timedelta(days=1), OP_A))
         cur.execute("INSERT INTO group_operator_memberships (group_id, operator_id, start_date) VALUES (11, %s, %s)",

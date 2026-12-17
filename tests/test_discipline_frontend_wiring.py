@@ -133,6 +133,18 @@ class MirrorTests(unittest.TestCase):
 
     def test_step_labels(self):
         self.assertEqual(_js_object('STEP_LABELS'), dict(catalog.STEP_LABELS))
+        self.assertEqual(_js_object('STEP_ORDER'), list(catalog.STEP_ORDER))
+        self.assertEqual(_js_object('STEP_PART_LABELS'), dict(catalog.STEP_PART_LABELS))
+
+    def test_step_combinations_match_server(self):
+        # Сочетания мероприятий (владелец, 17.12.2026): код и подписи клиента — те же, что у сервера.
+        for parts in (['warning'], ['training', 'warning'], ['explanation', 'training'], ['act'],
+                      ['explanation', 'act'], ['training', 'act'], ['warning', 'training', 'explanation', 'act']):
+            code = catalog.step_code(parts)
+            self.assertEqual(_js_call('stepCode', parts), code, parts)
+            self.assertEqual(_js_call('stepLabel', code), catalog.step_label(code), code)
+            for number in (None, 2):
+                self.assertEqual(_js_call('stepTitle', code, number), catalog.step_title(code, number), code)
 
     def test_description_minimum(self):
         self.assertEqual(_js_object('DESCRIPTION_MIN'), catalog.DESCRIPTION_MIN_CHARS)

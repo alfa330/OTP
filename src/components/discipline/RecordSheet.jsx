@@ -12,13 +12,13 @@ import {
 } from './disciplineUi';
 import {
     CARD_STATES_BESIDE_STEP, DESCRIPTION_MIN, filesProblem, fmtDate, fmtDateTime, fmtMoney, FILE_LIMITS,
-    localInputValue, momentProblem, ordinalWord, shiftProblem, splitMoment, timecodesProblem, todayIso,
+    hasStepPart, localInputValue, momentProblem, ordinalWord, shiftProblem, splitMoment, timecodesProblem, todayIso,
 } from './disciplineRules';
 import { MomentField, ScheduleShiftLink, ShiftField, TimecodeField } from './TimeFields';
 
 /*
  * Карточка нарушения (ТЗ п. 6.3, 8, 9, 10.4). Всё, что делают с записью после
- * фиксации, — здесь, по порядку жизни записи: объяснительная → тренинг или акт
+ * фиксации, — здесь, по порядку жизни записи: объяснительная → тренинг → акт
  * → мера → закрытие. Каждая секция показывается только тогда, когда она нужна
  * этой записи на её ступени лестницы, — пустые секции были бы шумом.
  *
@@ -1006,7 +1006,11 @@ export const useRecordSheet = ({ recordId, open = true, api, toast, onChanged, o
                     {shown.state === 'cancelled' && internal && (
                         <Line label="Отменена">{fmtDate(shown.cancelled_at)} · {shown.cancelled_by_name}: {shown.cancel_reason}</Line>
                     )}
-                    {shown.state === 'closed' && internal && <Line label="Закрыта">{fmtDate(shown.closed_at)} · {shown.closed_by_name}</Line>}
+                    {shown.state === 'closed' && internal && (
+                        <Line label="Закрыта">
+                            {fmtDate(shown.closed_at)} · {shown.closed_by_name || (shown.auto_closed ? 'автоматически' : '—')}
+                        </Line>
+                    )}
                 </Group>
             </div>
 
@@ -1032,7 +1036,8 @@ export const useRecordSheet = ({ recordId, open = true, api, toast, onChanged, o
                 <ExplanationSection item={shown} api={api} toast={toast} reload={reload} onOpenFile={onOpenFile} />
             )}
 
-            {internal && shown.action === 'training' && <TrainingSection item={shown} api={api} toast={toast} reload={reload} />}
+            {/* Тренинг — отдельное мероприятие ступени или часть сочетания («объяснительная + тренинг»). */}
+            {internal && hasStepPart(shown.action, 'training') && <TrainingSection item={shown} api={api} toast={toast} reload={reload} />}
 
             {internal && <ActSection item={shown} api={api} toast={toast} reload={reload} onOpenFile={onOpenFile}
                                      onOpenRecord={onOpenRecord} measures={measures} />}

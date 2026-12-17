@@ -173,6 +173,7 @@ def build_discipline_blueprint(*, db, require_api_key, build_cors_preflight_resp
             departments = _department_choices(cursor, ctx)
             for department in departments:
                 queries.ensure_department_defaults(cursor, department['id'])
+                service.apply_ic389_warning_step(cursor, department['id'], now=service.now_almaty())
             payload = {
                 'ok': True,
                 'user_id': ctx['user_id'],
@@ -225,13 +226,25 @@ def build_discipline_blueprint(*, db, require_api_key, build_cors_preflight_resp
                 act_index = catalog.act_step(settings.get('ladder'))
                 if not act_index or operator_id in on_control:
                     continue
-                step = catalog.next_step(histories.get(operator_id, []), now, settings, settings_for=settings_for,
-                                         act_triggers=act_triggers, act_members=act_members)
-                if step['action'] == catalog.STEP_ACT:
-                    last = max(items, key=lambda i: i['occurred_at'])
+                history = histories.get(operator_id, [])
+                last = max(items, key=lambda i: i['occurred_at'])
+                last_type, last_at = last.get('type_title'), last['occurred_at']
+                if catalog.by_type(settings):
+                    # Счёт по типу (IC-389): за шаг до акта — по какому-то одному типу;
+                    # «последнее» — последнее нарушение этого типа.
+                    nearest = catalog.next_steps_by_type(history, now, settings, settings_for=settings_for,
+                                                         act_triggers=act_triggers, act_members=act_members)
+                    new_type, step = nearest[0] if nearest else ({}, {'action': None, 'count': 0, 'window': []})
+                    if step.get('window'):
+                        last_type = step['window'][-1].get('type_title') or last_type
+                        last_at = step['window'][-1]['occurred_at']
+                else:
+                    step = catalog.next_step(history, now, settings, settings_for=settings_for,
+                                             act_triggers=act_triggers, act_members=act_members)
+                if catalog.has_act(step['action']):
                     pre_act.append({'operator_id': operator_id, 'operator_name': last.get('operator_name'),
                                     'group_name': last.get('group_name'), 'count': step['count'],
-                                    'last_at': _iso(last['occurred_at']), 'last_type': last.get('type_title')})
+                                    'last_at': _iso(last_at), 'last_type': last_type})
             pre_act.sort(key=lambda r: (-r['count'], r['operator_name'] or ''))
             counters = {
                 'total': len(enriched),
@@ -273,6 +286,11 @@ def build_discipline_blueprint(*, db, require_api_key, build_cors_preflight_resp
         for key in ('operator_id', 'group_id', 'created_by'):
             if args.get(key) and str(args[key]).isdigit():
                 filters[key] = int(args[key])
+        if args.get('created_by') == queries.AUTO_CREATOR:
+            filters['created_by'] = queries.AUTO_CREATOR
+        # «Моя группа» (ТЗ IC-389, п. 5) — тем, у кого есть свои группы СВ.
+        if args.get('my_group') in ('1', 'true') and ctx.get('group_ids'):
+            filters['my_group'] = True
         if args.get('type_title'):
             filters['type_title'] = args['type_title'][:200]
         # Линия (п. 4.2: «группа/линия») — как она записана в записи на момент
@@ -391,7 +409,8 @@ def build_discipline_blueprint(*, db, require_api_key, build_cors_preflight_resp
                     payload['measures'] = [_measure_payload(m) for m in queries.list_measures(
                         cursor, [record['department_id']])]
                 if perms.get('can_edit'):
-                    payload['types'] = [_type_payload(t) for t in queries.list_types(cursor, [record['department_id']])]
+                    payload['types'] = [_type_payload(t) for t in service.fixable_types(
+                        cursor, record['department_id'], keep_type_id=record.get('type_id'))]
                 payload['files'] = [_file_payload(f, ctx, record) for f in file_rows]
                 payload['history'] = [{
                     'id': h['id'], 'actor_name': h['actor_name'], 'action': h['action'],
@@ -466,15 +485,15 @@ def build_discipline_blueprint(*, db, require_api_key, build_cors_preflight_resp
         if not str(operator_id or '').isdigit():
             raise service.DisciplineError('Не выбран сотрудник')
         at = service.parse_moment(request.args.get('at'), now)
-        weight = 1
         with db._get_cursor() as cursor:
+            type_row = None
             if str(request.args.get('type_id') or '').isdigit():
                 type_row = queries.get_type(cursor, int(request.args['type_id']))
-                weight = int((type_row or {}).get('weight') or 1)
-            payload = service.operator_context(cursor, ctx, int(operator_id), at, today, type_weight=weight)
+            payload = service.operator_context(cursor, ctx, int(operator_id), at, today, type_row=type_row)
             department_id = payload['operator']['department_id']
             queries.ensure_department_defaults(cursor, department_id)
-            payload['types'] = [_type_payload(t) for t in queries.list_types(cursor, [department_id])]
+            # Виды, которые фиксирует система (IC-389), вручную не предлагаются.
+            payload['types'] = [_type_payload(t) for t in service.fixable_types(cursor, department_id)]
             payload['measures'] = [_measure_payload(m) for m in queries.list_measures(cursor, [department_id])]
         return jsonify(payload)
 
@@ -805,6 +824,15 @@ def build_discipline_blueprint(*, db, require_api_key, build_cors_preflight_resp
             act_triggers, act_members = service.history_act_sets(cursor, [history])
             step = catalog.next_step(history, now, settings, settings_for=service.SettingsCache(cursor),
                                      act_triggers=act_triggers, act_members=act_members)
+            next_type = None
+            if catalog.by_type(settings):
+                # Счёт по типу (IC-389): «следующее» — того типа, что ближе всего к акту.
+                nearest = catalog.next_steps_by_type(history, now, settings,
+                                                     settings_for=service.SettingsCache(cursor),
+                                                     act_triggers=act_triggers, act_members=act_members)
+                if nearest:
+                    next_type = nearest[0][0].get('type_title')
+                    step = dict(nearest[0][1], count=step['count'])
             control = queries.active_controls(cursor, [operator_id]).get(operator_id)
             if control and not (in_scope or own_card or access.can_manage_department(
                     ctx, control.get('department_id') or control.get('operator_department_id'))):
@@ -855,7 +883,8 @@ def build_discipline_blueprint(*, db, require_api_key, build_cors_preflight_resp
                 'status': profile.get('status'),
             },
             'period': {'count': step['count'], 'kind': settings['period_kind'], 'days': settings['period_days'],
-                       'next_title': catalog.step_title(step['action'], step['explanation_no'])},
+                       'next_title': catalog.step_title(step['action'], step['explanation_no']),
+                       'next_type': next_type},
             'control': {'end_date': _iso(control['end_date']), 'reason': control['reason'],
                         'source_label': catalog.CONTROL_SOURCE_LABELS.get(control['source'])} if control else None,
             'records': _public(items, ctx),
@@ -907,7 +936,7 @@ def build_discipline_blueprint(*, db, require_api_key, build_cors_preflight_resp
 
     def _type_payload(row):
         return {key: row.get(key) for key in ('id', 'department_id', 'title', 'severity', 'needs_explanation',
-                                               'needs_evidence', 'weight', 'is_other', 'is_archived')}
+                                               'needs_evidence', 'weight', 'is_other', 'is_archived', 'auto_source')}
 
     def _measure_payload(row):
         return {key: row.get(key) for key in ('id', 'department_id', 'title', 'needs_approval', 'finance',
@@ -932,8 +961,11 @@ def build_discipline_blueprint(*, db, require_api_key, build_cors_preflight_resp
             measures = queries.list_measures(cursor, [department_id], include_archived=True)
             templates = [f for f in queries.files_for(cursor, department_id=department_id, kind='act_template')
                          if not f.get('superseded_at') and not f.get('invalid_at')]
+            auto_department = service.is_auto_department(cursor, department_id)
         return jsonify({
             'department_id': department_id,
+            # Типы с auto_source здесь заводит система (IC-389) — пометка в списке.
+            'auto_department': auto_department,
             'settings': settings,
             'types': [_type_payload(t) for t in types],
             'measures': [_measure_payload(m) for m in measures],
@@ -942,7 +974,9 @@ def build_discipline_blueprint(*, db, require_api_key, build_cors_preflight_resp
                 'severities': [{'value': k, 'label': v} for k, v in catalog.SEVERITIES],
                 'finance': [{'value': k, 'label': v} for k, v in catalog.FINANCE_KINDS],
                 'value_kinds': [{'value': k, 'label': v} for k, v in catalog.VALUE_KINDS],
-                'steps': [{'value': k, 'label': catalog.STEP_LABELS[k]} for k in catalog.STEP_ACTIONS],
+                # Ступень — сочетание мероприятий (владелец, 17.12.2026); акт — с объяснительной.
+                'steps': [{'value': k, 'label': catalog.STEP_PART_LABELS[k], 'hint': catalog.STEP_PART_HINTS[k]}
+                          for k in catalog.STEP_ORDER],
                 'ladders': {'max': catalog.MAX_LADDERS, 'name_max': catalog.LADDER_NAME_MAX,
                             'max_steps': catalog.MAX_LADDER},
                 'addressee': {'max_lines': catalog.ADDRESSEE_MAX_LINES, 'max_chars': catalog.ADDRESSEE_MAX_CHARS},
@@ -1081,9 +1115,29 @@ def build_discipline_blueprint(*, db, require_api_key, build_cors_preflight_resp
             raise service.DisciplineError('Период отчёта — не больше двух лет')
         return date_from, date_to
 
+    def _report_month(today):
+        """Месяц отчёта «Штрафы за месяц» (?month=ГГГГ-ММ), по умолчанию — текущий."""
+        try:
+            start = datetime.strptime((request.args.get('month') or '')[:7] + '-01', '%Y-%m-%d')
+        except ValueError:
+            start = datetime.combine(today.replace(day=1), datetime.min.time())
+        return start, (start.replace(day=28) + timedelta(days=4)).replace(day=1)
+
     def _report_data(cursor, ctx, kind, today, now):
-        date_from, date_to = _report_period(today)
         department_id = _dept_param(ctx)
+        if kind == 'fines':
+            # ТЗ IC-389, п. 6: штрафы за опоздания из «Учета часов» — месяц и группа.
+            month_start, month_end = _report_month(today)
+            departments = [department_id] if department_id else sorted(access.managed_department_ids(ctx))
+            group_id = request.args.get('group_id')
+            rows, total, groups = report.report_fines(
+                queries.month_fines(cursor, departments, month_start.date(), month_end.date(),
+                                    catalog.FINE_RATE_PER_MINUTE),
+                group_id if str(group_id or '').isdigit() else None)
+            return {'period': (month_start, month_end), 'rows': rows, 'columns': report.FINES_COLUMNS,
+                    'total': total, 'groups': groups, 'month': month_start.strftime('%Y-%m'),
+                    'group_name': next((g['name'] for g in groups if str(g['id']) == str(group_id)), None)}
+        date_from, date_to = _report_period(today)
         result = {'period': (date_from, date_to)}
         items = []
         if kind in ('operators', 'types', 'supervisors', 'groups'):
@@ -1137,13 +1191,24 @@ def build_discipline_blueprint(*, db, require_api_key, build_cors_preflight_resp
         date_from, date_to = data['period']
         title = report.REPORTS.get(kind, kind)
         if request.args.get('format') == 'xlsx':
-            sheets = [(title, data['columns'], data['rows'])]
+            rows = data['rows']
+            if kind == 'fines':
+                # Итог (п. 6) — строкой под таблицей, как в бумажной ведомости.
+                rows = rows + [{'operator_name': 'Итого', 'group_name': '',
+                                'minutes': data['total']['minutes'], 'amount': data['total']['amount']}]
+            sheets = [(title, data['columns'], rows)]
             if data.get('totals'):
                 sheets.append(('Итог по мерам', data['totals_columns'], data['totals']))
             context = [('Собрано', now.strftime('%d.%m.%Y %H:%M')), ('Кто выгрузил', ctx.get('name') or ''),
                        ('Период', '%s — %s' % (date_from.strftime('%d.%m.%Y'),
                                                (date_to - timedelta(days=1)).strftime('%d.%m.%Y'))),
                        ('Строк', len(data['rows']))]
+            if kind == 'fines':
+                context += [('Группа', data.get('group_name') or 'Все группы'),
+                            ('Итого минут опоздания', data['total']['minutes']),
+                            ('Итого штрафов, ₸', data['total']['amount']),
+                            ('Откуда', 'Подтверждённые опоздания из «Учета часов»: штраф дня, %s ₸ за минуту'
+                                       % ('%g' % catalog.FINE_RATE_PER_MINUTE))]
             if data.get('summary'):
                 summary = data['summary']
                 context += [('Поставлено на контроль', summary['started']),
@@ -1161,6 +1226,8 @@ def build_discipline_blueprint(*, db, require_api_key, build_cors_preflight_resp
             'rows': [{k: _iso(v) for k, v in row.items()} for row in data['rows']],
             'totals': data.get('totals'),
             'summary': data.get('summary'),
+            **({'total': data['total'], 'groups': data['groups'], 'month': data['month']}
+               if kind == 'fines' else {}),
         })
 
     @route('/audit', manager=True)

@@ -8,10 +8,48 @@
  * и tests/test_discipline_frontend_wiring.py) сверяет подписи с сервером.
  */
 
-export const STEP_LABELS = {
-    training: 'Тренинг',
+/* Ступень — одно мероприятие или их сочетание (владелец, 17.12.2026: «объяснительная
+   + тренинг, тренинг + предупреждение»). Код — мероприятия через «+» в порядке
+   STEP_ORDER; акт всегда с объяснительной, и в коде её при акте не пишут: «act» —
+   это «объяснительная + акт». Зеркало catalog.step_parts / step_code / step_title. */
+export const STEP_ORDER = ['explanation', 'training', 'warning', 'act'];
+export const STEP_PART_LABELS = {
     explanation: 'Объяснительная',
-    act: 'Объяснительная + акт',
+    training: 'Тренинг',
+    warning: 'Предупреждение',
+    act: 'Акт',
+};
+
+export const stepParts = (action) => {
+    const parts = new Set(String(action || '').trim().toLowerCase().split('+').filter(Boolean));
+    if (parts.has('act')) parts.add('explanation');
+    return parts;
+};
+
+export const stepCode = (parts) => {
+    const set = new Set(parts || []);
+    if (set.has('act')) set.delete('explanation');
+    return STEP_ORDER.filter((part) => set.has(part)).join('+');
+};
+
+const joinStepWords = (words) => (words.length
+    ? [words[0], ...words.slice(1).map((word) => word.toLowerCase())].join(' + ') : '');
+
+/* Полная подпись: «Объяснительная + тренинг», «Тренинг + предупреждение». */
+export const stepLabel = (action) => {
+    const parts = stepParts(action);
+    return joinStepWords(STEP_ORDER.filter((part) => parts.has(part)).map((part) => STEP_PART_LABELS[part]));
+};
+
+export const STEP_LABELS = Object.fromEntries(['warning', 'training', 'explanation', 'act']
+    .map((code) => [code, stepLabel(code)]));
+
+export const hasStepPart = (action, part) => stepParts(action).has(part);
+
+/* Типы, которые заводит система (IC-389): пометка в справочнике отдела. */
+export const AUTO_SOURCE_CHIPS = {
+    late: 'Из «Учета часов»',
+    absence: 'По статусам',
 };
 
 export const STATE_LABELS = {
@@ -66,34 +104,31 @@ export const PLATE_TONES = {
     red: 'bg-rose-50 text-rose-900 ring-1 ring-rose-200/80',
 };
 
-/* Подпись ступени в строке — как на скриншоте заказчика. */
+/* Подпись ступени в строке — как на скриншоте заказчика: «Объясн. №3 + акт»,
+   сочетания — «Объясн. №1 + тренинг», «Тренинг + предупреждение». */
 export const stepTitle = (action, explanationNo) => {
-    if (action === 'training') return 'Тренинг';
-    if (action === 'explanation') return explanationNo ? `Объясн. №${explanationNo}` : 'Объяснительная';
-    if (action === 'act') return explanationNo ? `Объясн. №${explanationNo} + акт` : 'Объяснительная + акт';
-    return '';
+    const parts = stepParts(action);
+    return joinStepWords(STEP_ORDER.filter((part) => parts.has(part)).map((part) => (
+        part === 'explanation' && explanationNo ? `Объясн. №${explanationNo}` : STEP_PART_LABELS[part])));
 };
 
-/* Тон чипа ступени в списке: акт — красный всегда; тренинг — зелёный, когда
-   проведён, и розовый «Провести тренинг», пока нет; объяснительная — янтарная,
-   пока её ждём, нейтральная, когда получена. Отменённая — серая. */
+/* Тон чипа ступени в списке: акт — красный всегда; объяснительная — янтарная,
+   пока её ждём; тренинг — розовый «Провести тренинг», пока не отмечен; сделано —
+   зелёное (предупреждение выносится сразу). Отменённая — серая. Сочетание читается
+   одной подписью: «Объясн. №1 + тренинг». */
 export const stepChip = (item) => {
     if (!item) return null;
     if (item.state === 'cancelled') return { label: 'Отменено', tone: 'slate' };
-    if (item.action === 'act') return { label: item.step_title || stepTitle('act', item.explanation_no), tone: 'red' };
-    if (item.action === 'training') {
-        return item.state === 'training_required'
-            ? { label: 'Провести тренинг', tone: 'rose' }
-            : { label: 'Тренинг', tone: 'green' };
+    const parts = stepParts(item.action);
+    if (!parts.size) return { label: STATE_LABELS[item.state] || '', tone: STATE_TONES[item.state] || 'slate' };
+    const label = item.step_title || stepTitle(item.action, item.explanation_no);
+    if (parts.has('act')) return { label, tone: 'red' };
+    if (parts.has('explanation') && item.state === 'explanation_refused') return { label: 'Отказ от объяснения', tone: 'amber' };
+    if (parts.has('explanation') && item.state === 'explanation_requested') return { label, tone: 'amber' };
+    if (parts.has('training') && item.state === 'training_required') {
+        return { label: parts.size === 1 ? 'Провести тренинг' : label, tone: 'rose' };
     }
-    if (item.action === 'explanation') {
-        if (item.state === 'explanation_refused') return { label: 'Отказ от объяснения', tone: 'amber' };
-        // Ждём — янтарная, получена — зелёная, как у тренинга: одна плашка вместо
-        // «Объясн. №1» рядом с «Объяснительная получена».
-        const waiting = item.state === 'explanation_requested';
-        return { label: item.step_title || stepTitle('explanation', item.explanation_no), tone: waiting ? 'amber' : 'green' };
-    }
-    return { label: STATE_LABELS[item.state] || '', tone: STATE_TONES[item.state] || 'slate' };
+    return { label, tone: 'green' };
 };
 
 export const pluralViolations = (count) => {
@@ -107,30 +142,36 @@ const ORDINALS = ['первое', 'второе', 'третье', 'четвёр�
 export const ordinalWord = (n) => (n >= 1 && n <= ORDINALS.length ? ORDINALS[n - 1] : `${n}-е`);
 
 /* Цвет шапки группы «по сотрудникам» — стадия лестницы, как на скриншоте
-   заказчика: зелёная — пока только тренинг, жёлтая — дошли до объяснительных,
+   заказчика: зелёная — пока только предупреждения, жёлтая — дошли до объяснительных,
    красная — акт. */
 const actStepOf = (items, actStep) => actStep || (items || []).map((item) => Number(item.act_step) || 0).find(Boolean) || null;
 
 export const groupTone = (items) => {
     const live = (items || []).filter((item) => item.state !== 'cancelled');
-    if (live.some((item) => item.action === 'act')) return 'red';
-    if (live.some((item) => item.action === 'explanation')) return 'yellow';
+    if (live.some((item) => hasStepPart(item.action, 'act'))) return 'red';
+    if (live.some((item) => hasStepPart(item.action, 'explanation'))) return 'yellow';
     return 'normal';
 };
+
+/* Записи «одного типа» для счётчика — как на сервере (catalog.type_key). */
+const typeKey = (item) => (item?.type_id != null ? `id:${item.type_id}` : `title:${String(item?.type_title || '').trim().toLowerCase()}`);
 
 export const groupSummary = (items, actStep = null) => {
     const live = (items || []).filter((item) => item.state !== 'cancelled');
     actStep = actStepOf(live, actStep);
     const count = live.length;
     const head = `${count} ${pluralViolations(count)}`;
-    const act = live.find((item) => item.action === 'act');
+    const act = live.find((item) => hasStepPart(item.action, 'act'));
     if (act) return `${head} · ${act.act?.has_file ? 'акт составлен' : 'нужен акт'}`;
-    const training = live.find((item) => item.state === 'training_required');
-    if (training) return `${head} · тренинг не проведён`;
-    const maxWeighted = Math.max(0, ...live.map((item) => Number(item.weighted) || 0));
-    if (actStep && maxWeighted >= actStep - 1) return `${head} · следующее — акт`;
-    const last = live[0];
-    if (last?.explanation_no) return `${head} · следующее — объясн. №${last.explanation_no + 1}`;
+    if (live.some((item) => item.state === 'training_required')) return `${head} · тренинг не проведён`;
+    // Счёт по типу (IC-389): «следующее» — того типа, что ближе всего к акту.
+    const byType = live.some((item) => item.by_type);
+    const nearest = live.reduce((best, item) => ((Number(item.weighted) || 0) > (Number(best?.weighted) || 0) ? item : best), null);
+    const which = byType && nearest ? ` «${nearest.type_title}»` : '';
+    const maxWeighted = Number(nearest?.weighted) || 0;
+    if (actStep && maxWeighted >= actStep - 1) return `${head} · следующее${which} — акт`;
+    const last = byType ? live.find((item) => typeKey(item) === typeKey(nearest)) : live[0];
+    if (last?.explanation_no) return `${head} · следующее${which} — объясн. №${last.explanation_no + 1}`;
     return head;
 };
 
@@ -342,7 +383,7 @@ export const filesProblem = (kind, files, already = 0) => {
 
 /* Статус рядом со ступенью — только тот, что ступень сама не говорит. В
    карточке это лишь «Закрыто»: акт и мера показаны чипом у своей секции, а
-   объяснительная, тренинг и отмена — подписью и цветом ступени. Вторая плашка
+   объяснительная, предупреждение и отмена — подписью и цветом ступени. Вторая плашка
    про то же была бы повтором (правило владельца: шум = брак). В строке журнала
    секций нет — там рядом со ступенью и состояние меры. */
 export const CARD_STATES_BESIDE_STEP = ['closed'];
