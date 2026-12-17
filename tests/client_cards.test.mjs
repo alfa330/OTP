@@ -810,3 +810,280 @@ test('системных выпадашек и полей даты в разде
     assert.doesNotMatch(code, /<datalist\b/, file);
   }
 });
+
+// ─── Запросы между отделами (IC-370) ─────────────────────────────────────────
+
+import * as ic370 from '../src/components/client_cards/cardRules.js';
+
+test('IC-370: срок числом и единицей ↔ минуты; длительность медианы словами', () => {
+  assert.deepEqual(ic370.splitMinutes(120), { value: '2', unit: 'hour' });
+  assert.deepEqual(ic370.splitMinutes(90), { value: '90', unit: 'min' });
+  assert.deepEqual(ic370.splitMinutes(2880), { value: '2', unit: 'day' });
+  assert.deepEqual(ic370.splitMinutes(null), { value: '', unit: 'hour' });
+  assert.equal(ic370.joinMinutes('1,5', 'hour'), 90);
+  assert.equal(ic370.joinMinutes('', 'hour'), null);
+  assert.equal(ic370.joinMinutes('0', 'day'), null);
+  assert.equal(ic370.fmtMinutes(1530), '1 д 1 ч 30 мин');
+  assert.equal(ic370.fmtDuration(null), '—');
+  assert.equal(ic370.fmtDuration(45), '45 с');
+  assert.equal(ic370.fmtDuration(3600), '1 ч');
+});
+
+test('IC-370: срок в строке — просрочка красным, меньше часа — жёлтым, пауза и закрытый — без срока', () => {
+  const now = new Date('2026-12-17T09:30:00Z'); // 14:30 по Алматы
+  assert.deepEqual(ic370.dueInfo({ accept_due_at: '2026-12-17T15:00:00+05:00' }, now),
+    { text: 'Принять до 15:00', tone: 'amber' });
+  assert.deepEqual(ic370.dueInfo({ resolve_due_at: '2026-12-17T18:00:00+05:00' }, now),
+    { text: 'Решить до 18:00', tone: '' });
+  assert.deepEqual(ic370.dueInfo({ overdue: 'resolve', overdue_label: 'Срок решения прошёл',
+    resolve_due_at: '2026-12-17T14:00:00+05:00' }, now), { text: 'Срок решения прошёл · срок 14:00', tone: 'red' });
+  assert.equal(ic370.dueInfo({ paused: true, resolve_due_at: '2026-12-17T18:00:00+05:00' }, now).tone, '');
+  assert.equal(ic370.dueInfo({ closed: true, overdue: 'accept' }, now), null);
+  assert.equal(ic370.dueInfo({}, now), null);
+});
+
+test('IC-370: форма запроса красит то же, что проверит сервер, и подводит к первому полю', () => {
+  const destinations = [
+    { id: 1, title: 'L2', is_active: true, types: [
+      { id: 5, title: 'Возврат', is_active: true, order_required: true, files_required: true,
+        fields: [{ key: 'f1', label: 'Сумма', kind: 'number', required: true },
+                 { key: 'f2', label: 'Способ', kind: 'choice', required: false }] },
+      { id: 6, title: 'Скрытый', is_active: false, fields: [] }] },
+    { id: 2, title: 'Старый', is_active: false, types: [] },
+  ];
+  // Отдел обязателен — только если есть из чего выбирать.
+  assert.deepEqual(ic370.requestFormProblems({ destinations, destinationRequired: true, body: 'Вопрос' }),
+    { destination: 'Выберите отдел, которому адресован запрос' });
+  assert.deepEqual(ic370.requestFormProblems({ destinations: [destinations[1]], destinationRequired: true, body: 'Вопрос' }), {});
+  // У отдела с типами — тип обязателен; скрытый тип не предлагается.
+  assert.deepEqual(Object.keys(ic370.requestFormProblems({ destinations, destinationId: 1, body: 'Вопрос' })), ['type']);
+  assert.deepEqual(ic370.destinationTypes(destinations[0]).map((item) => item.id), [5]);
+  const problems = ic370.requestFormProblems({ destinations, destinationId: 1, typeId: 5, values: { f1: 'много' }, body: 'ok' });
+  assert.deepEqual(Object.keys(problems).sort(), ['body', 'field:f1', 'files', 'order_number']);
+  assert.equal(ic370.firstProblem(problems, ['f1', 'f2']), 'field:f1');
+  assert.deepEqual(ic370.requestFormProblems({ destinations, destinationId: 1, typeId: 5, values: { f1: '1 500,5' },
+    orderNumber: '77', files: [{ name: 'a.png' }], body: 'Проверьте' }), {});
+});
+
+test('IC-370: фильтры исполнителя, типа, города и просрочки уходят серверу; скрытые — счётчиком на кнопке', () => {
+  const filters = { ...ic370.EMPTY_REQUEST_FILTERS, assignee: ic370.ASSIGNEE_ME, typeId: '5', city: 'Алматы', overdue: true };
+  assert.deepEqual(ic370.requestListParams({ stage: ic370.STAGE_OPEN, filters }),
+    { status: 'active', assignee: 'me', type_id: '5', city: 'Алматы', overdue: 1 });
+  assert.equal(ic370.activeFilterCount(filters), 4);
+  // На кнопке «Ещё фильтры» — только то, что под ней (тип и город), не исполнитель и не просрочка.
+  assert.equal(ic370.moreFilterCount(filters), 2);
+  assert.deepEqual(ic370.assigneeOptions([{ id: 7, name: 'Исполнитель Один' }]).map((item) => item.value),
+    ['', 'me', 'none', '7']);
+});
+
+test('IC-370: скрытая стадия отдела — в строке статусов, только пока в ней есть запросы; строка истории', () => {
+  const stages = [{ value: 'new', label: 'Новый' }, { value: 'developers', label: 'Разработчикам', hidden: true }];
+  assert.deepEqual(ic370.stageFilters(stages, { new: 1, developers: 0 }).map((item) => item.value), ['', 'open', 'new']);
+  assert.deepEqual(ic370.stageFilters(stages, { new: 1, developers: 2 }).map((item) => item.value),
+    ['', 'open', 'new', 'developers']);
+  assert.deepEqual(ic370.historyLine({ direction: 'event', event_label: 'передал(а) в другой отдел', note: 'L2 → Финансы' }),
+    { what: 'передал(а) в другой отдел', note: 'L2 → Финансы' });
+  assert.deepEqual(ic370.historyLine({ direction: 'stage', stage_label: 'Решён', note: 'Вернули деньги' }),
+    { what: 'Решён', note: 'Вернули деньги' });
+  assert.equal(ic370.historyLine({ direction: 'in' }), null);
+});
+
+test('IC-370: клиент в строке — с городом; без аккаунта — номер и город', () => {
+  assert.deepEqual(ic370.requestPerson({ phone_text: '+7 701 000-10-00', city: 'Алматы',
+    account: { kind_label: 'Водитель', tez_id: 5, full_name: 'Иванов Иван', city: 'Астана' } }),
+  { title: 'Иванов Иван', sub: 'Водитель · ID 5 · +7 701 000-10-00 · Алматы' });
+  assert.deepEqual(ic370.requestPerson({ phone_text: '+7 701 000-10-00', city: 'Шымкент' }),
+    { title: '+7 701 000-10-00', sub: 'Без аккаунта · Шымкент' });
+});
+
+test('запрос из карточки звонка собирается сразу: отдел по умолчанию и текст из комментария', () => {
+  const destinations = [{ id: 1, title: 'L2', is_active: true }, { id: 2, title: 'Финансы', is_active: true },
+    { id: 3, title: 'Старый', is_active: false }];
+  assert.deepEqual(ic370.composerStart({ destinations, defaultDestinationId: 1, comment: '  Кнопка серая  ' }),
+    { destinationId: 1, typeId: null, text: 'Кнопка серая', routedBy: '' });
+  // Скрытый или удалённый отдел по умолчанию — окно открывается без выбора.
+  assert.deepEqual(ic370.composerStart({ destinations, defaultDestinationId: 3 }),
+    { destinationId: null, typeId: null, text: '', routedBy: '' });
+  // Кнопка не называет отдел по умолчанию (владелец, 17.12.2026: «есть запросы только в л2?»).
+  assert.equal(ic370.composerButtonLabel(destinations, null), 'Создать запрос');
+  assert.equal(ic370.composerButtonLabel(destinations, { destinationId: 2 }), 'Запрос в Финансы');
+  assert.equal(ic370.composerButtonLabel(destinations, { destinationId: 3 }), 'Создать запрос');
+});
+
+/* Дерево причин Тез КЦ, как на проде: отдел и тип уже названы причиной. */
+const ROUTE_TREE = [
+  { id: 1, title: 'Запрос', audience: 'driver', children: [
+    { id: 2, title: 'L2 (ООЗ)', children: [
+      { id: 3, title: 'Финансовые запросы', children: [{ id: 4, title: 'Разморозка баланса' }, { id: 5, title: 'Пополнение баланса' }] },
+      { id: 6, title: 'Админ. панель', children: [{ id: 7, title: 'Смена номера' }] },
+    ] },
+    { id: 8, title: 'Фин. отдел', children: [{ id: 9, title: 'Возврат комиссии' }] },
+    { id: 10, title: 'Супервайзеру' },
+  ] },
+  { id: 11, title: 'Консультация', audience: 'driver', children: [{ id: 12, title: 'Вопрос по заказу' }] },
+];
+const ROUTE_DESTINATIONS = [
+  { id: 21, title: 'L2 (ООЗ)', is_active: true, category_ids: [2], types: [
+    { id: 31, title: 'Финансовые запросы', is_active: true, category_ids: [3] },
+    { id: 32, title: 'Админка', is_active: false, category_ids: [6] },
+  ] },
+  { id: 22, title: 'Фин. отдел', is_active: true, category_ids: [8], types: [
+    { id: 33, title: 'Возврат комиссии', is_active: true, category_ids: [9] },
+  ] },
+  { id: 23, title: 'Супервайзеры', is_active: true, category_ids: [10], types: [] },
+  { id: 24, title: 'Старый', is_active: false, category_ids: [12], types: [] },
+];
+
+test('отдел и тип запроса — по причине карточки: ближайшая к ней привязанная ветка решает', () => {
+  const route = (leaf, main = 1) => ic370.requestRoute([{ category_id: main, subcategory_id: leaf }], ROUTE_TREE, ROUTE_DESTINATIONS);
+  // Подтема ветки типа — и тип, и его отдел.
+  assert.deepEqual(route(4), { destinationId: 21, typeId: 31, categoryId: 3, title: 'Финансовые запросы' });
+  assert.deepEqual(route(9), { destinationId: 22, typeId: 33, categoryId: 9, title: 'Возврат комиссии' });
+  // Тип скрыт — подставляется только отдел (ветка «L2 (ООЗ)» выше).
+  assert.deepEqual(route(7), { destinationId: 21, typeId: null, categoryId: 2, title: 'L2 (ООЗ)' });
+  // Причина без подтем, привязанная к отделу.
+  assert.deepEqual(route(10), { destinationId: 23, typeId: null, categoryId: 10, title: 'Супервайзеру' });
+  // Скрытый отдел не подставляется; причина вне веток — ничего.
+  assert.equal(route(12, 11), null);
+  assert.equal(ic370.requestRoute([], ROUTE_TREE, ROUTE_DESTINATIONS), null);
+  // Несколько причин — по порядку карточки: первая с привязкой решает.
+  assert.equal(ic370.requestRoute([{ category_id: 11, subcategory_id: 12 }, { category_id: 1, subcategory_id: 9 }],
+    ROUTE_TREE, ROUTE_DESTINATIONS).destinationId, 22);
+  // Окно запроса начинает с подставленного, а не с отдела по умолчанию, и говорит, по какой ветке.
+  assert.deepEqual(ic370.composerStart({ destinations: ROUTE_DESTINATIONS, defaultDestinationId: 23, comment: 'x',
+    topics: [{ category_id: 1, subcategory_id: 5 }], categories: ROUTE_TREE }),
+  { destinationId: 21, typeId: 31, text: 'x', routedBy: 'Финансовые запросы' });
+  assert.equal(ic370.composerButtonLabel(ROUTE_DESTINATIONS, route(4)), 'Запрос в L2 (ООЗ)');
+});
+
+test('«Ветки причин» в настройках — все узлы полными путями, коротко — с веткой кто звонит', () => {
+  const tree = [
+    { id: 1, title: 'Запрос', audience: 'driver', children: [{ id: 2, title: 'L2 (ООЗ)' }] },
+    { id: 3, title: 'Запрос (требует решения)', audience: 'client', children: [{ id: 4, title: 'L2 (ООЗ)' }] },
+  ];
+  assert.deepEqual(ic370.reasonLinkOptions(tree), [
+    { value: '1', label: 'Водитель · Запрос', name: 'Запрос · водитель' },
+    { value: '2', label: 'Водитель · Запрос → L2 (ООЗ)', name: 'L2 (ООЗ) · водитель' },
+    { value: '3', label: 'Клиент · Запрос (требует решения)', name: 'Запрос (требует решения) · клиент' },
+    { value: '4', label: 'Клиент · Запрос (требует решения) → L2 (ООЗ)', name: 'L2 (ООЗ) · клиент' },
+  ]);
+  // Одна ветка — без пометки, чья она.
+  assert.deepEqual(ic370.reasonLinkOptions([tree[0]]).map((item) => item.name), ['Запрос', 'L2 (ООЗ)']);
+});
+
+test('«есть новое» — только своё: чужой счётчик автора точку не зажигает (видны все запросы отдела)', () => {
+  assert.equal(ic370.isFreshFor({ fresh: true, unread: 0, created_by: 31 }, 30), true);
+  assert.equal(ic370.isFreshFor({ fresh: false, unread: 2, created_by: 31 }, 30), false);
+  // Старый сервер без fresh: по счётчику, но только у своего.
+  assert.equal(ic370.isFreshFor({ unread: 1, created_by: 30 }, 30), true);
+  assert.equal(ic370.isFreshFor({ unread: 1, created_by: 31 }, 30), false);
+});
+
+
+test('IC-370: фильтр отделов в списке — у человека отдела-получателя только его отделы; один отдел — фильтра нет', () => {
+  const all = [{ id: 1, title: 'L2' }, { id: 2, title: 'Финансы' }, { id: 3, title: 'Регионы' }];
+  const head = ic370.listDestinationFilter(all, { seesAll: true, myQueueIds: [] });
+  assert.deepEqual([head.options.length, head.withNone, head.shown], [3, true, true]);
+  const lead = ic370.listDestinationFilter(all, { seesAll: false, myQueueIds: [1] });
+  assert.deepEqual([lead.options.map((item) => item.title), lead.withNone, lead.shown], [['L2'], false, false]);
+  const twoQueues = ic370.listDestinationFilter(all, { seesAll: false, myQueueIds: ['1', 3] });
+  assert.deepEqual([twoQueues.options.map((item) => item.id), twoQueues.shown], [[1, 3], true]);
+  // Старый сервер без признака — как раньше: все отделы.
+  assert.equal(ic370.listDestinationFilter(all).options.length, 3);
+  assert.equal(ic370.listDestinationFilter([], { seesAll: true }).shown, false);
+});
+
+// ─── 17.12.2026: запрос на каждую причину, таймеры, ссылка, исправление причины, звук ───────
+
+test('окно запроса: по блоку на причину карточки — свои отдел и тип, общий текст', () => {
+  const topics = [{ category_id: 1, subcategory_id: 4 }, { category_id: 1, subcategory_id: 9 }];
+  const blocks = ic370.composerBlocks({ destinations: ROUTE_DESTINATIONS, topics, categories: ROUTE_TREE });
+  assert.deepEqual(blocks.map((item) => [item.key, item.destinationId, item.typeId, item.routedBy]), [
+    ['1:4', 21, 31, 'Финансовые запросы'], ['1:9', 22, 33, 'Возврат комиссии']]);
+  assert.deepEqual(blocks[0].values, {}) ;
+  // Без причин — один блок, как раньше: отдел по умолчанию.
+  assert.deepEqual(ic370.composerBlocks({ destinations: ROUTE_DESTINATIONS, defaultDestinationId: 23 })
+    .map((item) => [item.key, item.destinationId, item.typeId]), [['none', 23, null]]);
+  // Ошибки — с номером блока; текст и файлы — общие.
+  const typed = [{ id: 1, title: 'L2', is_active: true, types: [
+    { id: 7, title: 'Заказ', is_active: true, order_required: true, fields: [{ key: 'f1', label: 'Сумма', required: true }] }] }];
+  const problems = ic370.composerProblems({
+    blocks: [{ destinationId: 1, typeId: 7, values: {}, orderNumber: '' }, { destinationId: 1, typeId: null, values: {}, orderNumber: '' }],
+    destinations: typed, body: '' });
+  assert.deepEqual(Object.keys(problems).sort(), ['0:field:f1', '0:order_number', '1:type', 'body']);
+  assert.deepEqual(ic370.composerProblemOrder(
+    [{ destinationId: 1, typeId: 7 }, { destinationId: 1, typeId: null }], typed, problems),
+  ['0:field:f1', '0:order_number', '1:type', 'body']);
+  assert.equal(ic370.composerButtonLabel(ROUTE_DESTINATIONS, null, 2), 'Создать запросы: 2');
+  assert.deepEqual([1, 2, 5, 11, 21, 22].map(ic370.pluralRequests),
+    ['запрос', 'запроса', 'запросов', 'запросов', 'запрос', 'запроса']);
+  assert.equal(ic370.pluralReasons(3), 'причины');
+});
+
+test('таймеры запроса: ждёт, в работе, до срока и просрочка; у закрытого — за сколько решён', () => {
+  const now = new Date('2026-12-17T10:30:00+05:00');
+  assert.equal(ic370.fmtSpan(40000), '40 с');
+  assert.equal(ic370.fmtSpan(12 * 60000), '12 мин');
+  assert.equal(ic370.fmtSpan((2 * 60 + 5) * 60000), '2 ч 05 мин');
+  assert.equal(ic370.fmtSpan((3 * 24 + 4) * 3600000), '3 д 4 ч');
+  const waiting = { created_at: '2026-12-17T10:18:00+05:00', accept_due_at: '2026-12-17T10:33:00+05:00' };
+  assert.deepEqual(ic370.requestTimers(waiting, now).map((item) => [item.key, item.text, item.tone]),
+    [['wait', '12 мин', ''], ['due', '3 мин', 'amber']]);
+  assert.deepEqual(ic370.timerLine(ic370.requestTimers(waiting, now)), { text: 'Ждёт принятия 12 мин · до срока 3 мин', tone: 'amber' });
+  const late = { created_at: '2026-12-17T08:00:00+05:00', accepted_at: '2026-12-17T08:20:00+05:00',
+    resolve_due_at: '2026-12-17T10:00:00+05:00', overdue: 'resolve' };
+  assert.deepEqual(ic370.timerLine(ic370.requestTimers(late, now)), { text: 'В работе 2 ч 10 мин · просрочен на 30 мин', tone: 'red' });
+  const paused = { ...late, paused: true };
+  assert.equal(ic370.requestTimers(paused, now).find((item) => item.key === 'due').text, 'на паузе');
+  const closed = { closed: true, stage: 'resolved', created_at: '2026-12-17T08:00:00+05:00',
+    accepted_at: '2026-12-17T08:20:00+05:00', resolved_at: '2026-12-17T10:10:00+05:00' };
+  assert.deepEqual(ic370.timerLine(ic370.requestTimers(closed, now)), { text: 'Решён за 2 ч 10 мин', tone: '' });
+  assert.deepEqual(ic370.requestTimers(null), []);
+});
+
+test('ссылка на запрос и причины для исправления — только последний уровень', () => {
+  assert.equal(ic370.requestLink(15, 'https://icorehub.kz/', '/'), 'https://icorehub.kz/?view=client_cards&cc_request=15');
+  assert.equal(ic370.requestLink(15, 'https://site', '/OTP/'), 'https://site/OTP/?view=client_cards&cc_request=15');
+  const tree = [
+    { id: 1, title: 'Запрос', audience: 'driver', children: [
+      { id: 2, title: 'L2', children: [{ id: 3, title: 'Разморозка' }, { id: 4, title: 'Скрыта', is_active: false }] },
+      { id: 5, title: 'Супервайзеру' }] },
+    { id: 6, title: 'Предложение', audience: 'client' },
+  ];
+  assert.deepEqual(ic370.reasonLeafOptions(tree), [
+    { value: '1:3', label: 'Водитель · Запрос → L2 → Разморозка' },
+    { value: '1:5', label: 'Водитель · Запрос → Супервайзеру' },
+    { value: '6:', label: 'Клиент · Предложение' },
+  ]);
+  assert.deepEqual(ic370.topicFromValue('1:3'), { category_id: 1, subcategory_id: 3 });
+  assert.deepEqual(ic370.topicFromValue('6:'), { category_id: 6, subcategory_id: null });
+});
+
+test('звук: только когда «нового» стало больше; первое число после входа — тишина', async () => {
+  const sounds = await import('../src/components/client_cards/requestSounds.js');
+  assert.equal(sounds.shouldChime(null, 3), false);
+  assert.equal(sounds.shouldChime(2, 3), true);
+  assert.equal(sounds.shouldChime(3, 2), false);
+  assert.deepEqual(Object.keys(sounds.MELODIES), ['chime', 'ping', 'double', 'rise', 'soft']);
+  const played = [];
+  let loads = 0;
+  const chime = sounds.createRequestChime({
+    loadSound: async () => { loads += 1; return { enabled: true, name: 'rise' }; },
+    play: (name) => { played.push(name); return true; },
+  });
+  assert.equal(await chime.update(2), false);
+  assert.equal(await chime.update(2), false);
+  assert.equal(await chime.update(3), true);
+  assert.equal(await chime.update(1), false);
+  assert.equal(await chime.update(4), true);
+  assert.deepEqual(played, ['rise', 'rise']);
+  assert.equal(loads, 1);
+  // Выключил звук — тишина; вышел и вошёл другой — снова «первое число».
+  const quiet = sounds.createRequestChime({ loadSound: async () => ({ enabled: false, name: 'chime' }), play: () => true });
+  await quiet.update(1);
+  assert.equal(await quiet.update(5), false);
+  chime.reset();
+  assert.equal(await chime.update(9), false);
+  chime.dispose();
+  quiet.dispose();
+});

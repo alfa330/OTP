@@ -47,6 +47,7 @@ Blueprint собирается фабрикой и получает зависи
     GET    /report, /report/export           отчёт за период и его выгрузка
 """
 
+import json
 import logging
 from datetime import date, datetime, timedelta
 from functools import wraps
@@ -54,7 +55,7 @@ from io import BytesIO
 
 from flask import Blueprint, jsonify, request, send_file
 
-from . import access, queries, report as report_xlsx, rules
+from . import access, exports, queries, report as report_xlsx, rules
 from .service import PENDING_DAYS, CardError
 
 XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
@@ -63,6 +64,8 @@ REPORT_MAX_DAYS = 366
 TITLE_LIMIT = 160
 # Сколько причин можно завести одним вставленным списком.
 BULK_TITLES_LIMIT = 100
+# Сколько сотрудников отдаём выбору людей отдела-получателя: весь штат портала с запасом.
+PEOPLE_LIMIT = 5000
 
 
 def _iso(value):
@@ -83,8 +86,11 @@ def _int(value):
         return None
 
 
-def _bad(message, code, status=400):
-    return jsonify({"error": message, "code": code}), status
+def _bad(message, code, status=400, fields=None):
+    payload = {"error": message, "code": code}
+    if fields:
+        payload['fields'] = fields
+    return jsonify(payload), status
 
 
 def _day(value):
@@ -161,22 +167,42 @@ def public_card(card, now):
     }
 
 
-def public_card_request(item):
+def public_card_request(item, labels=None):
     return {'id': item['id'], 'destination_title': item.get('destination_title'), 'status': item['status'],
             'status_label': rules.REQUEST_STATUS_LABELS.get(item['status'], item['status']),
-            'stage': item.get('stage'), 'stage_label': rules.stage_label(item.get('stage')),
+            'stage': item.get('stage'), 'stage_label': rules.stage_label(item.get('stage'), labels),
             'delivery_status': item.get('delivery_status'), 'created_at': _iso(item.get('created_at')),
-            'last_inbound_at': _iso(item.get('last_inbound_at'))}
+            'last_inbound_at': _iso(item.get('last_inbound_at')),
+            'type_title': item.get('type_title'), 'assignee_name': item.get('assignee_name')}
 
 
-def public_request(item, accounts=None, admin_url=None):
+def _due_view(item, now):
+    """Сроки запроса для экрана (IC-370, п. 7): до какого момента принять и решить, просрочен
+    ли он сейчас и на паузе ли срок решения. Срок решения на паузе показываем сдвинутым на
+    уже прошедшую паузу — так он и наступит, если пауза кончится сейчас."""
+    resolve_due = item.get('resolve_due_at')
+    if item.get('paused_at'):
+        resolve_due = rules.resume_due(resolve_due, item['paused_at'], now)
+    overdue = rules.request_overdue(item, now)
+    return {
+        'accept_due_at': _iso(item.get('accept_due_at')) if not item.get('accepted_at') else None,
+        'resolve_due_at': _iso(resolve_due),
+        'paused': bool(item.get('paused_at')),
+        'overdue': overdue,
+        'overdue_label': rules.OVERDUE_LABELS.get(overdue) if overdue else None,
+    }
+
+
+def public_request(item, accounts=None, admin_url=None, labels=None, viewer_id=None, now=None):
     account = (accounts or {}).get(item.get('account_id'))
+    now = now or rules.now_almaty()
+    own = viewer_id is not None and item.get('created_by') is not None and int(item['created_by']) == int(viewer_id)
     return {
         'id': item['id'], 'department_id': item['department_id'], 'card_id': item.get('card_id'),
         'destination_id': item.get('destination_id'), 'destination_title': item.get('destination_title'),
         'body': item.get('body') or '', 'status': item['status'],
         'status_label': rules.REQUEST_STATUS_LABELS.get(item['status'], item['status']),
-        'stage': item.get('stage'), 'stage_label': rules.stage_label(item.get('stage')),
+        'stage': item.get('stage'), 'stage_label': rules.stage_label(item.get('stage'), labels),
         'closed': item.get('stage') in rules.REQUEST_STAGES_CLOSED,
         'stage_changed_at': _iso(item.get('stage_changed_at')),
         'stage_changed_by_name': item.get('stage_changed_by_name'),
@@ -195,10 +221,26 @@ def public_request(item, accounts=None, admin_url=None):
         'last_inbound_at': _iso(item.get('last_inbound_at')),
         'resolved_at': _iso(item.get('resolved_at')), 'resolved_by_name': item.get('resolved_by_name'),
         'created_at': _iso(item.get('created_at')),
+        # IC-370: тип и его поля, заказ, город, ответственный, сроки, итог, возвраты.
+        'type_id': item.get('type_id'), 'type_title': item.get('type_title'),
+        'fields': [{'label': field.get('label'), 'value': field.get('value'), 'kind': field.get('kind')}
+                   for field in item.get('fields') or [] if field.get('value')],
+        'order_number': item.get('order_number'), 'city': item.get('city'),
+        'assignee_id': item.get('assignee_id'), 'assignee_name': item.get('assignee_name'),
+        'assigned_at': _iso(item.get('assigned_at')), 'accepted_at': _iso(item.get('accepted_at')),
+        'resolution': item.get('resolution'), 'reopen_count': int(item.get('reopen_count') or 0),
+        # Своя причина запроса (17.12.2026) — по ней исправление категории и отчёты.
+        'topic_category_id': item.get('topic_category_id'), 'topic_subcategory_id': item.get('topic_subcategory_id'),
+        # Присоединившиеся (17.12.2026): сколько их и среди них ли смотрящий.
+        'participants_count': len(item.get('participant_ids') or ()),
+        'joined': viewer_id is not None and int(viewer_id) in {int(x) for x in item.get('participant_ids') or ()},
+        # «Есть новое» для смотрящего: автору — ответ или статус, получателю — его уведомление.
+        'fresh': bool((own and int(item.get('author_unread_count') or 0) > 0) or item.get('notice')),
+        **_due_view(item, now),
     }
 
 
-def public_message(item, delivered=True):
+def public_message(item, delivered=True, labels=None):
     """delivered — запрос ходит через Telegram-группу (иначе «не дошло до группы» не бывает)."""
     return {
         'id': item['id'], 'direction': item['direction'], 'body': item.get('body') or '',
@@ -212,17 +254,38 @@ def public_message(item, delivered=True):
         # У запроса без группы в Telegram не уходит ничего — там «недосланных» нет.
         'pending': bool(item['direction'] == 'out' and item.get('file_ref') and not item.get('tg_message_id')
                         and delivered),
-        # Строка переноса по доске: body — код стадии, подпись — словами доски.
-        'stage_label': (rules.stage_label(item.get('body')) if item['direction'] == rules.MESSAGE_STAGE
+        # Строка переноса по доске: body — код стадии, подпись — словами отдела или доски.
+        'stage_label': (rules.stage_label(item.get('body'), labels) if item['direction'] == rules.MESSAGE_STAGE
                         else None),
+        # Строка истории (IC-370): что сделали — словами; note — итог, кому назначен, куда передан.
+        'event_label': (rules.EVENT_LABELS.get(item.get('body'), '') if item['direction'] == rules.MESSAGE_EVENT
+                        else None),
+        'note': item.get('note'),
         'created_at': _iso(item.get('created_at')),
     }
 
 
-def public_destination(item, *, manage):
+def public_type(item):
+    return {'id': item['id'], 'destination_id': item['destination_id'], 'title': item['title'],
+            'fields': item.get('fields') or [], 'order_required': bool(item.get('order_required')),
+            'files_required': bool(item.get('files_required')), 'accept_min': item.get('accept_min'),
+            'resolve_min': item.get('resolve_min'), 'is_active': bool(item.get('is_active')),
+            # Ветки причин: окно запроса подставляет тип по причине карточки.
+            'category_ids': list(item.get('category_ids') or [])}
+
+
+def public_destination(item, *, manage, members=None, types=None):
+    """Отдел-получатель для экрана. types — его типы запросов (нужны оператору для формы);
+    members — люди отдела (только тем, кто настраивает: состав — не дело оператора)."""
     result = {'id': item['id'], 'title': item['title'], 'is_active': bool(item['is_active']),
-              'is_ready': bool(item['is_ready']), 'chat_title': item.get('chat_title')}
+              'is_ready': bool(item['is_ready']), 'chat_title': item.get('chat_title'),
+              'accept_min': item.get('accept_min'), 'resolve_min': item.get('resolve_min'),
+              'pause_on_info': bool(item.get('pause_on_info')),
+              # Ветки причин: окно запроса подставляет отдел по причине карточки.
+              'category_ids': list(item.get('category_ids') or []),
+              'types': [public_type(row) for row in types or [] if row['destination_id'] == item['id']]}
     if manage:
+        result['members'] = list((members or {}).get(item['id'], []))
         # chat_id — служебный идентификатор чужого чата: только тем, кто настраивает адресатов.
         result['chat_id'] = item.get('chat_id')
         # Кого бот отмечает в группе при каждом запросе — ники без «@».
@@ -239,6 +302,10 @@ def public_settings(settings):
         'alerts': settings['alerts'], 'alert_head': bool(settings['alert_head']),
         'alert_chat_id': settings.get('alert_chat_id'), 'alert_chat_title': settings.get('alert_chat_title'),
         'updated_by_name': settings.get('updated_by_name'), 'updated_at': _iso(settings.get('updated_at')),
+        'destination_required': bool(settings.get('destination_required')),
+        'default_destination_id': settings.get('default_destination_id'),
+        'see_all_roles': settings.get('see_all_roles') or [],
+        'stage_labels': settings.get('stage_labels') or {}, 'stages_hidden': settings.get('stages_hidden') or [],
     }
 
 
@@ -247,6 +314,10 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
     """qr_locked(user_id) — закрыта ли сессия запроса замком QR (bot_schedule2). Без него
     замка нет: так раздел собирают тесты."""
     bp = Blueprint('client_cards', __name__, url_prefix='/api/client_cards')
+    # Имя бота портала для ссылки «Открыть бота» — с памятью, тот же помощник, что у «Воронки найма».
+    from hiring.routes import BotName, bot_username_from_env
+
+    bot_name = BotName(bot_username_from_env)
 
     def cards_route(rule, methods=('GET',)):
         all_methods = tuple(methods) + ('OPTIONS',)
@@ -273,7 +344,7 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
                                     'SENSITIVE_ACCESS_REQUIRED', 403)
                     return handler(*args, ctx=ctx, **kwargs)
                 except CardError as exc:
-                    return _bad(exc.message, exc.code, exc.status)
+                    return _bad(exc.message, exc.code, exc.status, exc.fields)
                 except Exception as exc:  # noqa: BLE001
                     logging.exception('client_cards: ошибка в %s', rule)
                     return jsonify({"error": "Внутренняя ошибка раздела «Запросы КЦ»",
@@ -341,6 +412,10 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
         """Отдел, настройки которого человек правит: руководитель и выданные поимённо."""
         return _named_or_only(access.settings_department_ids(ctx), raw, 'Настройки раздела вам не открыты')
 
+    def _categories_department(ctx, raw):
+        """Отдел, причины которого человек правит: кто правит настройки, и ООЗ поимённо."""
+        return _named_or_only(access.category_department_ids(ctx), raw, 'Причины обращений вам не открыты')
+
     def _section_department(ctx, raw):
         """Отдел, данные которого человек смотрит: названный или первый из открытых."""
         ids = access.section_department_ids(ctx)
@@ -359,10 +434,19 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
         department_id = _section_department(ctx, request.args.get('department_id'))
         manage = access.can_manage(ctx, department_id)
         # Вкладка «Настройки» — руководителю и тем, кому её выдали поимённо: им нужны полные
-        # настройки, скрытые причины и адресаты, группы, чаты и журнал алертов.
+        # настройки, скрытые причины, адресаты и их люди, группы, чаты и журнал алертов.
         edit_settings = access.can_edit_settings(ctx, department_id)
+        # Причины обращений правят и ООЗ (17.12.2026): им — скрытые причины и предел глубины дерева.
+        edit_categories = access.can_edit_categories(ctx, department_id)
+        my_queues = [queue_id for queue_id in access.queue_ids(ctx)
+                     if int(ctx['queues'][queue_id]['department_id']) == int(department_id)]
         with db._get_cursor() as cursor:
             settings = queries.get_settings(cursor, department_id)
+            destinations = queries.destinations(cursor, department_id,
+                                                include_inactive=edit_settings or bool(my_queues))
+            destination_ids = [item['id'] for item in destinations]
+            types = queries.request_types(cursor, destination_ids, include_inactive=edit_settings)
+            members = queries.destination_members(cursor, destination_ids) if edit_settings else {}
             payload = {
                 'capabilities': access.capabilities(ctx),
                 'departments': queries.departments(cursor, access.section_department_ids(ctx)),
@@ -371,20 +455,35 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
                 # «Отчёт» — руководителю; «Настройки» — по can_settings.
                 'can_manage': manage,
                 'can_settings': edit_settings,
-                # Доска «Запросы»: переносить карточки — тем, кто её ведёт; вкладка «Обращения» —
+                'can_categories': edit_categories,
+                # Меняют статус любого запроса те, кто ведёт все запросы отдела; вкладка «Обращения» —
                 # руководителю и оператору с карточкой (ведущему доску своих обращений нет).
                 'can_move': access.works_board(ctx, department_id),
+                # Видит чужие запросы (колонки «Автор», фильтры по людям): ведущие все запросы, операторы
+                # линии (видят все запросы отдела) и люди отделов-получателей (IC-370).
+                'staff': access.sees_department_requests(ctx, department_id) or bool(my_queues),
+                # Видит все запросы отдела, а не только своих отделов-получателей: от этого — отделы
+                # в фильтре списка (человеку L2 «Финансы» в фильтре — шум, их запросов ему не видно).
+                'sees_all_requests': access.sees_department_requests(ctx, department_id),
+                'my_queue_ids': my_queues,
+                'can_analytics': access.can_see_analytics(ctx, department_id),
+                # Выгрузка запросов списком (17.12.2026, для главы ООЗ): кто ведёт все запросы отдела
+                # или руководит отделом-получателем — так же решает сервер (service.export_requests).
+                'can_export': bool(access.works_board(ctx, department_id) or access.lead_queue_ids(ctx)),
                 'can_journal': access.has_journal(ctx, department_id),
-                'request_stages': rules.request_stages(),
-                'settings': (public_settings(settings) if edit_settings
-                             else {'enabled': bool(settings['enabled'])}),
-                'categories': queries.categories(cursor, department_id, include_inactive=edit_settings),
-                'destinations': [public_destination(item, manage=edit_settings) for item in
-                                 queries.destinations(cursor, department_id, include_inactive=edit_settings)],
-                'unread_requests': queries.unread_total(cursor, ctx['user_id']),
+                'request_stages': rules.request_stages(settings['stage_labels'], settings['stages_hidden']),
+                'settings': public_settings(settings) if edit_settings else {
+                    'enabled': bool(settings['enabled']), 'destination_required': settings['destination_required']},
+                'categories': queries.categories(cursor, department_id, include_inactive=edit_categories),
+                'destinations': [public_destination(item, manage=edit_settings, members=members, types=types)
+                                 for item in destinations],
+                'unread_requests': (queries.unread_total(cursor, ctx['user_id'])
+                                    + queries.notices_total(cursor, ctx['user_id'])),
                 'tez': {'source': service.tez_source(), 'admin_url': service.admin_url()},
                 'server_time': _iso(rules.now_almaty()),
             }
+            if edit_categories and not edit_settings:
+                payload['limits'] = {'category_depth': rules.CATEGORY_MAX_DEPTH}
             if edit_settings:
                 payload['groups'] = queries.department_groups(cursor, department_id)
                 payload['chats'] = queries.bot_chats(cursor)
@@ -392,7 +491,14 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
                 payload['alerts_log'] = [dict(item, sent_at=_iso(item['sent_at']))
                                          for item in queries.alerts_log(cursor, department_id)]
                 payload['limits'] = {'wrapup_max_sec': rules.WRAPUP_MAX_SEC,
-                                     'category_depth': rules.CATEGORY_MAX_DEPTH}
+                                     'category_depth': rules.CATEGORY_MAX_DEPTH,
+                                     'sla_max_min': rules.SLA_MAX_MIN, 'type_fields': rules.TYPE_FIELDS_LIMIT,
+                                     'field_options': rules.FIELD_OPTIONS_LIMIT}
+                payload['stage_defaults'] = [{'value': stage, 'label': rules.REQUEST_STAGE_LABELS[stage],
+                                              'hideable': stage in rules.STAGES_HIDEABLE}
+                                             for stage in rules.REQUEST_STAGES]
+                payload['field_kinds'] = [{'value': kind, 'label': rules.FIELD_KIND_LABELS[kind]}
+                                          for kind in rules.FIELD_KINDS]
             if access.is_global_admin(ctx):
                 payload['all_departments'] = queries.all_departments(cursor)
         return jsonify(payload)
@@ -412,7 +518,8 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
             settings = queries.get_settings(cursor, department_id)
             categories = queries.categories(cursor, department_id)
             destinations = queries.destinations(cursor, department_id)
-            unread = queries.unread_total(cursor, ctx['user_id'])
+            types = queries.request_types(cursor, [item['id'] for item in destinations])
+            unread = queries.unread_total(cursor, ctx['user_id']) + queries.notices_total(cursor, ctx['user_id'])
             records_on = service.has_records(queries.department_code(cursor, department_id))
         pending = []
         for card in cards:
@@ -425,20 +532,27 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
             'enabled': True,
             'wrapup_sec': settings['wrapup_sec'],
             'categories': categories,
-            'destinations': [public_destination(item, manage=False) for item in destinations],
+            'destinations': [public_destination(item, manage=False, types=types) for item in destinations],
+            # Отдел-получатель обязателен (IC-370, п. 1) — так решил руководитель в настройках.
+            'destination_required': bool(settings['destination_required']),
+            # Отдел, уже выбранный в окне запроса: «запросы в L2 сразу составлялись там же».
+            'default_destination_id': (settings['default_destination_id']
+                                       if any(item['id'] == settings['default_destination_id'] for item in destinations)
+                                       else None),
             'pending': pending,
             # Подключены ли отделу записи разговоров: карточка тогда предлагает прослушать звонок.
             'records': records_on,
             # За сколько дней показаны черновики — экран говорит это оператору.
             'pending_days': PENDING_DAYS,
             'unread_requests': unread,
-            'request_stages': rules.request_stages(),
+            'request_stages': rules.request_stages(settings['stage_labels'], settings['stages_hidden']),
             'user': {'id': ctx['user_id'], 'name': ctx['name']},
             'tez': {'source': service.tez_source(), 'admin_url': admin_url},
             'link_example': rules.LINK_EXAMPLE,
             'limits': {'topics': rules.TOPICS_LIMIT, 'comment': rules.COMMENT_LIMIT,
                        'request_body': rules.REQUEST_BODY_LIMIT, 'request_files': rules.REQUEST_FILES_LIMIT,
-                       'request_file_bytes': rules.REQUEST_FILE_MAX_BYTES},
+                       'request_file_bytes': rules.REQUEST_FILE_MAX_BYTES,
+                       'order_number': rules.ORDER_NUMBER_LIMIT, 'field_value': rules.FIELD_VALUE_LIMIT},
         })
 
     @cards_route('/phone/calls', methods=('POST',))
@@ -494,6 +608,15 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
             'can_edit': detail['can_edit'], 'can_listen': detail['can_listen'],
         })
 
+    @cards_route('/cards/<int:card_id>/open_requests')
+    def client_cards_card_open_requests(card_id, ctx):
+        """Открытые запросы по человеку из карточки (IC-370, п. 10) — для окна «Запрос в другой отдел»."""
+        rows, names, labels = service.open_requests_for_card(ctx, card_id)
+        admin_url = service.admin_url()
+        now = rules.now_almaty()
+        return jsonify({'items': [public_request(row, names, admin_url, labels=labels.get(row['department_id']),
+                                                 viewer_id=ctx['user_id'], now=now) for row in rows]})
+
     @cards_route('/cards/<int:card_id>/record')
     def client_cards_card_record(card_id, ctx):
         """Запись разговора карточки: ссылка для проигрывателя."""
@@ -522,15 +645,36 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
             items.append(item)
         return jsonify({'items': items, 'has_more': has_more})
 
+    def _assignee_filter(raw):
+        if raw in ('me', rules.ASSIGNEE_NONE):
+            return raw
+        return _int(raw)
+
     # ─── Запросы в другие отделы ─────────────────────────────────────────────
 
     @cards_route('/requests', methods=('GET', 'POST'))
     def client_cards_requests(ctx):
         if request.method == 'POST':
             form = request.form if (request.files or request.form) else _json()
+            # Поля типа приходят объектом {ключ: значение}; в multipart — строкой JSON.
+            values = form.get('fields')
+            if isinstance(values, str):
+                try:
+                    values = json.loads(values or '{}')
+                except ValueError:
+                    values = {}
+            # Причина карточки, о которой этот запрос (17.12.2026: запрос на каждую причину).
+            topic = form.get('topic')
+            if isinstance(topic, str):
+                try:
+                    topic = json.loads(topic or 'null')
+                except ValueError:
+                    topic = None
             detail, error = service.create_request(
                 ctx, card_id=_int(form.get('card_id')), destination_id=_int(form.get('destination_id')),
-                body=form.get('body'), uploads=_uploads())
+                body=form.get('body'), uploads=_uploads(), type_id=_int(form.get('type_id')),
+                field_values=values if isinstance(values, dict) else {}, order_number=form.get('order_number'),
+                topic=topic if isinstance(topic, dict) else None)
             return jsonify(_request_detail(detail, error)), 201
         sort = request.args.get('sort')
         sort = sort if sort in rules.REQUEST_SORTS else rules.REQUEST_SORT_UPDATED
@@ -542,14 +686,25 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
             summary=request.args.get('counts') in ('1', 'true'))
         admin_url = service.admin_url()
         with db._get_cursor() as cursor:
-            unread = queries.unread_total(cursor, ctx['user_id'])
-        payload = {'items': [public_request(row, page['names'], admin_url) for row in page['rows']],
-                   'has_more': page['has_more'], 'unread_requests': unread}
+            unread = queries.unread_total(cursor, ctx['user_id']) + queries.notices_total(cursor, ctx['user_id'])
+        now = rules.now_almaty()
+        items = []
+        for row in page['rows']:
+            item = public_request(row, page['names'], admin_url, labels=page['labels'].get(row['department_id']),
+                                  viewer_id=ctx['user_id'], now=now)
+            # Что можно сделать прямо из строки (IC-370): «Принять» и меню статуса — по правам на этот запрос.
+            item['can_take'] = access.can_take(ctx, row)
+            item['can_move'] = access.can_move_request(ctx, row)
+            items.append(item)
+        payload = {'items': items, 'has_more': page['has_more'], 'unread_requests': unread}
         if 'counts' in page:
             # По сводке экран узнаёт сервер со списком строками: старый сервер её не присылает,
             # и экран тогда не показывает фильтров, которых тот не понимает.
             payload['counts'] = page['counts']
             payload['authors'] = page['authors']
+            # IC-370: варианты фильтров «Исполнитель» и «Город».
+            payload['assignees'] = page['assignees']
+            payload['cities'] = page['cities']
         return jsonify(payload)
 
     def _list_cursor(sort):
@@ -580,6 +735,11 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
             'destination': (rules.DESTINATION_NONE if destination == rules.DESTINATION_NONE
                             else _int(destination)),
             'category_id': _int(request.args.get('category_id')),
+            # IC-370, п. 8: тип, исполнитель («me» — мои, «none» — не приняты), город, просрочка.
+            'type_id': _int(request.args.get('type_id')),
+            'assignee': _assignee_filter(request.args.get('assignee')),
+            'city': (request.args.get('city') or '').strip()[:120] or None,
+            'overdue': request.args.get('overdue') in ('1', 'true'),
         }
 
     def _request_detail(detail, delivery_error=None):
@@ -587,11 +747,29 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
         account = detail.get('account')
         names = {account['id']: account} if account else {}
         delivered = detail['request'].get('delivery_status') != rules.DELIVERY_NONE
+        labels = detail.get('labels') or {}
         return {
-            'request': public_request(detail['request'], names, admin_url),
-            'messages': [public_message(item, delivered) for item in detail['messages']],
+            'request': public_request(detail['request'], names, admin_url, labels=labels,
+                                      viewer_id=None, now=rules.now_almaty()),
+            'messages': [public_message(item, delivered, labels) for item in detail['messages']],
             'can_act': bool(detail['can_act']),
             'can_move': bool(detail.get('can_move')),
+            # IC-370: принять в работу, назначить, передать, вернуть в работу — и из кого выбирать.
+            'can_take': bool(detail.get('can_take')),
+            'can_assign': bool(detail.get('can_assign')),
+            'can_transfer': bool(detail.get('can_transfer')),
+            'can_reopen': bool(detail.get('can_reopen')),
+            # 17.12.2026: присоединиться к запросу, его участники; исправить причину.
+            'can_join': bool(detail.get('can_join')), 'joined': bool(detail.get('joined')),
+            'participants': [{'user_id': item['user_id'], 'name': item['name']}
+                             for item in detail.get('participants') or []],
+            'can_correct_topic': bool(detail.get('can_correct_topic')),
+            'members': [{'user_id': item['user_id'], 'name': item['name'], 'role': item['role']}
+                        for item in detail.get('members') or []],
+            'targets': [{'id': item['id'], 'title': item['title']} for item in detail.get('targets') or []],
+            'stages': rules.request_stages(labels, detail.get('hidden') or ()),
+            # Запрос ушёл туда, где смотрящему его больше не видно (передал в чужой отдел).
+            'left': bool(detail.get('left')),
             'delivery_error': delivery_error,
         }
 
@@ -608,7 +786,65 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
 
     @cards_route('/requests/<int:request_id>/stage', methods=('POST',))
     def client_cards_request_stage(request_id, ctx):
-        return jsonify(_request_detail(service.set_request_stage(ctx, request_id, _json().get('stage'))))
+        data = _json()
+        return jsonify(_request_detail(service.set_request_stage(ctx, request_id, data.get('stage'),
+                                                                 resolution=data.get('resolution'))))
+
+    @cards_route('/requests/<int:request_id>/join', methods=('POST', 'DELETE'))
+    def client_cards_request_join(request_id, ctx):
+        """Присоединиться к запросу (POST) или перестать следить (DELETE)."""
+        if request.method == 'DELETE':
+            return jsonify(_request_detail(service.leave_request(ctx, request_id)))
+        return jsonify(_request_detail(service.join_request(ctx, request_id)))
+
+    @cards_route('/requests/<int:request_id>/topic', methods=('POST',))
+    def client_cards_request_topic(request_id, ctx):
+        """Исправить причину (категорию) запроса — ООЗ и те, кто запрос ведёт."""
+        data = _json()
+        return jsonify(_request_detail(service.correct_topic(
+            ctx, request_id, category_id=_int(data.get('category_id')),
+            subcategory_id=_int(data.get('subcategory_id')))))
+
+    @cards_route('/requests/export')
+    def client_cards_requests_export(ctx):
+        """Запросы списком в xlsx — с фильтрами экрана (для главы ООЗ)."""
+        department_id = _section_department(ctx, request.args.get('department_id'))
+        sort = request.args.get('sort')
+        rows, names, labels = service.export_requests(
+            ctx, department_id, search=request.args.get('q'), stage=request.args.get('stage') or None,
+            status=request.args.get('status') or None, filters=_list_filters(),
+            sort=sort if sort in rules.REQUEST_SORTS else rules.REQUEST_SORT_CREATED)
+        with db._get_cursor() as cursor:
+            found = queries.departments(cursor, [department_id])
+        name = found[0]['name'] if found else ''
+        stream = exports.build_requests_workbook(rows, names, labels, department_name=name,
+                                                 generated_by=ctx['name'], generated_at=rules.now_almaty())
+        logging.info('client_cards: выгрузка запросов (%d) — %s', len(rows), ctx.get('name'))
+        return send_file(stream, mimetype=XLSX_MIME, as_attachment=True,
+                         download_name=exports.export_filename('Запросы', name))
+
+    @cards_route('/requests/<int:request_id>/take', methods=('POST',))
+    def client_cards_request_take(request_id, ctx):
+        """«Принять в работу» (IC-370, п. 4)."""
+        return jsonify(_request_detail(service.take_request(ctx, request_id)))
+
+    @cards_route('/requests/<int:request_id>/assign', methods=('POST',))
+    def client_cards_request_assign(request_id, ctx):
+        """Назначить ответственного или передать коллеге (IC-370, п. 4)."""
+        return jsonify(_request_detail(service.assign_request(ctx, request_id, _json().get('user_id'))))
+
+    @cards_route('/requests/<int:request_id>/transfer', methods=('POST',))
+    def client_cards_request_transfer(request_id, ctx):
+        """Передать в другой отдел (IC-370, п. 4)."""
+        data = _json()
+        detail, error = service.transfer_request(ctx, request_id, _int(data.get('destination_id')),
+                                                 note=data.get('note'))
+        return jsonify(_request_detail(detail, error))
+
+    @cards_route('/requests/<int:request_id>/reopen', methods=('POST',))
+    def client_cards_request_reopen(request_id, ctx):
+        """Вернуть закрытый запрос в работу — автору (IC-370, п. 5)."""
+        return jsonify(_request_detail(service.reopen_request(ctx, request_id, note=_json().get('note'))))
 
     @cards_route('/requests/<int:request_id>/retry', methods=('POST',))
     def client_cards_request_retry(request_id, ctx):
@@ -642,8 +878,25 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
             fields['alerts'] = rules.normalize_alerts(data.get('alerts'))
         if 'alert_head' in data:
             fields['alert_head'] = bool(data.get('alert_head'))
+        # IC-370: отдел-получатель обязателен, кто видит все запросы, свои названия статусов.
+        if 'destination_required' in data:
+            fields['destination_required'] = bool(data.get('destination_required'))
+        if 'see_all_roles' in data:
+            fields['see_all_roles'] = rules.normalize_see_all(data.get('see_all_roles'))
+        if 'stage_labels' in data:
+            fields['stage_labels'] = rules.normalize_stage_labels(data.get('stage_labels'))
+        if 'stages_hidden' in data:
+            fields['stages_hidden'] = rules.normalize_hidden_stages(data.get('stages_hidden'))
         now = rules.now_almaty()
         with db._get_cursor() as cursor:
+            if 'default_destination_id' in data:
+                # Отдел по умолчанию — только свой и не скрытый; пусто — окно запроса открывается без выбора.
+                default_id = _int(data.get('default_destination_id'))
+                if default_id is not None:
+                    target = queries.get_destination(cursor, default_id)
+                    if not target or target['department_id'] != department_id or not target['is_active']:
+                        return _bad('Такого отдела для запросов нет — выберите другой', 'CLIENT_CARDS_BAD_DESTINATION')
+                fields['default_destination_id'] = default_id
             if 'group_ids' in data:
                 allowed = {group['id'] for group in queries.department_groups(cursor, department_id)}
                 fields['group_ids'] = sorted({_int(x) for x in (data.get('group_ids') or [])} & allowed)
@@ -656,7 +909,8 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
                 fields['alert_chat_id'], fields['alert_chat_title'] = chat_id, title
             settings = queries.save_settings(cursor, department_id, fields, by=ctx['user_id'],
                                              by_name=ctx['name'], now=now)
-        return jsonify({'settings': public_settings(settings)})
+        return jsonify({'settings': public_settings(settings),
+                        'request_stages': rules.request_stages(settings['stage_labels'], settings['stages_hidden'])})
 
     @cards_route('/departments', methods=('POST',))
     def client_cards_provide(ctx):
@@ -675,7 +929,7 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
 
     def _category_for(cursor, ctx, category_id):
         category = queries.get_category(cursor, category_id)
-        if not category or not access.can_edit_settings(ctx, category['department_id']):
+        if not category or not access.can_edit_categories(ctx, category['department_id']):
             raise CardError('Причина не найдена', 'CLIENT_CARDS_NOT_FOUND', 404)
         return category
 
@@ -686,7 +940,7 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
     def client_cards_category_create(ctx):
         """Новая причина; titles — сразу несколько (вставленный список, по строке на причину)."""
         data = _json()
-        department_id = _settings_department(ctx, data.get('department_id'))
+        department_id = _categories_department(ctx, data.get('department_id'))
         raw = data.get('titles') if isinstance(data.get('titles'), list) else [data.get('title')]
         titles = [title for title in (rules.clean_text(item, TITLE_LIMIT) for item in raw) if title]
         if not titles:
@@ -743,7 +997,7 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
     @cards_route('/categories/reorder', methods=('POST',))
     def client_cards_category_reorder(ctx):
         data = _json()
-        department_id = _settings_department(ctx, data.get('department_id'))
+        department_id = _categories_department(ctx, data.get('department_id'))
         ids = [value for value in (_int(x) for x in (data.get('ids') or [])) if value is not None]
         with db._get_cursor() as cursor:
             queries.reorder_categories(cursor, department_id, _int(data.get('parent_id')), ids,
@@ -752,7 +1006,17 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
 
     # ─── Адресаты запросов ───────────────────────────────────────────────────
 
-    def _destination_fields(cursor, data, *, creating):
+    def _category_links(cursor, data, department_id, fields):
+        """Ветки причин отдела или типа (17.12.2026): окно запроса подставляет по ним отдел и тип."""
+        if 'category_ids' not in data:
+            return
+        try:
+            fields['category_ids'] = rules.normalize_category_ids(
+                data.get('category_ids'), queries.category_index(cursor, department_id))
+        except ValueError as error:
+            raise CardError(str(error), 'CLIENT_CARDS_BAD_CATEGORIES', fields={'category_ids': str(error)})
+
+    def _destination_fields(cursor, data, *, creating, department_id):
         fields = {}
         if creating or 'title' in data:
             title = rules.clean_text(data.get('title'), TITLE_LIMIT)
@@ -778,19 +1042,47 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
             fields['mention_usernames'] = wiki_offices.join_telegram_usernames(names)
         if 'is_active' in data:
             fields['is_active'] = bool(data.get('is_active'))
+        # IC-370, п. 7: сроки принятия и решения (минуты; пусто — без срока) и пауза срока
+        # на «Требуется информация».
+        for key in ('accept_min', 'resolve_min'):
+            if key in data:
+                try:
+                    fields[key] = rules.normalize_sla_minutes(data.get(key))
+                except ValueError as error:
+                    raise CardError(str(error), 'CLIENT_CARDS_BAD_SLA')
+        if 'pause_on_info' in data:
+            fields['pause_on_info'] = bool(data.get('pause_on_info'))
+        _category_links(cursor, data, department_id, fields)
         return fields
 
+    def _save_members(cursor, ctx, destination_id, raw):
+        """Люди отдела-получателя полным списком (IC-370, п. 2): только работающие учётки."""
+        try:
+            members = rules.normalize_members(raw)
+        except ValueError as error:
+            raise CardError(str(error), 'CLIENT_CARDS_BAD_MEMBERS')
+        known = queries.existing_user_ids(cursor, [user_id for user_id, _role in members])
+        members = [(user_id, role) for user_id, role in members if user_id in known]
+        queries.set_destination_members(cursor, destination_id, members, by=ctx['user_id'], now=rules.now_almaty())
+
     def _destinations_payload(cursor, department_id):
-        return {'destinations': [public_destination(item, manage=True) for item in
-                                 queries.destinations(cursor, department_id, include_inactive=True)]}
+        destinations = queries.destinations(cursor, department_id, include_inactive=True)
+        ids = [item['id'] for item in destinations]
+        types = queries.request_types(cursor, ids, include_inactive=True)
+        members = queries.destination_members(cursor, ids)
+        return {'destinations': [public_destination(item, manage=True, members=members, types=types)
+                                 for item in destinations]}
 
     @cards_route('/destinations', methods=('POST',))
     def client_cards_destination_create(ctx):
         data = _json()
         department_id = _settings_department(ctx, data.get('department_id'))
         with db._get_cursor() as cursor:
-            fields = _destination_fields(cursor, data, creating=True)
-            queries.create_destination(cursor, department_id, fields, by=ctx['user_id'], now=rules.now_almaty())
+            fields = _destination_fields(cursor, data, creating=True, department_id=department_id)
+            destination_id = queries.create_destination(cursor, department_id, fields, by=ctx['user_id'],
+                                                        now=rules.now_almaty())
+            if 'members' in data:
+                _save_members(cursor, ctx, destination_id, data.get('members'))
             return jsonify(_destinations_payload(cursor, department_id)), 201
 
     @cards_route('/destinations/<int:destination_id>', methods=('PATCH', 'DELETE'))
@@ -806,9 +1098,124 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
                                 'CLIENT_CARDS_DESTINATION_IN_USE', 409)
                 queries.delete_destination(cursor, destination_id)
             else:
-                fields = _destination_fields(cursor, _json(), creating=False)
+                data = _json()
+                fields = _destination_fields(cursor, data, creating=False,
+                                             department_id=destination['department_id'])
                 queries.update_destination(cursor, destination_id, fields, now=rules.now_almaty())
+                if 'members' in data:
+                    _save_members(cursor, ctx, destination_id, data.get('members'))
             return jsonify(_destinations_payload(cursor, destination['department_id']))
+
+    @cards_route('/people')
+    def client_cards_people(ctx):
+        """Работающие сотрудники для выбора в отдел-получатель — тому, кто настраивает раздел.
+        Список целиком, одним запросом: выбор — селектор с поиском на месте, как в остальном портале."""
+        if not access.settings_department_ids(ctx):
+            return _bad('Выбирать сотрудников могут те, кто настраивает раздел', 'CLIENT_CARDS_FORBIDDEN', 403)
+        with db._get_cursor() as cursor:
+            people = queries.people_search(cursor, request.args.get('q'), limit=PEOPLE_LIMIT)
+        return jsonify({'items': people})
+
+    # ─── Типы запросов (IC-370, п. 1) ────────────────────────────────────────
+
+    def _type_fields(cursor, data, *, creating, department_id):
+        fields = {}
+        if creating or 'title' in data:
+            title = rules.clean_text(data.get('title'), TITLE_LIMIT)
+            if not title:
+                raise CardError('Напишите название типа запроса', 'CLIENT_CARDS_EMPTY_TITLE',
+                                fields={'title': 'Напишите название'})
+            fields['title'] = title
+        if creating or 'fields' in data:
+            try:
+                fields['fields'] = rules.normalize_type_fields(data.get('fields') or [])
+            except ValueError as error:
+                raise CardError(str(error), 'CLIENT_CARDS_BAD_FIELDS', fields={'fields': str(error)})
+        for key in ('order_required', 'files_required', 'is_active'):
+            if key in data:
+                fields[key] = bool(data.get(key))
+        for key in ('accept_min', 'resolve_min'):
+            if key in data:
+                try:
+                    fields[key] = rules.normalize_sla_minutes(data.get(key))
+                except ValueError as error:
+                    raise CardError(str(error), 'CLIENT_CARDS_BAD_SLA', fields={key: str(error)})
+        _category_links(cursor, data, department_id, fields)
+        return fields
+
+    def _settings_destination(cursor, ctx, destination_id):
+        """Отдел-получатель, типы которого человек правит: тот, кто правит настройки раздела."""
+        destination = queries.get_destination(cursor, destination_id) if destination_id else None
+        if not destination or not access.can_edit_settings(ctx, destination['department_id']):
+            raise CardError('Отдел не найден', 'CLIENT_CARDS_NOT_FOUND', 404)
+        return destination
+
+    @cards_route('/types', methods=('POST',))
+    def client_cards_type_create(ctx):
+        data = _json()
+        with db._get_cursor() as cursor:
+            destination = _settings_destination(cursor, ctx, _int(data.get('destination_id')))
+            queries.create_request_type(cursor, destination['id'],
+                                        _type_fields(cursor, data, creating=True,
+                                                     department_id=destination['department_id']),
+                                        by=ctx['user_id'], now=rules.now_almaty())
+            return jsonify(_destinations_payload(cursor, destination['department_id'])), 201
+
+    @cards_route('/types/<int:type_id>', methods=('PATCH', 'DELETE'))
+    def client_cards_type(type_id, ctx):
+        with db._get_cursor() as cursor:
+            request_type = queries.get_request_type(cursor, type_id)
+            if not request_type:
+                return _bad('Тип запроса не найден', 'CLIENT_CARDS_NOT_FOUND', 404)
+            destination = _settings_destination(cursor, ctx, request_type['destination_id'])
+            if request.method == 'DELETE':
+                # По типу уже есть запросы — удалить нельзя: аналитика по типам потеряла бы строки.
+                if queries.request_type_in_use(cursor, type_id):
+                    return _bad('По этому типу уже есть запросы — его можно только скрыть',
+                                'CLIENT_CARDS_TYPE_IN_USE', 409)
+                queries.delete_request_type(cursor, type_id)
+            else:
+                queries.update_request_type(cursor, type_id,
+                                            _type_fields(cursor, _json(), creating=False,
+                                                         department_id=destination['department_id']),
+                                            now=rules.now_almaty())
+            return jsonify(_destinations_payload(cursor, destination['department_id']))
+
+    @cards_route('/types/reorder', methods=('POST',))
+    def client_cards_type_reorder(ctx):
+        data = _json()
+        ids = [value for value in (_int(x) for x in (data.get('ids') or [])) if value is not None]
+        with db._get_cursor() as cursor:
+            destination = _settings_destination(cursor, ctx, _int(data.get('destination_id')))
+            queries.reorder_request_types(cursor, destination['id'], ids, now=rules.now_almaty())
+            return jsonify(_destinations_payload(cursor, destination['department_id']))
+
+    # ─── Уведомления в Telegram (IC-370, п. 6) ───────────────────────────────
+
+    @cards_route('/notify', methods=('GET', 'PUT'))
+    def client_cards_notify(ctx):
+        """Что человек получает в Telegram — каждый включает себе сам. Имя бота — для ссылки
+        «Открыть бота», если Telegram ещё не привязан (как в «Воронке найма»)."""
+        if request.method == 'PUT':
+            body = _json()
+            data = service.save_notify_settings(
+                ctx, kinds=body.get('kinds') if 'kinds' in body else None,
+                sound=body.get('sound') if isinstance(body.get('sound'), dict) else None)
+        else:
+            data = service.notify_settings(ctx)
+        return jsonify(dict(data, bot_username=bot_name.get()))
+
+    # ─── Аналитика запросов (IC-370, п. 9) ───────────────────────────────────
+
+    @cards_route('/analytics')
+    def client_cards_analytics(ctx):
+        department_id = _section_department(ctx, request.args.get('department_id'))
+        if not access.can_see_analytics(ctx, department_id):
+            return _bad('Аналитика по запросам вам не открыта', 'CLIENT_CARDS_FORBIDDEN', 403)
+        date_from, date_to = _period()
+        start, end = _bounds(date_from, date_to)
+        data = service.analytics(ctx, department_id, date_from=start, date_to=end)
+        return jsonify(dict(data, **{'from': date_from.isoformat(), 'to': date_to.isoformat()}))
 
     @cards_route('/alerts/test', methods=('POST',))
     def client_cards_alert_test(ctx):
@@ -878,6 +1285,48 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
         _department_id, date_from, date_to, data, _name = _report(ctx)
         data['days'] = [dict(day, date=day['date'].isoformat()) for day in data['days']]
         return jsonify(dict(data, **{'from': date_from.isoformat(), 'to': date_to.isoformat()}))
+
+    def _report_period(ctx):
+        department_id = _managed_department(ctx, request.args.get('department_id'))
+        date_from, date_to = _period()
+        start, end = _bounds(date_from, date_to)
+        with db._get_cursor() as cursor:
+            names = queries.departments(cursor, [department_id])
+        return department_id, date_from, date_to, start, end, (names[0]['name'] if names else '')
+
+    @cards_route('/report/cities')
+    def client_cards_report_cities(ctx):
+        """«Тематика по городам» (17.12.2026, для главы Тез КЦ): обращения и запросы, причина × город."""
+        department_id, date_from, date_to, start, end, _name = _report_period(ctx)
+        data = service.topics_by_city(ctx, department_id, date_from=start, date_to=end)
+        return jsonify(dict(data, **{'from': date_from.isoformat(), 'to': date_to.isoformat()}))
+
+    @cards_route('/report/cities/export')
+    def client_cards_report_cities_export(ctx):
+        department_id, date_from, date_to, start, end, name = _report_period(ctx)
+        data = service.topics_by_city(ctx, department_id, date_from=start, date_to=end)
+        stream = exports.build_cities_workbook(data, department_name=name, date_from=date_from, date_to=date_to,
+                                               generated_by=ctx['name'], generated_at=rules.now_almaty())
+        return send_file(stream, mimetype=XLSX_MIME, as_attachment=True,
+                         download_name=exports.export_filename('Тематика по городам', name, date_from, date_to))
+
+    @cards_route('/report/corrections')
+    def client_cards_report_corrections(ctx):
+        """«Ошибки в категориях» (17.12.2026): что ООЗ исправила за операторами — для тренинга."""
+        department_id, date_from, date_to, start, end, _name = _report_period(ctx)
+        data = service.corrections(ctx, department_id, date_from=start, date_to=end)
+        data['items'] = [dict(item, corrected_at=_iso(item['corrected_at'])) for item in data['items']]
+        return jsonify(dict(data, **{'from': date_from.isoformat(), 'to': date_to.isoformat()}))
+
+    @cards_route('/report/corrections/export')
+    def client_cards_report_corrections_export(ctx):
+        department_id, date_from, date_to, start, end, name = _report_period(ctx)
+        data = service.corrections(ctx, department_id, date_from=start, date_to=end)
+        stream = exports.build_corrections_workbook(data, department_name=name, date_from=date_from,
+                                                    date_to=date_to, generated_by=ctx['name'],
+                                                    generated_at=rules.now_almaty())
+        return send_file(stream, mimetype=XLSX_MIME, as_attachment=True,
+                         download_name=exports.export_filename('Ошибки в категориях', name, date_from, date_to))
 
     @cards_route('/report/export')
     def client_cards_report_export(ctx):

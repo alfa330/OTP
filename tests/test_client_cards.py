@@ -594,18 +594,28 @@ def test_cards_and_requests_visibility():
     assert access.can_edit_card(anna, card) and access.can_edit_card(head, card)
     assert access.can_view_card(boris, card) and not access.can_edit_card(boris, card)
     assert not access.can_view_card(outsider, card)
-    request = {'created_by': 30, 'department_id': TEZ}
+    request = {'created_by': 30, 'department_id': TEZ, 'stage': 'new'}
     assert access.can_view_request(anna, request) and access.can_act_on_request(head, request)
-    assert not access.can_view_request(boris, request) and not access.can_view_request(outsider, request)
+    assert not access.can_view_request(outsider, request)
+    # IC-370, п. 10: клиента ведёт вся линия — открытый запрос коллеги по тому же человеку оператор
+    # видит и дополняет; закрытый — только видит. Оператор без карточки (продажи) — нет.
+    assert access.can_view_request(boris, request) and access.can_act_on_request(boris, request)
+    closed = dict(request, stage='resolved')
+    assert access.can_view_request(boris, closed) and not access.can_act_on_request(boris, closed)
+    seller = _ctx(40, 'operator', TEZ, groups=[35])
+    assert not access.can_view_request(seller, request)
     # По доске запрос двигает руководитель; автор-оператор следит за стадией, но не переносит.
     assert access.can_move_request(head, request) and not access.can_move_request(anna, request)
+    assert not access.can_move_request(boris, request)
     manual = {'origin': 'manual', 'created_by': 30}
     assert access.can_unlink(anna, manual, TEZ) and access.can_unlink(head, manual, TEZ)
     assert not access.can_unlink(boris, manual, TEZ)
     assert not access.can_unlink(head, {'origin': 'tez', 'created_by': 30}, TEZ)
     assert access.capabilities(head) == {'manage': True, 'managed_department_ids': [TEZ],
-                                         'settings_department_ids': [TEZ], 'board_department_ids': [],
-                                         'card': True, 'card_department_id': TEZ, 'global_admin': False}
+                                         'settings_department_ids': [TEZ], 'category_department_ids': [TEZ],
+                                         'board_department_ids': [],
+                                         'card': True, 'card_department_id': TEZ, 'global_admin': False,
+                                         'queue_ids': [], 'lead_queue_ids': []}
 
 
 OOZ = 2008  # отдел обработки запросов
@@ -651,10 +661,12 @@ def test_ooz_operators_run_the_tez_board_like_their_head():
         assert not access.can_manage(worker, TEZ) and not access.has_journal(worker, TEZ)
         assert not access.phone_card_enabled(worker) and not access.is_global_admin(worker)
         assert not access.can_view_card(worker, {'operator_id': 30, 'department_id': TEZ})
+        # Причины отдела ООЗ правит вся (владелец, 17.12.2026) — и рядовые.
         assert access.capabilities(worker) == {'manage': False, 'managed_department_ids': [],
-                                               'settings_department_ids': [],
+                                               'settings_department_ids': [], 'category_department_ids': [TEZ],
                                                'board_department_ids': [TEZ], 'card': False,
-                                               'card_department_id': None, 'global_admin': False}
+                                               'card_department_id': None, 'global_admin': False,
+                                               'queue_ids': [], 'lead_queue_ids': []}
         assert not access.can_open_section(_ctx(user_id, 'operator', OOZ, groups=[40], status='fired'))
     colleague = _ctx(524, 'operator', OOZ, groups=[40])
     assert not access.can_open_section(colleague) and not access.can_view_request(colleague, request)
@@ -729,19 +741,21 @@ def test_reply_and_status_texts():
     reply = telegram.build_reply_message(request_id=15, author_name='Анна', body='Уточнение <1>')
     assert reply.startswith('💬 <b>Уточнение по запросу №15</b>') and 'Уточнение &lt;1&gt;' in reply
     assert telegram.build_stage_notice(request_id=15, stage='resolved', actor_name='Анна') == \
-        '✅ Запрос №15 — Решено (Анна)'
-    assert telegram.build_stage_notice(request_id=15, stage='failed') == '⛔ Запрос №15 — Сделка провалена'
+        '✅ Запрос №15 — Решён (Анна)'
+    assert telegram.build_stage_notice(request_id=15, stage='failed') == '⛔ Запрос №15 — Отменён'
     assert telegram.build_stage_notice(request_id=15, stage='resolved', actor_name='<b>') == \
-        '✅ Запрос №15 — Решено (&lt;b&gt;)'
+        '✅ Запрос №15 — Решён (&lt;b&gt;)'
 
 
 # ─── Доска «Запросы» ─────────────────────────────────────────────────────────
 
-def test_board_columns_are_the_bitrix_ones_in_order():
-    """Владелец, 19.11.2026: «заголовки можно сделать такие же» — как на доске в Битрикс24."""
+def test_board_columns_are_the_tz_statuses_in_order():
+    """Стадии — колонки доски Битрикс24 (владелец, 19.11.2026), а подписи по умолчанию — основные
+    статусы ТЗ IC-370 (владелец, 17.12.2026: «нужно сделать всё по ТЗ»). Промежуточные стадии
+    Битрикс24 остались: отдел скрывает их у себя (по умолчанию скрыты) или возвращает."""
     assert [item['label'] for item in rules.request_stages()] == [
-        'Новое обращение', 'В работе', 'Требует информацию', 'Передано разработчикам',
-        'Передано аналитикам', 'Передано в 2ГИС', 'Сделка провалена', 'Решено']
+        'Новый', 'В работе', 'Требуется информация', 'Передано разработчикам',
+        'Передано аналитикам', 'Передано в 2ГИС', 'Отменён', 'Решён']
     assert [item['value'] for item in rules.request_stages()] == list(rules.REQUEST_STAGES)
     # Код стадии влезает в столбец client_card_requests.stage VARCHAR(16).
     assert max(len(stage) for stage in rules.REQUEST_STAGES) <= 16
@@ -1097,7 +1111,226 @@ def test_only_tez_is_seeded_and_disabled():
     settings = next(statement for statement in schema._STATEMENTS if 'client_card_settings' in statement)
     assert re.search(r'enabled\s+BOOLEAN NOT NULL DEFAULT FALSE', settings)
     tables = [statement for statement in schema._STATEMENTS if schema._is_table(statement)]
-    assert len(tables) == 10
+    # 10 таблиц #335, 4 — IC-370: люди отделов-получателей, типы запросов, уведомления, их
+    # копии в Telegram; 2 — 17.12.2026: участники запроса и исправления категорий.
+    assert len(tables) == 16
+    assert any('client_card_request_participants' in statement for statement in tables)
+    assert any('client_card_category_corrections' in statement for statement in tables)
     # Причину с обращениями нельзя удалить — только скрыть.
     topics = next(statement for statement in tables if 'client_card_topics' in statement)
     assert topics.count('ON DELETE RESTRICT') == 2
+
+
+# ─── Запросы между отделами (IC-370) ─────────────────────────────────────────
+
+def test_members_one_role_per_person_and_known_roles():
+    assert rules.normalize_members([{'user_id': 7}, {'user_id': '8', 'role': 'lead'}]) == [(7, 'executor'), (8, 'lead')]
+    # Повтор с другой ролью — смена роли: берётся последняя.
+    assert rules.normalize_members([{'user_id': 7, 'role': 'lead'}, {'user_id': 7}]) == [(7, 'executor')]
+    for bad in ([{'user_id': 'x'}], [{'user_id': 0}], [{'user_id': 5, 'role': 'boss'}], [None]):
+        with pytest.raises(ValueError):
+            rules.normalize_members(bad)
+    with pytest.raises(ValueError):
+        rules.normalize_members([{'user_id': i} for i in range(1, rules.MEMBERS_LIMIT + 2)])
+
+
+@pytest.mark.parametrize('raw, minutes', [(None, None), ('', None), (0, None), (-5, None), ('90', 90), (15.4, 15),
+                                          ('2,5', 2), (10 ** 9, rules.SLA_MAX_MIN)])
+def test_sla_minutes(raw, minutes):
+    assert rules.normalize_sla_minutes(raw) == minutes
+
+
+def test_sla_minutes_must_be_a_number():
+    with pytest.raises(ValueError):
+        rules.normalize_sla_minutes('час')
+
+
+def test_type_sla_wins_over_department_sla():
+    destination = {'accept_min': 15, 'resolve_min': 240}
+    assert rules.effective_sla(destination) == (15, 240)
+    assert rules.effective_sla(destination, {'accept_min': None, 'resolve_min': 60}) == (15, 60)
+    assert rules.effective_sla(None, None) == (None, None)
+    assert rules.due_at(NOW, 30) == NOW + timedelta(minutes=30) and rules.due_at(NOW, None) is None
+
+
+def test_overdue_accept_then_resolve_and_pause():
+    request = {'stage': 'new', 'accept_due_at': NOW, 'resolve_due_at': NOW + timedelta(hours=2)}
+    assert rules.request_overdue(request, NOW) is None
+    assert rules.request_overdue(request, NOW + timedelta(minutes=1)) == rules.OVERDUE_ACCEPT
+    taken = dict(request, accepted_at=NOW + timedelta(minutes=5), stage='in_work')
+    assert rules.request_overdue(taken, NOW + timedelta(hours=1)) is None
+    assert rules.request_overdue(taken, NOW + timedelta(hours=3)) == rules.OVERDUE_RESOLVE
+    # Срок на паузе («Требуется информация») не идёт; закрытый запрос не просрочен.
+    paused = dict(taken, stage='needs_info', paused_at=NOW + timedelta(hours=1))
+    assert rules.request_overdue(paused, NOW + timedelta(hours=3)) is None
+    assert rules.request_overdue(dict(taken, stage='resolved'), NOW + timedelta(hours=3)) is None
+    # Выход из паузы сдвигает срок решения на её длину.
+    due = NOW + timedelta(hours=2)
+    assert rules.resume_due(due, NOW + timedelta(hours=1), NOW + timedelta(hours=1, minutes=40)) \
+        == due + timedelta(minutes=40)
+    assert rules.resume_due(due, None, NOW) == due and rules.resume_due(None, NOW, NOW) is None
+
+
+def test_type_fields_keep_keys_and_check_choices():
+    fields = rules.normalize_type_fields([
+        {'label': 'Сумма', 'kind': 'number', 'required': True},
+        {'label': ' Способ ', 'kind': 'choice', 'options': ['Карта', 'Наличные', 'карта', '']},
+        {'key': 'f7', 'label': 'Дата поездки', 'kind': 'date'},
+    ])
+    assert [(item['key'], item['label'], item['kind'], item['required']) for item in fields] == [
+        ('f1', 'Сумма', 'number', True), ('f2', 'Способ', 'choice', False), ('f7', 'Дата поездки', 'date', False)]
+    assert fields[1]['options'] == ['Карта', 'Наличные']
+    # Переименование не меняет ключ — старые запросы связаны с полем по нему.
+    again = rules.normalize_type_fields([dict(fields[0], label='Сумма возврата')])
+    assert again[0]['key'] == 'f1'
+    for bad in ([{'label': ''}], [{'label': 'А'}, {'label': 'а'}], [{'label': 'Х', 'kind': 'photo'}],
+                [{'label': 'Выбор', 'kind': 'choice', 'options': ['один']}],
+                [{'label': 'П%d' % i} for i in range(rules.TYPE_FIELDS_LIMIT + 1)]):
+        with pytest.raises(ValueError):
+            rules.normalize_type_fields(bad)
+
+
+def test_field_values_snapshot_and_problems():
+    definitions = rules.normalize_type_fields([
+        {'label': 'Сумма', 'kind': 'number', 'required': True},
+        {'label': 'Способ', 'kind': 'choice', 'options': ['Карта', 'Наличные']},
+        {'label': 'Дата', 'kind': 'date'},
+        {'label': 'Комментарий бухгалтеру'},
+    ])
+    snapshot, problems = rules.request_field_values(definitions, {
+        'f1': '1 500,50', 'f2': 'карта', 'f3': '2026-12-01T00:00', 'f4': '  '})
+    assert problems == {}
+    assert [(item['label'], item['value']) for item in snapshot] == [
+        ('Сумма', '1500.5'), ('Способ', 'Карта'), ('Дата', '2026-12-01')]
+    _snapshot, problems = rules.request_field_values(definitions, {'f2': 'Чек', 'f3': 'вчера'})
+    assert set(problems) == {'f1', 'f2', 'f3'} and 'Сумма' in problems['f1']
+    assert rules.request_field_values(definitions, {'f1': 'много'})[1]['f1'] == 'В поле «Сумма» нужно число'
+    assert rules.request_field_values(None, {'f1': 'x'}) == ([], {})
+
+
+@pytest.mark.parametrize('raw, value', [(None, None), ('  ', None), (' 123 456 ', '123456'), ('TZ-7781', 'TZ-7781'),
+                                        ('№1', None)])
+def test_order_number(raw, value):
+    if raw == '№1':
+        with pytest.raises(ValueError):
+            rules.clean_order_number(raw)
+    else:
+        assert rules.clean_order_number(raw) == value
+
+
+def test_stage_labels_and_hidden_stages_are_configurable():
+    labels = rules.normalize_stage_labels({'new': 'Новое обращение', 'resolved': ' Решено ', 'in_work': 'В работе',
+                                           'bogus': 'X', 'failed': ''})
+    # Совпадающее со стандартным и пустое — не хранится; чужие стадии отбрасываются.
+    assert labels == {'new': 'Новое обращение', 'resolved': 'Решено'}
+    assert rules.normalize_hidden_stages(['two_gis', 'new', 'developers']) == ['developers', 'two_gis']
+    stages = rules.request_stages(labels, ['developers'])
+    assert [item['label'] for item in stages][:2] == ['Новое обращение', 'В работе']
+    assert [item['value'] for item in stages if item['hidden']] == ['developers']
+    assert rules.stage_label('failed', labels) == 'Отменён' and rules.stage_label('new', labels) == 'Новое обращение'
+
+
+def test_category_links_belong_to_the_department_tree():
+    """«Ветки причин» отдела и типа (17.12.2026): только причины справочника этого отдела,
+    без повторов, по порядку id; пусто — привязки нет."""
+    index = {10: {'parent_id': None}, 11: {'parent_id': 10}, 12: {'parent_id': 11}}
+    assert rules.normalize_category_ids([12, '10', 12], index) == [10, 12]
+    assert rules.normalize_category_ids(None, index) == [] and rules.normalize_category_ids([], index) == []
+    for raw in ([99], ['x'], 'not-a-list'):
+        with pytest.raises(ValueError):
+            rules.normalize_category_ids(raw, index)
+    big = {key: {'parent_id': None} for key in range(1, 60)}
+    with pytest.raises(ValueError):
+        rules.normalize_category_ids(list(range(1, 60)), big)
+
+
+def test_closing_needs_a_result():
+    assert rules.resolution_problem('in_work', '') is None
+    assert 'результат' in rules.resolution_problem('resolved', ' ок')
+    assert 'причину' in rules.resolution_problem('failed', None)
+    assert rules.resolution_problem('resolved', 'Вернули деньги') is None
+
+
+def _queue_ctx(user_id, role, department_id, queues, *, headed=(), see_all=None):
+    ctx = _ctx(user_id, role, department_id, headed=headed)
+    if see_all is not None:
+        ctx['departments'][TEZ]['see_all_roles'] = list(see_all)
+    ctx['queues'] = queues
+    return ctx
+
+
+def test_recipient_department_people_see_and_take_only_their_requests():
+    L2, FIN = 11, 12
+    executor = _queue_ctx(70, 'operator', OP, {L2: {'department_id': TEZ, 'role': 'executor', 'title': 'L2'}})
+    colleague = _queue_ctx(71, 'operator', OP, {L2: {'department_id': TEZ, 'role': 'executor', 'title': 'L2'}})
+    lead = _queue_ctx(72, 'sv', OP, {L2: {'department_id': TEZ, 'role': 'lead', 'title': 'L2'}})
+    finance = _queue_ctx(73, 'operator', OP, {FIN: {'department_id': TEZ, 'role': 'executor', 'title': 'Финансы'}})
+    # Человек отдела-получателя входит в раздел, даже если сам он из другого отдела портала.
+    assert access.can_open_section(executor) and access.section_department_ids(executor) == [TEZ]
+    assert access.queue_role(executor, L2) == 'executor' and access.lead_queue_ids(lead) == [L2]
+    request = {'created_by': 30, 'department_id': TEZ, 'destination_id': L2, 'stage': 'new', 'assignee_id': None}
+    assert access.can_view_request(executor, request) and not access.can_view_request(finance, request)
+    # Не принятый запрос: видят все люди отдела, ведёт — только принявший (и руководитель).
+    assert access.can_take(executor, request) and access.can_take(lead, request)
+    assert not access.can_act_on_request(executor, request) and access.can_act_on_request(lead, request)
+    taken = dict(request, assignee_id=70, stage='in_work')
+    assert not access.can_take(colleague, taken)
+    assert access.can_act_on_request(executor, taken) and access.can_move_request(executor, taken)
+    assert not access.can_act_on_request(colleague, taken) and not access.can_move_request(colleague, taken)
+    assert access.can_assign(lead, taken) and access.can_assign(executor, taken) and not access.can_assign(colleague, taken)
+    assert access.can_transfer(executor, taken) and not access.can_transfer(finance, taken)
+    # Ответственный ведёт свой запрос, даже если его убрали из отдела.
+    removed = _queue_ctx(70, 'operator', OP, {})
+    assert access.can_view_request(removed, taken) and access.can_move_request(removed, taken)
+    # Закрытый: вернуть в работу может только автор; передать и назначить — уже нельзя.
+    closed = dict(taken, stage='resolved')
+    anna = _ctx(30, 'operator', TEZ, groups=[34])
+    assert access.can_reopen(anna, closed) and not access.can_reopen(executor, closed)
+    assert not access.can_reopen(anna, taken) and not access.can_assign(lead, closed)
+    assert access.can_see_analytics(lead, TEZ) and not access.can_see_analytics(executor, TEZ)
+
+
+def test_who_sees_every_request_is_configured_by_role():
+    head = _queue_ctx(300, 'admin', TEZ, {}, headed=[TEZ], see_all=['head'])
+    supervisor = _queue_ctx(3, 'sv', TEZ, {}, see_all=['head'])
+    boarder = _queue_ctx(476, 'admin', 2008, {}, see_all=[])
+    boarder['departments'][TEZ]['code'] = 'tez'
+    request = {'created_by': 30, 'department_id': TEZ, 'destination_id': None, 'stage': 'new'}
+    assert access.works_board(head, TEZ) and access.can_view_request(head, request)
+    # СВ без отметки «видят все» настраивает раздел, но чужих запросов в списке у него нет и статус
+    # он не меняет; по ссылке открывает — как любой оператор линии (п. 10).
+    assert access.can_manage(supervisor, TEZ) and not access.works_board(supervisor, TEZ)
+    assert not access.can_move_request(supervisor, request) and access.can_view_request(supervisor, request)
+    # Поимённо ведущий доску видит всё независимо от настройки ролей.
+    assert access.works_board(boarder, TEZ)
+    # По умолчанию (настройки нет) — оба, как до IC-370.
+    assert access.works_board(_ctx(3, 'sv', TEZ), TEZ)
+
+
+def test_notice_and_stage_texts_for_telegram():
+    text = telegram.build_notice_message({'kind': rules.NOTICE_NEW, 'request_id': 15, 'destination_title': 'L2',
+                                          'type_title': 'Возврат <денег>', 'body': 'Проверьте поездку'})
+    assert '🆕 Новый запрос' in text and '№15' in text and 'Возврат &lt;денег&gt;' in text
+    answer = telegram.build_notice_message({'kind': rules.TG_ANSWER, 'request_id': 15, 'stage': 'needs_info'},
+                                           labels={'needs_info': 'Нужны данные'})
+    assert 'Статус: Нужны данные' in answer
+    group = telegram.build_request_message(
+        request_id=15, destination_title='L2', body='Текст', type_title='Возврат', order_number='777',
+        fields=[{'label': 'Сумма', 'value': '1500'}, {'label': 'Пусто', 'value': ''}])
+    assert '<b>Тип:</b> Возврат' in group and '<b>Заказ:</b> 777' in group and '<b>Сумма:</b> 1500' in group
+    assert 'Пусто' not in group
+    assert telegram.build_stage_notice(request_id=15, stage='failed', label='Отменён', resolution='Дубль').endswith(
+        'Отменён\nПричина: Дубль')
+
+
+def test_line_operators_see_every_request_of_their_department():
+    """Владелец, 17.12.2026: «чтобы оператор не видел только свои, а все заявки». Видеть — не
+    вести: статус меняют те, кто ведёт запросы."""
+    anna = _ctx(30, 'operator', TEZ, groups=[34])
+    seller = _ctx(40, 'operator', TEZ, groups=[35])  # продажи — карточки в телефоне нет
+    outsider = _ctx(50, 'operator', OP, departments={TEZ: {'enabled': True, 'group_ids': [34], 'code': 'tez'}})
+    assert access.sees_department_requests(anna, TEZ) and not access.works_board(anna, TEZ)
+    assert not access.sees_department_requests(seller, TEZ) and not access.sees_department_requests(outsider, TEZ)
+    colleague = {'created_by': 31, 'department_id': TEZ, 'stage': 'in_work', 'assignee_id': None}
+    assert access.can_view_request(anna, colleague) and not access.can_move_request(anna, colleague)
+

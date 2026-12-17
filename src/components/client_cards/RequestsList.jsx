@@ -1,5 +1,13 @@
 /* Вкладка «Запросы» раздела «Запросы КЦ» — список строками.
  *
+ * IC-370 «Запросы между отделами» (Тез КЦ, 08.12.2026; владелец, 17.12.2026: «недостающие
+ * моменты нужно сделать, чтобы они были настраиваемыми»). Строка по п. 3 ТЗ: номер и дата;
+ * клиент, телефон и город; тип и отдел-получатель; автор и ответственный; статус и срок;
+ * точка «есть новое» и красная просрочка. Люди отдела-получателя видят запросы своего отдела
+ * (из какого бы отдела портала они ни были) и принимают их в работу прямо из строки.
+ * Фильтры (п. 8): на виду — период, отдел, исполнитель и «Просроченные», остальные — под
+ * «Ещё фильтры» (правило портала: главное сразу, остальное в клик).
+ *
  * Владелец, 07.12.2026: «Раздел запросы надо переделать в формате строк (сейчас колонки) с
  * запросами и статусами с основной информацией, фильтрацией всей нужной». До этого здесь была
  * доска из восьми колонок-стадий (19.11.2026, как воронка «L2» в Битрикс24).
@@ -25,7 +33,9 @@
  * применяется — он мог уйти до переноса и вернул бы строку в старый статус.
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, Inbox, Loader2, RefreshCw, Search, Send, X } from 'lucide-react';
+import {
+    AlarmClock, ChevronDown, Download, Inbox, Loader2, RefreshCw, Search, SlidersHorizontal, Timer, UserCheck, X,
+} from 'lucide-react';
 
 import CustomSelect from '../ui/CustomSelect';
 import IosDateRangePicker from '../ui/DateRangePicker';
@@ -35,9 +45,11 @@ import { Thread } from './RequestsPanel';
 import {
     CLOSED_STAGES, DESTINATION_NONE, EMPTY_REQUEST_FILTERS, KIND_FILTERS, REQUEST_SORTS, REQUEST_SORT_CREATED,
     REQUEST_SORT_UPDATED, STAGE_OPEN, STAGE_TONES, activeFilterCount, almatyToday, appendRows, applyRequest,
-    errorText, fmtWhen, mergeRows, pageCursor, reasonFilterOptions, requestListParams, requestPerson, shiftCounts,
-    shortTopic, stageFilters,
+    assigneeOptions, dueInfo, errorText, fmtWhen, isFreshFor, listDestinationFilter, mergeRows, moreFilterCount, pageCursor,
+    reasonFilterOptions,
+    requestListParams, requestPerson, requestTimers, shiftCounts, shortTopic, stageFilters, timerLine,
 } from './cardRules';
+import { saveBlobResponse } from './download';
 import { EmptyState, Spinner } from './ui';
 
 const POLL_MS = 30000;
@@ -48,9 +60,10 @@ const POLL_MS = 30000;
 const DOT = { blue: 'bg-blue-500', amber: 'bg-amber-400', red: 'bg-rose-500', green: 'bg-emerald-500' };
 const WORD = { blue: 'text-blue-700', amber: 'text-amber-700', red: 'text-rose-600', green: 'text-emerald-700' };
 
-/* Колонки строки на компьютере; на телефоне строка складывается в карточку из четырёх строк. */
-const COLUMNS_STAFF = 'md:grid-cols-[96px_minmax(0,1.7fr)_minmax(0,1fr)_minmax(0,0.8fr)_minmax(184px,0.9fr)]';
-const COLUMNS_OWN = 'md:grid-cols-[96px_minmax(0,1.9fr)_minmax(0,1fr)_minmax(184px,0.9fr)]';
+/* Колонки строки на компьютере (п. 3 ТЗ IC-370); на телефоне строка складывается в карточку. */
+const COLUMNS_STAFF = 'md:grid-cols-[96px_minmax(0,1.6fr)_minmax(0,1fr)_minmax(0,0.9fr)_minmax(196px,0.95fr)]';
+const COLUMNS_OWN = 'md:grid-cols-[96px_minmax(0,1.8fr)_minmax(0,1fr)_minmax(196px,0.95fr)]';
+const DUE_WORD = { red: 'font-medium text-rose-600', amber: 'text-amber-700', '': 'text-slate-500' };
 
 const periodOptions = () => [
     ...periodPresets(),
@@ -86,8 +99,11 @@ export const StageStrip = ({ items, value, onChange }) => (
 
 /* Статус в строке: точка и слово в цвете стадии, под ним — кто и когда её поставил. У тех,
    кто ведёт запросы, статус — кнопка: по ней меню стадий (вместо перетаскивания по доске). */
-export const StageCell = ({ request, canMove, onOpenMenu, compact = false }) => {
+export const StageCell = ({ request, canMove, onOpenMenu, compact = false, onTake = null, taking = false, now = null }) => {
     const tone = STAGE_TONES[request.stage];
+    const due = dueInfo(request);
+    // Таймеры (17.12.2026): открытый — «ждёт N» или «в работе N» и «до срока N», закрытый — «решён за N».
+    const timer = timerLine(requestTimers(request, now ? new Date(now) : new Date()));
     const undelivered = request.delivery_status === 'failed' || request.delivery_status === 'pending';
     // На телефоне статус стоит в одной строке с номером и не режется: уступает время создания.
     const fit = compact ? 'whitespace-nowrap' : 'max-w-full';
@@ -113,21 +129,43 @@ export const StageCell = ({ request, canMove, onOpenMenu, compact = false }) => 
             )}
             {!compact && (undelivered ? (
                 <div className="mt-0.5 truncate text-[11.5px] font-medium text-rose-600">Не доставлен в группу</div>
+            ) : timer ? (
+                <div className={`mt-0.5 flex min-w-0 items-center gap-1 text-[11.5px] tabular-nums ${DUE_WORD[timer.tone] || DUE_WORD['']}`}
+                     title={[due?.text, request.stage_changed_by_name
+                         ? `Статус поставил(а): ${request.stage_changed_by_name}, ${fmtWhen(request.stage_changed_at)}` : '']
+                         .filter(Boolean).join(' · ')} data-request-timer>
+                    {timer.tone === 'red' ? <AlarmClock size={12} aria-hidden="true" className="shrink-0" />
+                        : <Timer size={12} aria-hidden="true" className="shrink-0 text-slate-400" />}
+                    <span className="truncate">{timer.text}</span>
+                </div>
+            ) : due ? (
+                <div className={`mt-0.5 flex min-w-0 items-center gap-1 text-[11.5px] ${DUE_WORD[due.tone] || DUE_WORD['']}`}>
+                    {due.tone === 'red' && <AlarmClock size={12} aria-hidden="true" className="shrink-0" />}
+                    <span className="truncate">{due.text}</span>
+                </div>
             ) : request.stage_changed_by_name ? (
                 <div className="mt-0.5 truncate text-[11.5px] text-slate-400"
                      title={`Статус поставил: ${request.stage_changed_by_name}, ${fmtWhen(request.stage_changed_at)}`}>
                     {request.stage_changed_by_name} · {fmtWhen(request.stage_changed_at)}
                 </div>
             ) : null)}
+            {!compact && onTake && request.can_take && (
+                <button type="button" disabled={taking} onClick={(event) => { event.stopPropagation(); onTake(request); }}
+                        className="mt-1 inline-flex items-center gap-1 rounded-lg bg-blue-50 px-2 py-0.5 text-[12px] font-semibold text-blue-700 ring-1 ring-inset ring-blue-200 transition hover:bg-blue-100 active:scale-[0.98] disabled:opacity-50">
+                    {taking ? <Loader2 size={12} className="animate-spin" /> : <UserCheck size={12} />} Принять
+                </button>
+            )}
         </div>
     );
 };
 
-export const RequestRow = ({ request, userId, staff, canMove, onOpen, onOpenMenu }) => {
-    // «Есть новое» — счётчик автора запроса: ведущему чужая точка ничего не говорит.
-    const fresh = request.unread > 0 && Number(request.created_by) === Number(userId);
+export const RequestRow = ({ request, userId, staff, canMove, onOpen, onOpenMenu, onTake = null, taking = false, now = null }) => {
+    // «Есть новое»: автору — ответ или статус, получателю — его уведомление (сервер: fresh).
+    const fresh = isFreshFor(request, userId);
     const person = requestPerson(request);
-    const topic = shortTopic(request.topic_title);
+    const topic = request.type_title || shortTopic(request.topic_title);
+    const where = request.destination_title || '';
+    const movable = request.can_move ?? canMove;
     const open = () => onOpen(request);
     return (
         <div role="button" tabIndex={0} onClick={open} data-request-row={request.id}
@@ -144,13 +182,14 @@ export const RequestRow = ({ request, userId, staff, canMove, onOpen, onOpenMenu
                     {fresh && <span className="h-2 w-2 shrink-0 rounded-full bg-blue-600" aria-label="Есть новое" />}
                     <span className="shrink-0 text-[13.5px] font-semibold tabular-nums text-slate-900">№{request.id}</span>
                     <span className="min-w-0 flex-1 truncate text-[12px] tabular-nums text-slate-500">{fmtWhen(request.created_at)}</span>
-                    <StageCell request={request} canMove={canMove} onOpenMenu={onOpenMenu} compact />
+                    <StageCell request={request} canMove={movable} onOpenMenu={onOpenMenu} compact />
                 </div>
                 <div className="truncate text-[13.5px] font-medium text-slate-900" title={request.topic_title || ''}>{topic || 'Причина не указана'}</div>
                 {request.body && <div className="line-clamp-2 text-[12.5px] leading-snug text-slate-500">{request.body}</div>}
                 <div className="truncate text-[12px] text-slate-500">
-                    {person.title}{staff && request.created_by_name ? ` · ${request.created_by_name}` : ''}
+                    {[person.title, where, request.assignee_name, staff ? request.created_by_name : ''].filter(Boolean).join(' · ')}
                 </div>
+                {request.overdue && <div className="text-[12px] font-medium text-rose-600">{request.overdue_label}</div>}
             </div>
 
             <div className={`hidden md:grid md:items-center md:gap-x-4 ${staff ? COLUMNS_STAFF : COLUMNS_OWN}`}>
@@ -165,6 +204,7 @@ export const RequestRow = ({ request, userId, staff, canMove, onOpen, onOpenMenu
                     <div className="truncate text-[13.5px] font-medium text-slate-900" title={request.topic_title || ''}>
                         {topic || 'Причина не указана'}
                     </div>
+                    {where && <div className="truncate text-[12px] text-slate-500">{where}</div>}
                     {request.body && <div className="truncate text-[12.5px] text-slate-500" title={request.body}>{request.body}</div>}
                 </div>
                 <div className="min-w-0">
@@ -173,25 +213,35 @@ export const RequestRow = ({ request, userId, staff, canMove, onOpen, onOpenMenu
                 </div>
                 {staff && (
                     <div className="min-w-0">
-                        <div className="truncate text-[13px] text-slate-800">{request.created_by_name || '—'}</div>
-                        {request.destination_title && (
-                            <div className="flex min-w-0 items-center gap-1 text-[12px] text-slate-500" title="Telegram-группа запроса">
-                                <Send size={11} aria-hidden="true" className="shrink-0 text-slate-400" />
-                                <span className="truncate">{request.destination_title}</span>
-                            </div>
-                        )}
+                        <div className="truncate text-[13px] text-slate-800" title="Автор запроса">{request.created_by_name || '—'}</div>
+                        <div className={`truncate text-[12px] ${request.assignee_name ? 'text-slate-500' : 'text-slate-400'}`} title="Ответственный">
+                            {request.assignee_name || (request.closed ? '' : 'Не принят')}
+                        </div>
                     </div>
                 )}
-                <StageCell request={request} canMove={canMove} onOpenMenu={onOpenMenu} />
+                <StageCell request={request} canMove={movable} onOpenMenu={onOpenMenu} onTake={onTake} taking={taking} now={now} />
             </div>
         </div>
     );
 };
 
+const NO_IDS = [];
+
 export default function RequestsList({
-    api, toast, departmentId = null, canMove = false, userId = null, stages = [], categories = [],
-    destinations = [], limits = null, focusRequestId = null, onFocusHandled = null, onUnread = null,
+    api, toast, departmentId = null, canMove = false, staff: staffView = null, userId = null, stages = [], categories = [],
+    destinations: allDestinations = NO_IDS, seesAll = true, myQueueIds = NO_IDS, limits = null, focusRequestId = null,
+    onFocusHandled = null, onUnread = null, onOpenCard = null, canExport = false,
 }) {
+    // Таймеры строк тикают раз в полминуты — без перечитывания списка.
+    const [nowMs, setNowMs] = useState(() => Date.now());
+    useEffect(() => {
+        const timer = setInterval(() => setNowMs(Date.now()), 30000);
+        return () => clearInterval(timer);
+    }, []);
+    const [exporting, setExporting] = useState(false);
+    const destinationFilter = useMemo(() => listDestinationFilter(allDestinations, { seesAll, myQueueIds }),
+        [allDestinations, seesAll, myQueueIds]);
+    const destinations = destinationFilter.options;
     const [stage, setStage] = useState(STAGE_OPEN);
     const [sort, setSort] = useState(REQUEST_SORT_CREATED);
     const [filters, setFilters] = useState(EMPTY_REQUEST_FILTERS);
@@ -207,6 +257,8 @@ export default function RequestsList({
     const [moreBusy, setMoreBusy] = useState(false);
     const [open, setOpen] = useState(null);
     const [menu, setMenu] = useState(null);
+    const [moreOpen, setMoreOpen] = useState(false);
+    const [taking, setTaking] = useState(null);
     const seqRef = useRef(0);
     const busyRef = useRef(0);
     const rowsKeyRef = useRef('');
@@ -255,7 +307,10 @@ export default function RequestsList({
             unreadRef.current?.(data.unread_requests || 0);
             if (seq !== seqRef.current || movingRef.current > 0) return;
             const known = Boolean(data.counts) && typeof data.counts === 'object';
-            setSummary(known ? { counts: data.counts, authors: Array.isArray(data.authors) ? data.authors : [] } : false);
+            setSummary(known ? {
+                counts: data.counts, authors: Array.isArray(data.authors) ? data.authors : [],
+                assignees: Array.isArray(data.assignees) ? data.assignees : [], cities: Array.isArray(data.cities) ? data.cities : [],
+            } : false);
             const items = Array.isArray(data.items) ? data.items : [];
             if (quiet && rowsKeyRef.current === paramsKey) {
                 const merged = mergeRows(rowsRef.current, items, {
@@ -323,6 +378,11 @@ export default function RequestsList({
 
     const changeStage = async (request, next) => {
         if (!next || next === request.stage) return;
+        // «Решён» и «Отменён» — с итогом: открываем запрос сразу на поле итога (п. 5 ТЗ IC-370).
+        if (CLOSED_STAGES.includes(next)) {
+            setOpen({ id: request.id, subtitle: openSubtitle(request), panel: { kind: 'close', stage: next } });
+            return;
+        }
         movingRef.current += 1;
         // Сразу на экране: строка со своим новым статусом (или уходит из чужого ей статуса) и счётчики.
         setRows((prev) => applyRequest(prev, {
@@ -353,19 +413,51 @@ export default function RequestsList({
         if (!known || known.stage !== request.stage) loadRef.current(!busyRef.current);
     }, []);
 
-    const openRequest = (request) => setOpen({
-        id: request.id, subtitle: request.destination_title ? `Telegram-группа: ${request.destination_title}` : '',
-    });
+    const openSubtitle = (request) => [request.destination_title ? `Отдел: ${request.destination_title}` : '',
+        request.chat_title ? `Telegram-группа: ${request.chat_title}` : ''].filter(Boolean).join(' · ');
+    const exportList = async () => {
+        if (exporting) return;
+        setExporting(true);
+        try {
+            const response = await api.exportRequests(params);
+            saveBlobResponse(response, 'Запросы.xlsx');
+        } catch (error) {
+            toast(errorText(error, 'Выгрузка не собралась'), 'error');
+        } finally {
+            setExporting(false);
+        }
+    };
+
+    const openRequest = (request) => setOpen({ id: request.id, subtitle: openSubtitle(request) });
     const openMenu = (request, anchor) => setMenu({ request, anchor });
 
-    const staff = canMove;
+    // «Принять в работу» из строки: кто успел первым — тот ответственный; опоздавшему — кто взял.
+    const take = async (request) => {
+        if (taking) return;
+        setTaking(request.id);
+        try {
+            const { data } = await api.takeRequest(request.id);
+            setRows((prev) => applyRequest(prev, { ...data.request, can_take: false, can_move: true }, stageRef.current));
+            toast(`Запрос №${request.id} — вы ответственный`, 'success');
+            loadRef.current(!busyRef.current);
+        } catch (error) {
+            toast(errorText(error, 'Принять не получилось'), 'error');
+            loadRef.current(!busyRef.current);
+        } finally {
+            setTaking(null);
+        }
+    };
+
+    // Чужие запросы (колонки «Автор» и «Исполнитель», фильтры по людям) — у тех, кто их видит:
+    // ведущих все запросы и людей отделов-получателей (сервер: staff).
+    const staff = staffView ?? canMove;
     const counts = summary ? summary.counts : null;
     const strip = useMemo(() => stageFilters(stages, counts), [stages, counts]);
     const selectedCount = strip.find((item) => item.value === stage)?.count;
     const left = selectedCount !== null && selectedCount !== undefined && rows ? Math.max(0, selectedCount - rows.length) : 0;
     const authors = summary ? summary.authors : [];
     const authorOptions = useMemo(() => [
-        { value: '', label: 'Все операторы' },
+        { value: '', label: 'Все авторы' },
         ...authors.map((item) => ({ value: String(item.id), label: item.name })),
     ], [authors]);
     // Причина любого уровня: выбрали «Заказы» — в списке и запросы по всем её подтемам.
@@ -374,12 +466,23 @@ export default function RequestsList({
         ...reasonFilterOptions(categories).map((item) => ({ value: String(item.id), label: item.label })),
     ], [categories]);
     const destinationOptions = useMemo(() => [
-        { value: '', label: 'Все группы' },
-        ...(destinations || []).map((item) => ({ value: String(item.id), label: item.title })),
-        { value: DESTINATION_NONE, label: 'Без группы' },
-    ], [destinations]);
+        { value: '', label: 'Все отделы' },
+        ...destinations.map((item) => ({ value: String(item.id), label: item.title })),
+        ...(destinationFilter.withNone ? [{ value: DESTINATION_NONE, label: 'Без отдела' }] : []),
+    ], [destinations, destinationFilter.withNone]);
+    const peopleOptions = useMemo(() => assigneeOptions(summary ? summary.assignees : []), [summary]);
+    const typeOptions = useMemo(() => {
+        const list = destinations.flatMap((item) => (item.types || []).map((type) => ({
+            value: String(type.id), label: type.title, groupLabel: item.title })));
+        return [{ value: '', label: 'Все типы' }, ...list];
+    }, [destinations]);
+    const cityOptions = useMemo(() => [
+        { value: '', label: 'Все города' },
+        ...((summary && summary.cities) || []).map((city) => ({ value: city, label: city })),
+    ], [summary]);
     const setFilter = (key) => (value) => setFilters((prev) => ({ ...prev, [key]: value || '' }));
     const filtered = activeFilterCount(filters) > 0;
+    const hiddenPicked = moreFilterCount(filters);
     const total = strip[0].count;
     const emptyTitle = filtered || search ? 'Ничего не нашлось'
         : total === 0 || !stage ? 'Запросов пока нет'
@@ -390,7 +493,7 @@ export default function RequestsList({
         setSearch('');
     };
 
-    const stageMenuItems = menu ? (stages || []).map((item) => ({
+    const stageMenuItems = menu ? (stages || []).filter((item) => !item.hidden || item.value === menu.request.stage).map((item) => ({
         key: item.value,
         label: item.label,
         checked: item.value === menu.request.stage,
@@ -415,27 +518,34 @@ export default function RequestsList({
                     )}
                 </label>
                 {/* Фильтры: на компьютере — в один ряд с поиском, на телефоне — сеткой в две колонки
-                    (обёртка там сетка, а шире 640 px её нет: display: contents). */}
+                    (обёртка там сетка, а шире 640 px её нет: display: contents). На виду — период, отдел,
+                    исполнитель и «Просроченные»; остальные — по кнопке «Ещё фильтры». */}
                 {full && (
                     <div className="grid w-full grid-cols-2 gap-2 sm:contents">
                         <div className="min-w-0 [&>div>button]:w-full sm:[&>div>button]:w-auto">
                             <IosDateRangePicker from={filters.from} to={filters.to} max={almatyToday()} presets={periodOptions()}
                                                 onChange={({ from, to }) => setFilters((prev) => ({ ...prev, from: from || '', to: to || '' }))} />
                         </div>
-                        {staff && authors.length > 1 && (
-                            <CustomSelect variant="ios" searchable value={filters.authorId} onChange={setFilter('authorId')}
-                                          options={authorOptions} className="min-w-0 sm:w-48" ariaLabel="Оператор" />
-                        )}
-                        {categoryOptions.length > 1 && (
-                            <CustomSelect variant="ios" searchable value={filters.categoryId} onChange={setFilter('categoryId')}
-                                          options={categoryOptions} className="min-w-0 sm:w-56" ariaLabel="Причина" />
-                        )}
-                        <CustomSelect variant="ios" value={filters.kind} onChange={setFilter('kind')}
-                                      options={KIND_FILTERS} className="min-w-0 sm:w-40" ariaLabel="Кто обращался" />
-                        {(destinations || []).length > 0 && (
+                        {destinationFilter.shown && (
                             <CustomSelect variant="ios" value={filters.destinationId} onChange={setFilter('destinationId')}
-                                          options={destinationOptions} className="min-w-0 sm:w-44" ariaLabel="Telegram-группа" />
+                                          options={destinationOptions} className="min-w-0 sm:w-44" ariaLabel="Отдел-получатель" />
                         )}
+                        {staff && (
+                            <CustomSelect variant="ios" searchable value={filters.assignee} onChange={setFilter('assignee')}
+                                          options={peopleOptions} className="min-w-0 sm:w-48" ariaLabel="Исполнитель" />
+                        )}
+                        <button type="button" aria-pressed={Boolean(filters.overdue)}
+                                onClick={() => setFilters((prev) => ({ ...prev, overdue: !prev.overdue }))}
+                                className={`inline-flex h-9 items-center justify-center gap-1.5 rounded-xl px-3 text-[13px] font-medium ring-1 ring-inset transition active:scale-[0.98] ${
+                                    filters.overdue ? 'bg-rose-50 text-rose-700 ring-rose-200' : 'bg-white text-slate-600 ring-slate-200/70 hover:bg-slate-50'}`}>
+                            <AlarmClock size={14} aria-hidden="true" /> Просроченные
+                        </button>
+                        <button type="button" aria-expanded={moreOpen} onClick={() => setMoreOpen((prev) => !prev)}
+                                className={`inline-flex h-9 items-center justify-center gap-1.5 rounded-xl px-3 text-[13px] font-medium ring-1 ring-inset transition active:scale-[0.98] ${
+                                    moreOpen || hiddenPicked ? 'bg-blue-50 text-blue-700 ring-blue-200' : 'bg-white text-slate-600 ring-slate-200/70 hover:bg-slate-50'}`}>
+                            <SlidersHorizontal size={14} aria-hidden="true" /> Ещё фильтры
+                            {hiddenPicked > 0 && <span className="tabular-nums">· {hiddenPicked}</span>}
+                        </button>
                         {filtered && (
                             <button type="button" onClick={() => setFilters(EMPTY_REQUEST_FILTERS)}
                                     className="justify-self-start rounded-lg px-2 py-1.5 text-[12.5px] font-medium text-blue-600 transition hover:bg-blue-50">
@@ -449,12 +559,42 @@ export default function RequestsList({
                         <CustomSelect variant="ios" value={sort} onChange={(value) => setSort(value || REQUEST_SORT_CREATED)}
                                       options={REQUEST_SORTS} className="min-w-0 flex-1 sm:w-48 sm:flex-none" ariaLabel="Порядок строк" />
                     )}
+                    {/* Выгрузка списком (17.12.2026, для главы ООЗ) — с теми же фильтрами и поиском. */}
+                    {canExport && full && (
+                        <button type="button" onClick={exportList} disabled={exporting} title="Выгрузить в Excel с этими фильтрами"
+                                className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-xl bg-white px-3 text-[13px] font-medium text-slate-700 ring-1 ring-slate-200/70 transition hover:bg-slate-50 disabled:opacity-60">
+                            {exporting ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />} Выгрузить
+                        </button>
+                    )}
                     <button type="button" onClick={() => load()} disabled={loading} aria-label="Обновить список" title="Обновить"
                             className="ml-auto grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-white text-slate-500 ring-1 ring-slate-200/70 transition hover:text-slate-700 disabled:opacity-60">
                         <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />
                     </button>
                 </div>
             </div>
+
+            {full && moreOpen && (
+                <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center">
+                    {typeOptions.length > 1 && (
+                        <CustomSelect variant="ios" searchable value={filters.typeId} onChange={setFilter('typeId')}
+                                      options={typeOptions} className="min-w-0 sm:w-52" ariaLabel="Тип запроса" />
+                    )}
+                    {cityOptions.length > 1 && (
+                        <CustomSelect variant="ios" searchable value={filters.city} onChange={setFilter('city')}
+                                      options={cityOptions} className="min-w-0 sm:w-44" ariaLabel="Город" />
+                    )}
+                    {staff && authors.length > 1 && (
+                        <CustomSelect variant="ios" searchable value={filters.authorId} onChange={setFilter('authorId')}
+                                      options={authorOptions} className="min-w-0 sm:w-48" ariaLabel="Автор" />
+                    )}
+                    {categoryOptions.length > 1 && (
+                        <CustomSelect variant="ios" searchable value={filters.categoryId} onChange={setFilter('categoryId')}
+                                      options={categoryOptions} className="min-w-0 sm:w-56" ariaLabel="Причина" />
+                    )}
+                    <CustomSelect variant="ios" value={filters.kind} onChange={setFilter('kind')}
+                                  options={KIND_FILTERS} className="min-w-0 sm:w-40" ariaLabel="Кто обращался" />
+                </div>
+            )}
 
             {failed && !rows && (
                 <div className={iosCard}>
@@ -480,15 +620,16 @@ export default function RequestsList({
                 <div className={`${iosCard} overflow-hidden transition-opacity ${loading ? 'opacity-60' : ''}`} aria-busy={loading}>
                     <div className={`hidden border-b border-slate-100 px-4 py-2 text-[12px] font-medium text-slate-400 md:grid md:gap-x-4 ${staff ? COLUMNS_STAFF : COLUMNS_OWN}`}>
                         <span>Запрос</span>
-                        <span>Причина и текст</span>
-                        <span>Кто обращался</span>
-                        {staff && <span>Оператор</span>}
-                        <span>Статус</span>
+                        <span>Тип, отдел и текст</span>
+                        <span>Клиент</span>
+                        {staff && <span>Автор и исполнитель</span>}
+                        <span>Статус и срок</span>
                     </div>
                     <div className="divide-y divide-slate-100">
                         {rows.map((request) => (
                             <RequestRow key={request.id} request={request} userId={userId} staff={staff} canMove={canMove}
-                                        onOpen={openRequest} onOpenMenu={openMenu} />
+                                        onOpen={openRequest} onOpenMenu={openMenu} onTake={take} taking={taking === request.id}
+                                        now={nowMs} />
                         ))}
                     </div>
                 </div>
@@ -508,7 +649,9 @@ export default function RequestsList({
                       bodyClassName="thin-scroll flex min-h-0 flex-1 flex-col sm:h-[min(78vh,760px)] sm:flex-none">
                 {open && (
                     <Thread key={open.id} api={api} requestId={open.id} variant="window" onChanged={onThreadChanged}
-                            toast={toast} limits={limits} userId={userId} stages={stages} />
+                            toast={toast} limits={limits} userId={userId} stages={stages} initialPanel={open.panel || null}
+                            onOpenCard={onOpenCard} categories={categories}
+                            onLeft={() => { setOpen(null); loadRef.current(!busyRef.current); }} />
                 )}
             </IosModal>
         </div>

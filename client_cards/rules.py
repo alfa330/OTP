@@ -525,10 +525,14 @@ STAGE_FAILED = 'failed'
 STAGE_RESOLVED = 'resolved'
 REQUEST_STAGES = (STAGE_NEW, STAGE_IN_WORK, STAGE_NEEDS_INFO, STAGE_DEVELOPERS, STAGE_ANALYSTS,
                   STAGE_TWO_GIS, STAGE_FAILED, STAGE_RESOLVED)
+# Подписи по умолчанию — основные статусы из ТЗ IC-370 (п. 5: «Новый, В работе, Требуется
+# информация, Решён, Отменён»; владелец 17.12.2026: «нужно сделать всё по ТЗ»). До IC-370 были
+# заголовки доски Битрикс24 («Новое обращение», «Сделка провалена», «Решено»). Отдел меняет
+# подписи у себя в «Настройках» (stage_labels), промежуточные стадии скрыты по умолчанию.
 REQUEST_STAGE_LABELS = {
-    STAGE_NEW: 'Новое обращение', STAGE_IN_WORK: 'В работе', STAGE_NEEDS_INFO: 'Требует информацию',
+    STAGE_NEW: 'Новый', STAGE_IN_WORK: 'В работе', STAGE_NEEDS_INFO: 'Требуется информация',
     STAGE_DEVELOPERS: 'Передано разработчикам', STAGE_ANALYSTS: 'Передано аналитикам',
-    STAGE_TWO_GIS: 'Передано в 2ГИС', STAGE_FAILED: 'Сделка провалена', STAGE_RESOLVED: 'Решено',
+    STAGE_TWO_GIS: 'Передано в 2ГИС', STAGE_FAILED: 'Отменён', STAGE_RESOLVED: 'Решён',
 }
 REQUEST_STAGES_CLOSED = (STAGE_FAILED, STAGE_RESOLVED)
 # О каких переносах автору запроса загорается «непрочитано»: от него ждут информацию или
@@ -550,13 +554,21 @@ def closed_status_for_stage(stage):
     return _CLOSED_STATUS.get(stage)
 
 
-def stage_label(stage):
-    return REQUEST_STAGE_LABELS.get(stage, stage or '')
+def stage_label(stage, labels=None):
+    """Подпись стадии: своя у отдела (настройки раздела, IC-370), иначе по умолчанию."""
+    own = (labels or {}).get(stage) if isinstance(labels, dict) else None
+    return own or REQUEST_STAGE_LABELS.get(stage, stage or '')
 
 
-def request_stages():
-    """Стадии для экрана: [{value, label}] в порядке колонок."""
-    return [{'value': stage, 'label': REQUEST_STAGE_LABELS[stage]} for stage in REQUEST_STAGES]
+def request_stages(labels=None, hidden=()):
+    """Стадии для экрана: [{value, label, hidden}] в порядке колонок.
+
+    hidden — промежуточные стадии, которые отдел у себя скрыл (STAGES_HIDEABLE): их нет в
+    меню статуса, но запрос, уже стоящий в такой стадии, по-прежнему подписан как надо.
+    """
+    hidden = set(hidden or ())
+    return [{'value': stage, 'label': stage_label(stage, labels), 'hidden': stage in hidden}
+            for stage in REQUEST_STAGES]
 
 
 # Вкладка «Запросы» раздела — список строками (владелец, 07.12.2026: «Раздел запросы надо
@@ -570,8 +582,10 @@ REQUEST_SORT_CREATED = 'created'
 REQUEST_SORT_OLDEST = 'oldest'
 REQUEST_SORT_UPDATED = 'updated'
 REQUEST_SORTS = (REQUEST_SORT_CREATED, REQUEST_SORT_OLDEST, REQUEST_SORT_UPDATED)
-# Фильтр «Группа»: запросы, которые никуда в Telegram не уходили (только в портале).
+# Фильтр «Отдел»: запросы без отдела-получателя (до IC-370 — «Без группы»: только в портале).
 DESTINATION_NONE = 'none'
+# Фильтр «Исполнитель»: запросы, которые ещё никто не принял в работу.
+ASSIGNEE_NONE = 'none'
 
 # Доставка запроса в Telegram-группу. none — запрос только на доске: группу оператор не
 # выбирал (её и нет у отдела), доставлять нечего.
@@ -587,6 +601,394 @@ REQUEST_BODY_LIMIT = 3500        # вместе с шапкой сообщени
 REQUEST_FILES_LIMIT = 6
 # Потолок файла — предел Bot API на отправку ботом (50 МБ): больше в группу не уйдёт.
 REQUEST_FILE_MAX_BYTES = 50 * 1024 * 1024
+
+
+# ─── Запросы между отделами (IC-370) ─────────────────────────────────────────
+#
+# Задача IC-370 (Тез КЦ, 08.12.2026): запросы из карточки клиента разбирают сами отделы —
+# L2, финансы, регионы, супервайзеры. Владелец, 17.12.2026: «недостающие моменты нужно
+# сделать, чтобы они были настраиваемыми» — кто в отделе, сроки, типы запросов и их поля,
+# названия статусов, пауза срока: всё это заводит руководитель в «Настройках», а не код.
+
+# Люди отдела-получателя (client_card_destination_members).
+MEMBER_EXECUTOR = 'executor'   # берёт запросы своего отдела в работу
+MEMBER_LEAD = 'lead'           # видит все запросы отдела, переназначает, узнаёт о просрочке
+MEMBER_ROLES = (MEMBER_EXECUTOR, MEMBER_LEAD)
+MEMBER_ROLE_LABELS = {MEMBER_EXECUTOR: 'Исполнитель', MEMBER_LEAD: 'Руководитель'}
+MEMBERS_LIMIT = 200
+
+
+def normalize_members(raw):
+    """Люди отдела из настроек: [{user_id, role}] → [(user_id, role)] без повторов.
+
+    Один человек — одна роль: повтор с другой ролью берётся последним (так выглядит
+    смена роли в списке). ValueError — текст для руководителя.
+    """
+    result = {}
+    for item in raw or ():
+        try:
+            user_id = int((item or {}).get('user_id'))
+        except (TypeError, ValueError, AttributeError):
+            raise ValueError('Сотрудник указан неверно')
+        if user_id <= 0:
+            raise ValueError('Сотрудник указан неверно')
+        role = (item or {}).get('role') or MEMBER_EXECUTOR
+        if role not in MEMBER_ROLES:
+            raise ValueError('Роль в отделе — исполнитель или руководитель')
+        result.pop(user_id, None)
+        result[user_id] = role
+    if len(result) > MEMBERS_LIMIT:
+        raise ValueError('В отделе не больше %d человек' % MEMBERS_LIMIT)
+    return list(result.items())
+
+
+# Сроки (п. 7 ТЗ): принять в работу и решить — в минутах; пусто — срока нет. У типа запроса
+# свой срок, иначе срок отдела. Потолок — месяц: дольше это уже не срок обработки.
+SLA_MAX_MIN = 30 * 24 * 60
+
+
+def normalize_sla_minutes(value):
+    """Срок из настроек: None — без срока, иначе целые минуты 1…месяц. ValueError — не число."""
+    if value in (None, ''):
+        return None
+    try:
+        minutes = int(round(float(str(value).replace(',', '.'))))
+    except (TypeError, ValueError):
+        raise ValueError('Срок — число минут')
+    if minutes <= 0:
+        return None
+    return min(minutes, SLA_MAX_MIN)
+
+
+def effective_sla(destination, request_type=None):
+    """(минут на принятие, минут на решение): у типа свой срок, иначе срок отдела."""
+    destination = destination or {}
+    request_type = request_type or {}
+    accept = request_type.get('accept_min') or destination.get('accept_min') or None
+    resolve = request_type.get('resolve_min') or destination.get('resolve_min') or None
+    return accept, resolve
+
+
+def due_at(start, minutes):
+    """Когда наступает срок: start + minutes. Срока нет — None."""
+    if not start or not minutes:
+        return None
+    return start + timedelta(minutes=int(minutes))
+
+
+def resume_due(resolve_due_at, paused_at, now):
+    """Срок решения после паузы «Требуется информация»: сдвигается на длину паузы."""
+    if not resolve_due_at or not paused_at:
+        return resolve_due_at
+    return resolve_due_at + max(timedelta(0), now - paused_at)
+
+
+OVERDUE_ACCEPT = 'accept'     # запрос не приняли в работу вовремя
+OVERDUE_RESOLVE = 'resolve'   # запрос не решили вовремя
+OVERDUE_LABELS = {OVERDUE_ACCEPT: 'Не принят вовремя', OVERDUE_RESOLVE: 'Срок решения прошёл'}
+
+
+def request_overdue(request, now):
+    """Что просрочено у запроса сейчас: OVERDUE_ACCEPT, OVERDUE_RESOLVE или None.
+
+    Закрытый запрос не просрочен. Срок решения на паузе («Требуется информация» в отделе,
+    где пауза включена) не идёт — его просрочки нет, пока ждут автора.
+    """
+    if not request or request.get('stage') in REQUEST_STAGES_CLOSED:
+        return None
+    accept_due = request.get('accept_due_at')
+    if accept_due and not request.get('accepted_at') and now > accept_due:
+        return OVERDUE_ACCEPT
+    resolve_due = request.get('resolve_due_at')
+    if resolve_due and not request.get('paused_at') and now > resolve_due:
+        return OVERDUE_RESOLVE
+    return None
+
+
+# Поля типа запроса (п. 1 ТЗ): «для каждого типа запроса настроить свои обязательные поля,
+# чтобы получающий отдел сразу получал необходимые данные». Ключ поля постоянный — правка
+# подписи не рвёт связь со старыми запросами; запрос хранит снимок подписи и значения.
+FIELD_TEXT = 'text'
+FIELD_NUMBER = 'number'
+FIELD_DATE = 'date'
+FIELD_CHOICE = 'choice'
+FIELD_KINDS = (FIELD_TEXT, FIELD_NUMBER, FIELD_DATE, FIELD_CHOICE)
+FIELD_KIND_LABELS = {FIELD_TEXT: 'Текст', FIELD_NUMBER: 'Число', FIELD_DATE: 'Дата', FIELD_CHOICE: 'Выбор из списка'}
+# Ветки причин, по которым окно запроса подставляет отдел-получатель и тип (17.12.2026,
+# владелец: «сделай выбор категорий более удобным»). В дереве Тез КЦ отдел и тип уже названы
+# причиной: «Запрос → L2 (ООЗ) → Финансовые запросы → Разморозка баланса». Отдел привязывают
+# к ветке «L2 (ООЗ)», тип — к «Финансовые запросы»; выбранная в карточке причина или любая
+# её подтема подставляет их сама. Связь — id причины: переименование ветки её не рвёт.
+CATEGORY_LINKS_LIMIT = 50
+
+
+def normalize_category_ids(raw, index):
+    """Ветки причин из настроек → отсортированные id без повторов.
+
+    index — {id: {'parent_id', ...}} справочник причин отдела. ValueError — причины нет в
+    справочнике этого отдела (чужой отдел или удалена) или веток слишком много.
+    """
+    if raw in (None, ''):
+        return []
+    if not isinstance(raw, (list, tuple)):
+        raise ValueError('Ветки причин — список')
+    result = set()
+    for item in raw:
+        try:
+            category_id = int(item)
+        except (TypeError, ValueError):
+            raise ValueError('Ветка причин указана неверно')
+        if category_id not in (index or {}):
+            raise ValueError('Такой причины нет в справочнике отдела')
+        result.add(category_id)
+    if len(result) > CATEGORY_LINKS_LIMIT:
+        raise ValueError('Веток причин — не больше %d' % CATEGORY_LINKS_LIMIT)
+    return sorted(result)
+
+
+TYPE_FIELDS_LIMIT = 12
+FIELD_LABEL_LIMIT = 80
+FIELD_OPTIONS_LIMIT = 30
+FIELD_VALUE_LIMIT = 500
+_FIELD_KEY = re.compile(r'^f\d{1,4}$')
+
+
+def normalize_type_fields(raw):
+    """Поля типа из настроек → [{key, label, kind, required, options}].
+
+    Присланный ключ сохраняется (поле переименовали, а не завели заново); нового поля ключ
+    — следующий свободный «fN». ValueError — текст для руководителя.
+    """
+    items = list(raw or ())
+    if len(items) > TYPE_FIELDS_LIMIT:
+        raise ValueError('У типа не больше %d полей' % TYPE_FIELDS_LIMIT)
+    used = {str(item.get('key')) for item in items
+            if isinstance(item, dict) and _FIELD_KEY.match(str(item.get('key') or ''))}
+    counter = 0
+    result, labels = [], set()
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError('Поле типа указано неверно')
+        label = clean_text(item.get('label'), FIELD_LABEL_LIMIT)
+        if not label:
+            raise ValueError('Напишите название поля')
+        if label.lower() in labels:
+            raise ValueError('Поле «%s» уже есть у этого типа' % label)
+        labels.add(label.lower())
+        kind = item.get('kind') or FIELD_TEXT
+        if kind not in FIELD_KINDS:
+            raise ValueError('Вид поля «%s» указан неверно' % label)
+        key = str(item.get('key') or '')
+        if not _FIELD_KEY.match(key) or key in {entry['key'] for entry in result}:
+            while True:
+                counter += 1
+                key = 'f%d' % counter
+                if key not in used:
+                    used.add(key)
+                    break
+        options = []
+        if kind == FIELD_CHOICE:
+            seen = set()
+            for option in item.get('options') or ():
+                text = clean_text(option, FIELD_LABEL_LIMIT)
+                if text and text.lower() not in seen:
+                    seen.add(text.lower())
+                    options.append(text)
+            if len(options) < 2:
+                raise ValueError('У поля «%s» нужно хотя бы два варианта' % label)
+            if len(options) > FIELD_OPTIONS_LIMIT:
+                raise ValueError('У поля «%s» не больше %d вариантов' % (label, FIELD_OPTIONS_LIMIT))
+        result.append({'key': key, 'label': label, 'kind': kind, 'required': bool(item.get('required')),
+                       'options': options})
+    return result
+
+
+def request_field_values(definitions, raw_values):
+    """Значения полей типа от оператора → (снимок, ошибки).
+
+    снимок — [{key, label, kind, value}] заполненных полей в порядке типа: подпись едет в
+    запрос, чтобы переименование поля не переписало прошлые запросы. ошибки — {key: текст}
+    для обязательных пустых и неверно заполненных полей (экран красит их у самого поля).
+    """
+    values = raw_values if isinstance(raw_values, dict) else {}
+    snapshot, errors = [], {}
+    for field in definitions or ():
+        key = field.get('key')
+        raw = values.get(key)
+        text = clean_text(raw, FIELD_VALUE_LIMIT) if not isinstance(raw, (int, float)) else str(raw)
+        if not text:
+            if field.get('required'):
+                errors[key] = 'Заполните поле «%s»' % field.get('label')
+            continue
+        kind = field.get('kind') or FIELD_TEXT
+        if kind == FIELD_NUMBER:
+            try:
+                number = float(text.replace(' ', '').replace(',', '.'))
+            except ValueError:
+                errors[key] = 'В поле «%s» нужно число' % field.get('label')
+                continue
+            if number != number or number in (float('inf'), float('-inf')):
+                errors[key] = 'В поле «%s» нужно число' % field.get('label')
+                continue
+            text = ('%d' % number) if number == int(number) else ('%s' % round(number, 4)).rstrip('0')
+        elif kind == FIELD_DATE:
+            try:
+                text = datetime.strptime(text[:10], '%Y-%m-%d').date().isoformat()
+            except ValueError:
+                errors[key] = 'В поле «%s» нужна дата' % field.get('label')
+                continue
+        elif kind == FIELD_CHOICE:
+            options = field.get('options') or []
+            match = next((option for option in options if option.lower() == text.lower()), None)
+            if match is None:
+                errors[key] = 'В поле «%s» выберите вариант из списка' % field.get('label')
+                continue
+            text = match
+        snapshot.append({'key': key, 'label': field.get('label'), 'kind': kind, 'value': text})
+    return snapshot, errors
+
+
+# Номер заказа (п. 1 ТЗ): «если запрос касается конкретной поездки — указать номер заказа».
+ORDER_NUMBER_LIMIT = 64
+_ORDER_NUMBER = re.compile(r'^[0-9A-Za-zА-Яа-яЁё#/_.\-]+$')
+
+
+def clean_order_number(value):
+    """Номер заказа без пробелов по краям и внутри. None — не указан; ValueError — не номер."""
+    text = re.sub(r'\s+', '', str(value or ''))
+    if not text:
+        return None
+    if len(text) > ORDER_NUMBER_LIMIT or not _ORDER_NUMBER.match(text):
+        raise ValueError('Номер заказа — цифры и буквы, без лишних знаков')
+    return text
+
+
+# Статусы (п. 5 ТЗ): «Новый, В работе, Требуется информация, Решён, Отменён» — обязательные,
+# скрыть их нельзя. Промежуточные «Передано …» пришли с доски ООЗ в Битрикс24 (19.11.2026) —
+# отдел скрывает их у себя, если не пользуется. Названия статусов отдел может поменять на свои.
+STAGES_HIDEABLE = (STAGE_DEVELOPERS, STAGE_ANALYSTS, STAGE_TWO_GIS)
+STAGE_LABEL_LIMIT = 40
+
+
+def normalize_stage_labels(raw):
+    """Свои названия статусов: {стадия: название} только для известных стадий; пустое
+    название — вернуть стандартное (ключ выпадает)."""
+    result = {}
+    for stage, label in (raw.items() if isinstance(raw, dict) else ()):
+        if stage not in REQUEST_STAGES:
+            continue
+        text = clean_text(label, STAGE_LABEL_LIMIT)
+        if text and text != REQUEST_STAGE_LABELS[stage]:
+            result[stage] = text
+    return result
+
+
+def normalize_hidden_stages(raw):
+    """Скрытые промежуточные стадии в порядке доски; обязательные скрыть нельзя."""
+    picked = set(raw or ())
+    return [stage for stage in STAGES_HIDEABLE if stage in picked]
+
+
+# Итог (п. 5): «при завершении запроса обязательно заполняется результат решения»; у отмены —
+# причина. Хранится в запросе (resolution) и строкой истории.
+RESOLUTION_LIMIT = 2000
+RESOLUTION_MIN = 3
+STAGES_NEED_RESOLUTION = (STAGE_RESOLVED, STAGE_FAILED)
+
+
+def resolution_problem(stage, text):
+    """Чего не хватает, чтобы закрыть запрос: None — можно."""
+    if stage not in STAGES_NEED_RESOLUTION:
+        return None
+    if len(clean_text(text, RESOLUTION_LIMIT)) >= RESOLUTION_MIN:
+        return None
+    return ('Напишите результат решения — его увидит автор запроса' if stage == STAGE_RESOLVED
+            else 'Напишите причину отмены — её увидит автор запроса')
+
+
+# Кто видит все запросы отдела, из которого их создают (п. 2: «доступ руководителей и
+# супервайзеров настраивается отдельно по ролям»). По умолчанию — оба, как было до IC-370.
+SEE_ALL_HEAD = 'head'
+SEE_ALL_SV = 'sv'
+SEE_ALL_ROLES = (SEE_ALL_HEAD, SEE_ALL_SV)
+
+
+def normalize_see_all(raw):
+    picked = set(raw or ())
+    return [role for role in SEE_ALL_ROLES if role in picked]
+
+
+# Строки истории запроса (п. 9): «кто и когда создал запрос, принял его, изменил статус,
+# переназначил или завершил». Стадия — по-прежнему строкой stage; остальное — event.
+MESSAGE_EVENT = 'event'
+EVENT_TAKEN = 'taken'              # принял(а) в работу
+EVENT_ASSIGNED = 'assigned'        # назначил(а) ответственного (note — кого)
+EVENT_TRANSFERRED = 'transferred'  # передал(а) в другой отдел (note — «откуда → куда»)
+EVENT_REOPENED = 'reopened'        # автор вернул(а) в работу (note — почему)
+EVENT_SENT = 'sent'                # переданный запрос ушёл в Telegram-группу нового отдела (note — группа)
+EVENT_JOINED = 'joined'            # присоединился(-ась) к запросу (17.12.2026)
+EVENT_LEFT = 'left'                # перестал(а) следить за запросом
+EVENT_TOPIC_CORRECTED = 'topic'    # исправил(а) причину (note — «было → стало»)
+EVENTS = (EVENT_TAKEN, EVENT_ASSIGNED, EVENT_TRANSFERRED, EVENT_REOPENED, EVENT_SENT, EVENT_JOINED, EVENT_LEFT,
+          EVENT_TOPIC_CORRECTED)
+EVENT_LABELS = {
+    EVENT_TAKEN: 'принял(а) в работу', EVENT_ASSIGNED: 'назначил(а) ответственного',
+    EVENT_TRANSFERRED: 'передал(а) в другой отдел', EVENT_REOPENED: 'вернул(а) в работу',
+    EVENT_SENT: 'Запрос отправлен в группу', EVENT_JOINED: 'присоединился(-ась) к запросу',
+    EVENT_LEFT: 'больше не следит за запросом', EVENT_TOPIC_CORRECTED: 'исправил(а) причину',
+}
+NOTE_LIMIT = 2000
+
+# Уведомления тем, кто разбирает запросы (п. 6): «при поступлении нового запроса, назначении
+# исполнителя, запросе дополнительной информации, получении ответа и завершении обработки».
+# Автору (ответ, «Требуется информация», закрытие) — его «непрочитано» в самом запросе.
+NOTICE_NEW = 'new'              # новый запрос в отделе (или переданный из другого отдела)
+NOTICE_ASSIGNED = 'assigned'    # назначили ответственным
+NOTICE_REPLY = 'reply'          # автор написал по запросу или вернул его в работу
+NOTICE_OVERDUE = 'overdue'      # срок прошёл (п. 7: ответственному и руководителю)
+# Новое в запросе, к которому человек присоединился сам (владелец, 17.12.2026): сообщение в
+# переписке, статус, ответственный, передача, исправленная категория.
+NOTICE_UPDATE = 'update'
+NOTICE_KINDS = (NOTICE_NEW, NOTICE_ASSIGNED, NOTICE_REPLY, NOTICE_OVERDUE, NOTICE_UPDATE)
+NOTICE_LABELS = {
+    NOTICE_NEW: 'Новый запрос', NOTICE_ASSIGNED: 'Вас назначили ответственным',
+    NOTICE_REPLY: 'Автор написал по запросу', NOTICE_OVERDUE: 'Срок прошёл',
+    NOTICE_UPDATE: 'Новое в запросе',
+}
+# Виды, которые получают те, кто разбирает запросы отделов; NOTICE_UPDATE — любой участник.
+HANDLER_NOTICE_KINDS = (NOTICE_NEW, NOTICE_ASSIGNED, NOTICE_REPLY, NOTICE_OVERDUE)
+# Копия в Telegram — каждый включает себе сам (client_card_notify_prefs); answer — автору:
+# ответ, просьба уточнить, запрос закрыт.
+TG_ANSWER = 'answer'
+TELEGRAM_KINDS = NOTICE_KINDS + (TG_ANSWER,)
+TELEGRAM_KIND_LABELS = {
+    NOTICE_NEW: 'Новые запросы в моих отделах', NOTICE_ASSIGNED: 'Меня назначили ответственным',
+    NOTICE_REPLY: 'Автор написал по запросу, который я веду', NOTICE_OVERDUE: 'Просрочка запросов',
+    NOTICE_UPDATE: 'Новое в запросах, к которым я присоединился',
+    TG_ANSWER: 'Ответы и статусы по моим запросам',
+}
+
+
+def normalize_telegram_kinds(raw):
+    picked = set(raw or ())
+    return [kind for kind in TELEGRAM_KINDS if kind in picked]
+
+
+# Звук уведомлений (владелец, 17.12.2026: «звуковое уведомление, когда запрос обрабатывается и
+# поступает, так же выбор нескольких мелодий»). Мелодии играет сам браузер (Web Audio, без
+# файлов) — здесь только их имена: экран и сервер сверяют выбор по одному списку.
+SOUND_NAMES = ('chime', 'ping', 'double', 'rise', 'soft')
+SOUND_LABELS = {'chime': 'Колокольчик', 'ping': 'Короткий сигнал', 'double': 'Двойной',
+                'rise': 'Восходящий', 'soft': 'Мягкий'}
+SOUND_DEFAULT = 'chime'
+
+
+def normalize_sound_name(raw):
+    """Мелодия из настроек: из списка, иначе ValueError — экран её не предлагал."""
+    name = str(raw or '').strip().lower()
+    if name not in SOUND_NAMES:
+        raise ValueError('Такой мелодии нет')
+    return name
 
 
 # ─── Настройки отдела ────────────────────────────────────────────────────────

@@ -32,13 +32,18 @@ JOURNAL_PAGE = 50
 
 
 class CardError(Exception):
-    """Действие выполнить нельзя. message — человеку, code — экрану, status — HTTP."""
+    """Действие выполнить нельзя. message — человеку, code — экрану, status — HTTP.
 
-    def __init__(self, message, code='CARD_ERROR', status=400):
+    fields — что не так с какими полями формы ({поле: текст}): экран красит их у самого поля
+    (правило портала «чего не хватает — красным у поля»).
+    """
+
+    def __init__(self, message, code='CARD_ERROR', status=400, fields=None):
         super().__init__(message)
         self.message = message
         self.code = code
         self.status = status
+        self.fields = fields or None
 
 
 def _spawn_thread(work):
@@ -516,9 +521,21 @@ class ClientCardsService:
         return cards, has_more, names, requests
 
     def card_detail(self, ctx, card_id):
-        """Обращение целиком: карточка, аккаунт, запросы — открыть из истории или журнала."""
+        """Обращение целиком: карточка, аккаунт, запросы — открыть из истории или журнала.
+
+        Карточку клиента открывает и тот, кто разбирает запрос из неё (IC-370, п. 3: «из списка
+        должна открываться карточка запроса с возможностью перейти в карточку клиента»), даже
+        если он из другого отдела портала: видит запрос — видит и звонок, из которого он создан.
+        """
         with self._cursor() as cursor:
-            card = self._card_for(cursor, ctx, card_id, edit=False)
+            try:
+                card = self._card_for(cursor, ctx, card_id, edit=False)
+            except CardError as error:
+                if error.status != 403:
+                    raise
+                card = queries.get_card(cursor, card_id)
+                if not any(access.can_view_request(ctx, item) for item in queries.requests_of_card(cursor, card_id)):
+                    raise
             account = queries.get_account(cursor, card['account_id']) if card['account_id'] else None
             requests = queries.card_requests(cursor, [card_id]).get(card_id, [])
             parent = queries.get_card(cursor, card['parent_id']) if card['parent_id'] else None
@@ -557,41 +574,98 @@ class ClientCardsService:
             raise CardError('%s — запрос не отправлен' % error, 'REQUEST_STORAGE', 503)
         return stored
 
-    def create_request(self, ctx, *, card_id, destination_id=None, body, uploads=None):
-        """Запрос в другой отдел прямо из карточки (задача #335, п. 6–7).
+    def _request_form(self, cursor, card, *, destination_id, type_id, field_values, order_number, body, uploads):
+        """Проверка формы запроса (п. 1 ТЗ IC-370) — всё сразу, чтобы экран показал красным
+        каждое незаполненное поле, а не одно за другим.
 
-        Запрос встаёт на доску «Запросы» отдела — в «Новое обращение»; дальше его ведут те,
-        кто разбирает доску (владелец, 19.11.2026). Выбрана Telegram-группа — туда ещё уходит
-        сообщение с причиной обращения, аккаунтом, номером и текстом оператора; файлы —
-        следом реплаями на него. Возвращает (запрос, ошибка доставки): Telegram недоступен —
-        запрос сохранён и отправляется повторно кнопкой.
+        Возвращает (отдел, тип, снимок полей, номер заказа). CardError с fields — что не так.
+        Отдел обязателен, если так решил руководитель (destination_required); у отдела с
+        типами запросов тип обязателен; у типа — свои обязательные поля, номер заказа и файл.
         """
+        problems = {}
         text = rules.clean_text(body, rules.REQUEST_BODY_LIMIT)
         if len(text) < 3:
-            raise CardError('Напишите, что нужно от отдела', 'REQUEST_EMPTY')
+            problems['body'] = 'Напишите, что нужно от отдела'
+        settings = queries.get_settings(cursor, card['department_id']) or {}
+        destination = None
+        if destination_id:
+            destination = queries.get_destination(cursor, destination_id)
+            if (not destination or destination['department_id'] != card['department_id']
+                    or not destination['is_active']):
+                raise CardError('Такого отдела для запросов нет — выберите другой', 'REQUEST_BAD_DESTINATION',
+                                fields={'destination': 'Выберите отдел из списка'})
+        elif settings.get('destination_required'):
+            active = queries.destinations(cursor, card['department_id'])
+            if active:
+                problems['destination'] = 'Выберите отдел, которому адресован запрос'
+        request_type = None
+        types = queries.request_types(cursor, [destination['id']]) if destination else []
+        if type_id:
+            request_type = next((item for item in types if item['id'] == int(type_id)), None)
+            if request_type is None:
+                raise CardError('Такого типа запроса у отдела нет — выберите другой', 'REQUEST_BAD_TYPE',
+                                fields={'type': 'Выберите тип из списка'})
+        elif types:
+            problems['type'] = 'Выберите тип запроса'
+        snapshot = []
+        if request_type:
+            snapshot, field_problems = rules.request_field_values(request_type['fields'], field_values)
+            for key, message in field_problems.items():
+                problems['field:%s' % key] = message
+        try:
+            order = rules.clean_order_number(order_number)
+        except ValueError as error:
+            order = None
+            problems['order_number'] = str(error)
+        if request_type and request_type['order_required'] and not order and 'order_number' not in problems:
+            problems['order_number'] = 'Укажите номер заказа'
+        if request_type and request_type['files_required'] and not uploads:
+            problems['files'] = 'Приложите файл или скриншот'
+        if problems:
+            # Одна причина — её текстом (и прежним кодом у пустого текста); несколько — общий отказ.
+            first = next(iter(problems.values()))
+            code = 'REQUEST_EMPTY' if list(problems) == ['body'] else 'REQUEST_INVALID'
+            message = first if len(problems) == 1 else 'Заполните отмеченные поля'
+            raise CardError(message, code, fields=problems)
+        return destination, request_type, snapshot, order
+
+    def create_request(self, ctx, *, card_id, destination_id=None, body, uploads=None, type_id=None,
+                       field_values=None, order_number=None, topic=None):
+        """Запрос в другой отдел прямо из карточки (задача #335, п. 6–7; IC-370, п. 1).
+
+        Запрос встаёт в очередь отдела-получателя — в «Новый»; дальше его принимают в работу
+        люди отдела (владелец, 19.11.2026 и IC-370). Данные клиента, номер, город, автор и время
+        берутся из карточки сами; оператор выбирает отдел и тип, заполняет поля типа и, если
+        запрос о поездке, номер заказа. У отдела есть Telegram-группа — туда ещё уходит сообщение
+        с причиной, аккаунтом, номером и текстом оператора; файлы — следом реплаями на него.
+        Возвращает (запрос, ошибка доставки): Telegram недоступен — запрос сохранён и
+        отправляется повторно кнопкой.
+        """
         uploads = self._check_uploads(uploads)
+        text = rules.clean_text(body, rules.REQUEST_BODY_LIMIT)
         with self._cursor() as cursor:
             card = self._card_for(cursor, ctx, card_id, edit=True, live=True)
-            destination = None
-            if destination_id:
-                destination = queries.get_destination(cursor, destination_id)
-                if (not destination or destination['department_id'] != card['department_id']
-                        or not destination['is_active']):
-                    raise CardError('Такой группы для запросов нет — выберите другую', 'REQUEST_BAD_DESTINATION')
-                if not destination['is_ready']:
-                    raise CardError('У отдела «%s» не привязана Telegram-группа — запрос отправить некуда'
-                                    % destination['title'], 'REQUEST_NO_CHAT', 409)
+            destination, request_type, snapshot, order = self._request_form(
+                cursor, card, destination_id=destination_id, type_id=type_id, field_values=field_values,
+                order_number=order_number, body=body, uploads=uploads)
+            account = queries.get_account(cursor, card['account_id']) if card['account_id'] else None
+        # Запрос — о своей причине карточки (владелец, 17.12.2026: «отдельный запрос на каждую
+        # причину»): topic — какая из причин; без неё — первая, как до этого.
+        topic = self._card_topic(card, topic)
         stored = self._store_uploads(uploads)
         now = self._now()
-        topic = card['topics'][0] if card['topics'] else None
         # Причина в запросе — полным путём: «Запрос → Проблема с заказом → Не может завершить заказ».
         topic_title = (rules.topic_path_text(topic['path']) or None) if topic else None
+        accept_min, resolve_min = rules.effective_sla(destination, request_type)
+        city = card.get('city') or (account or {}).get('city') or None
         try:
             with self._cursor() as cursor:
                 request_id = queries.create_request(
                     cursor, department_id=card['department_id'], card_id=card['id'], destination=destination,
                     body=text, account_id=card['account_id'], phone=card['phone'], topic_title=topic_title,
-                    by=ctx['user_id'], by_name=ctx['name'], now=now)
+                    by=ctx['user_id'], by_name=ctx['name'], now=now, request_type=request_type, fields=snapshot,
+                    order_number=order, city=city, accept_due_at=rules.due_at(now, accept_min),
+                    resolve_due_at=rules.due_at(now, resolve_min), topic=topic)
                 # Первая строка переписки — сам запрос: он виден в нити и до доставки, а после
                 # неё получает номер сообщения в группе (по нему находится ответ).
                 queries.add_message(cursor, request_id=request_id, direction='out', now=now, body=text,
@@ -599,11 +673,52 @@ class ClientCardsService:
                 for item in stored:
                     queries.add_message(cursor, request_id=request_id, direction='out', now=now,
                                         author_user_id=ctx['user_id'], author_name=ctx['name'], file=item)
+                # Новый запрос — всем людям отдела-получателя (п. 6: «при поступлении нового запроса»);
+                # без отдела — тем, кто ведёт доску отдела поимённо (ООЗ): его некому больше заметить.
+                people = (queries.queue_people(cursor, destination['id']) if destination
+                          else self._board_people(cursor, card['department_id']))
+                queries.add_notices(cursor, request_id, people, rules.NOTICE_NEW, now=now, exclude=ctx['user_id'])
         except Exception:
             files.drop(self._gcs, [item['ref'] for item in stored])
             raise
-        error = self.deliver_request(request_id)[1] if destination else None
+        error = self.deliver_request(request_id)[1] if destination and destination.get('chat_id') else None
         return self.request_detail(ctx, request_id), error
+
+    @staticmethod
+    def _card_topic(card, wanted):
+        """Причина карточки, о которой запрос: wanted {category_id, subcategory_id} — одна из причин
+        карточки (иначе CardError), None — первая причина или None, если причин нет."""
+        topics = card.get('topics') or []
+        if not wanted:
+            return topics[0] if topics else None
+        try:
+            category_id = int(wanted.get('category_id'))
+            raw_sub = wanted.get('subcategory_id')
+            subcategory_id = int(raw_sub) if raw_sub not in (None, '') else None
+        except (TypeError, ValueError, AttributeError):
+            raise CardError('Причина запроса указана неверно', 'REQUEST_BAD_TOPIC')
+        for item in topics:
+            if item['category_id'] == category_id and item.get('subcategory_id') == subcategory_id:
+                return item
+        raise CardError('Этой причины нет в карточке — сохраните карточку и откройте окно заново',
+                        'REQUEST_BAD_TOPIC')
+
+    @staticmethod
+    def _board_people(cursor, department_id):
+        """Кто ведёт доску отдела поимённо (access.BOARD_USER_IDS) и работает: им — новые запросы
+        без отдела-получателя."""
+        code = queries.department_code(cursor, department_id)
+        ids = access.BOARD_USER_IDS.get(code, ())
+        return sorted(queries.existing_user_ids(cursor, list(ids))) if ids else []
+
+    @staticmethod
+    def _notify_participants(cursor, request, *, now, exclude):
+        """Новое в запросе — присоединившимся (NOTICE_UPDATE): кроме того, кто это сделал, автора
+        (у него своё «непрочитано») и ответственного (ему — свои уведомления)."""
+        skip = {int(x) for x in (exclude, request.get('created_by'), request.get('assignee_id')) if x}
+        people = [int(x) for x in (request.get('participant_ids') or ()) if x and int(x) not in skip]
+        if people:
+            queries.add_notices(cursor, request['id'], people, rules.NOTICE_UPDATE, now=now)
 
     def _send_following(self, chat_id, send):
         """Отправка с переездом группы: (result, error, чат, в который ушло).
@@ -636,10 +751,11 @@ class ClientCardsService:
             request = queries.get_request(cursor, request_id)
             if not request:
                 return False, 'Запрос не найден'
-            # Запрос только на доске: в Telegram ему уходить некуда, и это не сбой.
+            # Запрос только в портале: в Telegram ему уходить некуда, и это не сбой.
             if request['delivery_status'] == rules.DELIVERY_NONE:
                 return True, None
-            destination = queries.get_destination(cursor, request['destination_id'])
+            destination = queries.get_destination(cursor, request['destination_id']) \
+                if request['destination_id'] else None
             account = queries.get_account(cursor, request['account_id']) if request['account_id'] else None
             messages = queries.request_messages(cursor, request_id)
         chat_id = request['tg_chat_id'] or (destination or {}).get('chat_id')
@@ -655,7 +771,9 @@ class ClientCardsService:
             text = telegram.build_request_message(
                 request_id=request_id, destination_title=request['destination_title'], body=request['body'],
                 account=account, phone=request['phone'], topic_title=request['topic_title'],
-                author_name=request['created_by_name'], mentions=mentions, admin_url=self._tez.admin_url())
+                author_name=request['created_by_name'], mentions=mentions, admin_url=self._tez.admin_url(),
+                type_title=request.get('type_title'), fields=request.get('fields'),
+                order_number=request.get('order_number'))
             result, error, chat_id = self._send_following(
                 chat_id, lambda target: transport.send_message(target, text))
             now = self._now()
@@ -664,13 +782,20 @@ class ClientCardsService:
                     queries.set_delivery(cursor, request_id, status='failed', error=str(error), now=now)
                 return False, str(error)
             root_id = result.get('message_id')
+            # Строка, по которой ответ группы найдёт запрос, — сам запрос (первое сообщение нити).
+            # Он уже уходил в группу другого отдела (запрос передали) — прежнюю связь не трогаем:
+            # ответ в старой группе тоже найдёт запрос; новую группу помнит строка истории.
             root_row = next((item for item in messages if item['direction'] == 'out' and not item['file_ref']),
                             None)
             with self._cursor() as cursor:
                 queries.set_delivery(cursor, request_id, status='sent', chat_id=chat_id, message_id=root_id,
                                      error=None, now=now)
-                if root_row:
+                if root_row and not root_row['tg_message_id']:
                     queries.set_message_tg(cursor, root_row['id'], chat_id=chat_id, tg_message_id=root_id)
+                else:
+                    queries.add_message(cursor, request_id=request_id, direction=rules.MESSAGE_EVENT, now=now,
+                                        body=rules.EVENT_SENT, note=request.get('tg_chat_title'),
+                                        tg_chat_id=chat_id, tg_message_id=root_id)
 
         failed = self._send_files(request_id, chat_id, root_id,
                                   [item for item in messages
@@ -704,8 +829,8 @@ class ClientCardsService:
                 queries.set_message_tg(cursor, item['id'], chat_id=chat_id, tg_message_id=result.get('message_id'))
         return first_error
 
-    def _request_for(self, cursor, ctx, request_id, *, act=False):
-        request = queries.get_request(cursor, request_id)
+    def _request_for(self, cursor, ctx, request_id, *, act=False, for_update=False):
+        request = queries.get_request(cursor, request_id, for_update=for_update)
         if not request:
             raise CardError('Запрос не найден', 'REQUEST_NOT_FOUND', 404)
         allowed = access.can_act_on_request(ctx, request) if act else access.can_view_request(ctx, request)
@@ -714,32 +839,137 @@ class ClientCardsService:
         return request
 
     def request_detail(self, ctx, request_id, *, seen=True):
-        """Запрос с перепиской. Автор, открыв его, гасит своё «непрочитано»."""
+        """Запрос с перепиской и тем, что человек может с ним сделать.
+
+        Открыв запрос, автор гасит своё «непрочитано», а получатель — свои уведомления по нему.
+        """
         now = self._now()
         with self._cursor() as cursor:
             request = self._request_for(cursor, ctx, request_id)
             if seen and request['created_by'] == ctx['user_id'] and request['author_unread_count']:
                 queries.mark_seen(cursor, request_id, ctx['user_id'], now=now)
                 request['author_unread_count'] = 0
+            if seen:
+                queries.mark_notices_seen(cursor, request_id, ctx['user_id'], now=now)
             messages = queries.request_messages(cursor, request_id)
             account = queries.get_account(cursor, request['account_id']) if request['account_id'] else None
+            settings = queries.get_settings(cursor, request['department_id']) or {}
+            can_assign = access.can_assign(ctx, request)
+            can_transfer = access.can_transfer(ctx, request)
+            # Кого можно назначить — работающие люди отдела-получателя; куда передать — другие
+            # отделы того же раздела, которые операторам предлагаются.
+            members = []
+            if can_assign and request['destination_id']:
+                people = queries.destination_members(cursor, [request['destination_id']]).get(
+                    request['destination_id'], [])
+                members = [item for item in people if item['working']]
+            targets = []
+            if can_transfer:
+                targets = [item for item in queries.destinations(cursor, request['department_id'])
+                           if item['id'] != request['destination_id']]
+            participants = queries.request_participants(cursor, request_id)
         return {'request': request, 'messages': messages, 'account': account,
                 'can_act': access.can_act_on_request(ctx, request),
-                'can_move': access.can_move_request(ctx, request)}
+                'can_move': access.can_move_request(ctx, request),
+                'can_take': access.can_take(ctx, request),
+                'can_assign': can_assign, 'can_transfer': can_transfer,
+                'can_reopen': access.can_reopen(ctx, request),
+                # Присоединиться к запросу и исправить его причину (17.12.2026).
+                'participants': participants, 'joined': access.is_participant(ctx, request),
+                'can_join': access.can_join(ctx, request),
+                'can_correct_topic': access.can_correct_topic(ctx, request),
+                'members': members, 'targets': targets,
+                'labels': settings.get('stage_labels') or {}, 'hidden': settings.get('stages_hidden') or []}
 
-    def _request_scope(self, ctx, department_id):
-        """(отделы, только свои) для списка и доски: кто ведёт доску отдела — видит все его
-        запросы, остальные — свои."""
+    def join_request(self, ctx, request_id):
+        """«Присоединиться к запросу» (владелец, 17.12.2026): следить за ним — уведомления о новом,
+        писать в общую переписку. Строкой истории — кто присоединился."""
+        now = self._now()
+        with self._cursor() as cursor:
+            request = self._request_for(cursor, ctx, request_id)
+            if not access.can_join(ctx, request):
+                if access.is_participant(ctx, request):
+                    return self.request_detail(ctx, request_id, seen=False)
+                raise CardError('Присоединиться к этому запросу нельзя', 'REQUEST_JOIN_FORBIDDEN', 403)
+            if queries.add_participant(cursor, request_id, ctx['user_id'], now=now):
+                self._event(cursor, ctx, request_id, rules.EVENT_JOINED, now=now)
+        return self.request_detail(ctx, request_id)
+
+    def leave_request(self, ctx, request_id):
+        """Перестать следить за запросом. Видеть его человек может и дальше, если видел до этого."""
+        now = self._now()
+        with self._cursor() as cursor:
+            request = self._request_for(cursor, ctx, request_id)
+            if queries.remove_participant(cursor, request_id, ctx['user_id']):
+                self._event(cursor, ctx, request_id, rules.EVENT_LEFT, now=now)
+                queries.mark_notices_seen(cursor, request_id, ctx['user_id'], now=now)
+        try:
+            return self.request_detail(ctx, request_id)
+        except CardError as failure:
+            if failure.status != 403:
+                raise
+        # Без участия запрос ему больше не виден — экран закрывает окно.
+        return {'request': request, 'messages': [], 'account': None, 'left': True}
+
+    def correct_topic(self, ctx, request_id, *, category_id, subcategory_id=None):
+        """Исправить причину (категорию) пришедшего запроса (владелец, 17.12.2026: «для ООЗ —
+        редактирования категорий после выбора опера»).
+
+        Причина запроса и обращения, по которому он создан, становится новой: отчёты по причинам
+        считают исправленное. Ошибка оператора — строкой в отчёт «Ошибки в категориях» (Анель
+        проводит тренинг) и в историю запроса. Причина проверяется как в карточке: самый
+        глубокий уровень, видимая, из ветки того, кто звонил.
+        """
+        now = self._now()
+        with self._cursor() as cursor:
+            request = self._request_for(cursor, ctx, request_id, for_update=True)
+            if not access.can_correct_topic(ctx, request):
+                raise CardError('Исправлять причину этого запроса вам нельзя', 'REQUEST_TOPIC_FORBIDDEN', 403)
+            index = queries.category_index(cursor, request['department_id'])
+            card = queries.get_card(cursor, request['card_id']) if request.get('card_id') else None
+            try:
+                picked = rules.normalize_topics([{'category_id': category_id, 'subcategory_id': subcategory_id}],
+                                                index, audiences=rules.card_audiences(card) if card else None)
+            except ValueError as error:
+                raise CardError(str(error), 'REQUEST_BAD_TOPIC', fields={'topic': str(error)})
+            new = picked[0]
+            old = (request.get('topic_category_id'), request.get('topic_subcategory_id'))
+            if new == old:
+                return self.request_detail(ctx, request_id, seen=False)
+            node = new[1] if new[1] is not None else new[0]
+            new_title = rules.topic_path_text([index[item]['title'] for item in rules.category_path(index, node)])
+            old_title = request.get('topic_title') or ''
+            queries.update_request(cursor, request_id, {
+                'topic_title': new_title, 'topic_category_id': new[0], 'topic_subcategory_id': new[1],
+                'last_message_at': now}, now=now)
+            if card:
+                queries.replace_card_topic(cursor, card['id'], old if old[0] is not None else None, new)
+            queries.add_correction(cursor, request=request, operator_name=request.get('created_by_name'),
+                                   from_topic=old, from_title=old_title, to_topic=new, to_title=new_title,
+                                   by=ctx['user_id'], by_name=ctx['name'], now=now)
+            self._event(cursor, ctx, request_id, rules.EVENT_TOPIC_CORRECTED, now=now,
+                        note='«%s» → «%s»' % (old_title or 'без причины', new_title))
+            self._notify_participants(cursor, request, now=now, exclude=ctx['user_id'])
+        return self.request_detail(ctx, request_id)
+
+    def _request_scope(self, ctx, department_id=None):
+        """Что человек видит в списке: {department_ids — отделы целиком (ведёт все их запросы или
+        он оператор этой линии — видит все запросы отдела), queue_ids — его отделы-получатели,
+        viewer_id — он сам (свои и где он ответственный)}."""
         departments = access.section_department_ids(ctx)
         if department_id is not None:
             departments = [dep for dep in departments if dep == int(department_id)]
-        only_own = not all(access.works_board(ctx, dep) for dep in departments)
-        return departments, only_own
+        whole = [dep for dep in departments if access.sees_department_requests(ctx, dep)]
+        queues = [queue_id for queue_id, item in (ctx.get('queues') or {}).items()
+                  if int(item['department_id']) in departments and int(item['department_id']) not in whole]
+        return {'department_ids': whole, 'queue_ids': sorted(int(x) for x in queues),
+                'viewer_id': ctx['user_id'] if departments else None}
 
     def list_requests(self, ctx, *, department_id=None, mine=False, status=None, stage=None, search=None,
                       before=None, filters=None, sort=None):
-        """Запросы раздела: тем, кто ведёт доску отдела, — все запросы отдела, остальным — свои.
-        (строки, есть ли ещё, аккаунты строк)."""
+        """Запросы раздела: тем, кто ведёт доску отдела, и операторам его линии — все запросы
+        отдела, людям отдела-получателя — запросы их отдела, остальным — свои. (строки, есть ли
+        ещё, аккаунты строк)."""
         page = self.requests_page(ctx, department_id=department_id, mine=mine, status=status, stage=stage,
                                   search=search, before=before, filters=filters, sort=sort)
         return page['rows'], page['has_more'], page['names']
@@ -747,40 +977,58 @@ class ClientCardsService:
     def requests_page(self, ctx, *, department_id=None, mine=False, status=None, stage=None, search=None,
                       before=None, filters=None, sort=None, summary=False):
         """Порция списка «Запросы» с фильтрами (владелец, 07.12.2026: «в формате строк… с
-        фильтрацией всей нужной»).
+        фильтрацией всей нужной»; IC-370, п. 8 — ещё тип, город, исполнитель, просрочка).
 
         filters — фильтры списка (queries._requests_where); category_id в них — причина любого
-        уровня: в список попадают и запросы по её подтемам. «Оператор» (created_by) — только у
-        тех, кто видит запросы отдела: оператору и так видны лишь свои.
+        уровня: в список попадают и запросы по её подтемам. «Автор» (created_by) — только у
+        тех, кто видит чужие запросы: оператору и так видны лишь свои. assignee 'me' — «мои».
 
         summary — заодно то, что нужно строке статусов и фильтрам: counts — сколько запросов
-        в каждой стадии при тех же фильтрах и поиске, authors — кто создавал запросы отдела.
-        Всё одним соединением с базой.
+        в каждой стадии при тех же фильтрах и поиске, authors, assignees и cities — варианты
+        фильтров. Всё одним соединением с базой.
         """
-        departments, only_own = self._request_scope(ctx, department_id)
-        result = {'rows': [], 'has_more': False, 'names': {}}
+        scope = self._request_scope(ctx, department_id)
+        result = {'rows': [], 'has_more': False, 'names': {}, 'labels': {}}
         if summary:
-            result.update(counts={stage: 0 for stage in rules.REQUEST_STAGES}, authors=[])
-        if not departments:
+            result.update(counts={stage: 0 for stage in rules.REQUEST_STAGES}, authors=[], assignees=[],
+                          cities=[])
+        if not (scope['department_ids'] or scope['queue_ids'] or scope['viewer_id']):
             return result
-        own = ctx['user_id'] if (mine or only_own) else None
+        sees_others = bool(scope['department_ids'] or scope['queue_ids'])
+        own = ctx['user_id'] if (mine or not sees_others) else None
         filters = dict(filters or {})
         if own:
             filters.pop('created_by', None)
+        if filters.get('assignee') == 'me':
+            filters['assignee'] = ctx['user_id']
         category_id = filters.pop('category_id', None)
+        now = self._now()
         with self._cursor() as cursor:
             if category_id:
                 filters['category_nodes'] = queries.category_subtree_ids(cursor, category_id)
             rows, has_more = queries.list_requests(
-                cursor, departments, author_id=own, status=status, stage=stage, search=search, before=before,
-                limit=REQUESTS_PAGE, filters=filters, sort=sort or rules.REQUEST_SORT_UPDATED)
+                cursor, scope['department_ids'], author_id=own, status=status, stage=stage, search=search,
+                before=before, limit=REQUESTS_PAGE, filters=filters, sort=sort or rules.REQUEST_SORT_UPDATED,
+                queue_ids=scope['queue_ids'], viewer_id=scope['viewer_id'], now=now)
             result.update(rows=rows, has_more=has_more,
-                          names=queries.account_names(cursor, [row['account_id'] for row in rows]))
+                          names=queries.account_names(cursor, [row['account_id'] for row in rows]),
+                          labels=queries.department_settings_labels(cursor, {row['department_id'] for row in rows}))
             if summary:
-                result['counts'] = queries.request_counts(cursor, departments, author_id=own, search=search,
-                                                          filters=filters)
-                result['authors'] = [] if own else queries.request_authors(cursor, departments)
+                visible = dict(queue_ids=scope['queue_ids'], viewer_id=scope['viewer_id'])
+                result['counts'] = queries.request_counts(cursor, scope['department_ids'], author_id=own,
+                                                          search=search, filters=filters, now=now, **visible)
+                if sees_others and not own:
+                    result['authors'] = queries.request_authors(cursor, scope['department_ids'], **visible)
+                    result['assignees'] = queries.request_assignees(cursor, scope['department_ids'], **visible)
+                result['cities'] = queries.request_cities(cursor, scope['department_ids'], **visible)
         return result
+
+    def _handler_targets(self, cursor, request):
+        """Кому из получателей сказать о новом в запросе: ответственному, а без него — людям
+        отдела-получателя."""
+        if request.get('assignee_id'):
+            return [request['assignee_id']]
+        return queries.queue_people(cursor, request.get('destination_id'))
 
     def reply(self, ctx, request_id, *, body, uploads=None, reply_to=None):
         """Пишут в открытую нить запроса.
@@ -790,8 +1038,9 @@ class ClientCardsService:
         пределах этого запроса — номером с клиента бота можно было бы заставить ответить на
         любое сообщение рабочей группы.
 
-        Запрос только на доске: переписка остаётся в портале — автор спрашивает и отвечает,
-        ведущие доску спрашивают у него недостающее (их сообщение автору — «непрочитано»).
+        Запрос только в портале: переписка остаётся в портале — автор спрашивает и отвечает,
+        получатели отвечают ему и просят недостающее (их сообщение автору — «непрочитано»,
+        сообщение автора — уведомление ответственному).
         """
         text = rules.clean_text(body, 3000)
         uploads = self._check_uploads(uploads)
@@ -816,6 +1065,7 @@ class ClientCardsService:
         chat_id = request['tg_chat_id']
         anchor = (target or {}).get('tg_message_id') or request['tg_message_id']
         now = self._now()
+        handler = access.handles_request(ctx, request)
         if text:
             message = telegram.build_reply_message(request_id=request_id, author_name=ctx['name'], body=text)
             result, error, chat_id = self._send_following(
@@ -828,7 +1078,15 @@ class ClientCardsService:
                                     author_user_id=ctx['user_id'], author_name=ctx['name'],
                                     tg_chat_id=chat_id, tg_message_id=result.get('message_id'),
                                     reply_to_tg_message_id=anchor)
-                queries.touch_outbound(cursor, request_id, now=now)
+                if handler and request['created_by'] != ctx['user_id']:
+                    # Получатель ответил из портала — для автора это ответ, как из самой группы.
+                    queries.touch_inbound(cursor, request_id, now=now)
+                    queries.queue_author_answer_copy(cursor, request_id, now=now, exclude=ctx['user_id'])
+                else:
+                    queries.touch_outbound(cursor, request_id, now=now)
+                    queries.add_notices(cursor, request_id, self._assignee_only(request), rules.NOTICE_REPLY,
+                                        now=now, exclude=ctx['user_id'])
+                self._notify_participants(cursor, request, now=now, exclude=ctx['user_id'])
             anchor = result.get('message_id')
         error = None
         if stored:
@@ -845,16 +1103,25 @@ class ClientCardsService:
             error = self._send_files(request_id, chat_id, anchor, rows)
         return self.request_detail(ctx, request_id), error
 
+    @staticmethod
+    def _assignee_only(request):
+        """Автор написал — уведомление ответственному; запрос ещё не приняли — его и так видят
+        в очереди «Новый», и будить весь отдел каждым сообщением автора было бы шумом."""
+        return [request['assignee_id']] if request.get('assignee_id') else []
+
     def _reply_on_board(self, ctx, request, text, uploads):
         """Сообщение в переписку запроса без группы: остаётся в портале.
 
-        Пишет автор — строка out (его вопрос тем, кто ведёт доску). Пишет ведущий доску или
-        руководитель — строка in: это ответ автору, и у автора загорается «непрочитано».
+        Пишет тот, кто ведёт запрос (ответственный, руководитель отдела-получателя, ведущий
+        все запросы) — строка in: это ответ автору, у автора загорается «непрочитано». Пишет
+        автор или его коллега по линии — строка out: вопрос получателям, ответственному
+        приходит уведомление.
         """
         request_id = request['id']
         stored = self._store_uploads(uploads)
-        own = request['created_by'] is not None and int(request['created_by']) == int(ctx['user_id'])
-        direction = 'out' if own else 'in'
+        handler = access.handles_request(ctx, request) and not (
+            request['created_by'] is not None and int(request['created_by']) == int(ctx['user_id']))
+        direction = 'in' if handler else 'out'
         now = self._now()
         try:
             with self._cursor() as cursor:
@@ -864,40 +1131,268 @@ class ClientCardsService:
                 for item in stored:
                     queries.add_message(cursor, request_id=request_id, direction=direction, now=now,
                                         author_user_id=ctx['user_id'], author_name=ctx['name'], file=item)
-                if own:
-                    queries.touch_outbound(cursor, request_id, now=now)
-                else:
+                if handler:
                     queries.touch_inbound(cursor, request_id, now=now)
+                    queries.queue_author_answer_copy(cursor, request_id, now=now, exclude=ctx['user_id'])
+                else:
+                    queries.touch_outbound(cursor, request_id, now=now)
+                    queries.add_notices(cursor, request_id, self._assignee_only(request), rules.NOTICE_REPLY,
+                                        now=now, exclude=ctx['user_id'])
+                self._notify_participants(cursor, request, now=now, exclude=ctx['user_id'])
         except Exception:
             files.drop(self._gcs, [item['ref'] for item in stored])
             raise
         return self.request_detail(ctx, request_id)
 
-    def set_request_stage(self, ctx, request_id, stage):
-        """Перенести запрос по доске «Запросы» — в любую стадию, в том числе обратно в работу.
+    def _event(self, cursor, ctx, request_id, event, *, now, note=None):
+        """Строка истории запроса (п. 9 ТЗ): кто и что сделал, с подробностью."""
+        queries.add_message(cursor, request_id=request_id, direction=rules.MESSAGE_EVENT, now=now, body=event,
+                            author_user_id=ctx['user_id'], author_name=ctx['name'],
+                            note=rules.clean_text(note, rules.NOTE_LIMIT) or None)
 
-        Переносят те, кто ведёт доску отдела (access.can_move_request). Перенос остаётся
-        строкой в переписке запроса: оператор видит, кто и когда передал его дальше. Запрос
-        закрыли («Решено», «Сделка провалена») — его Telegram-группе уходит короткая
-        отбивка, иначе там продолжат разбираться.
+    def take_request(self, ctx, request_id):
+        """«Принять в работу» (п. 4 ТЗ): человек становится ответственным за запрос.
+
+        Двое нажали одновременно — запрос достаётся одному, второй узнаёт, кто его взял.
+        Остальным людям отдела уведомление «новый запрос» больше ни к чему — гасим его.
         """
-        if stage not in rules.REQUEST_STAGES:
-            raise CardError('Такой стадии на доске нет', 'REQUEST_BAD_STAGE')
         now = self._now()
         with self._cursor() as cursor:
             request = self._request_for(cursor, ctx, request_id)
+            if not access.can_take(ctx, request):
+                if request.get('assignee_name') and access.is_open(request):
+                    raise CardError('Запрос уже принял(а) %s' % request['assignee_name'], 'REQUEST_TAKEN', 409)
+                raise CardError('Принять этот запрос в работу нельзя', 'REQUEST_TAKE_FORBIDDEN', 403)
+            if not queries.take_request(cursor, request_id, user_id=ctx['user_id'], user_name=ctx['name'], now=now):
+                taken = queries.get_request(cursor, request_id)
+                raise CardError('Запрос уже принял(а) %s' % ((taken or {}).get('assignee_name') or 'коллега'),
+                                'REQUEST_TAKEN', 409)
+            self._event(cursor, ctx, request_id, rules.EVENT_TAKEN, now=now)
+            queries.clear_notices(cursor, request_id, rules.NOTICE_NEW, now=now)
+            self._notify_participants(cursor, request, now=now, exclude=ctx['user_id'])
+        return self.request_detail(ctx, request_id)
+
+    def assign_request(self, ctx, request_id, user_id):
+        """Назначить ответственного или передать запрос коллеге (п. 4 ТЗ: «переназначение
+        исполнителя»). Ответственным может быть только работающий человек отдела-получателя."""
+        try:
+            user_id = int(user_id)
+        except (TypeError, ValueError):
+            raise CardError('Выберите, кому назначить запрос', 'REQUEST_BAD_ASSIGNEE',
+                            fields={'assignee': 'Выберите сотрудника'})
+        now = self._now()
+        with self._cursor() as cursor:
+            request = self._request_for(cursor, ctx, request_id, for_update=True)
+            if not access.can_assign(ctx, request):
+                raise CardError('Назначать ответственного по этому запросу вам нельзя', 'REQUEST_ASSIGN_FORBIDDEN',
+                                403)
+            people = {item['user_id']: item for item in queries.destination_members(
+                cursor, [request['destination_id']]).get(request['destination_id'], []) if item['working']}
+            person = people.get(user_id)
+            if person is None:
+                raise CardError('Назначить можно только сотрудника отдела «%s»'
+                                % (request['destination_title'] or 'получателя'), 'REQUEST_BAD_ASSIGNEE',
+                                fields={'assignee': 'Выберите сотрудника отдела'})
+            if request['assignee_id'] == user_id:
+                return self.request_detail(ctx, request_id)
+            fields = {'assignee_id': user_id, 'assignee_name': person['name'], 'assigned_at': now,
+                      'accepted_at': request['accepted_at'] or now, 'last_message_at': now}
+            if request['stage'] == rules.STAGE_NEW:
+                fields.update(stage=rules.STAGE_IN_WORK, stage_changed_at=now, stage_changed_by=ctx['user_id'],
+                              stage_changed_by_name=ctx['name'])
+            queries.update_request(cursor, request_id, fields, now=now)
+            self._event(cursor, ctx, request_id, rules.EVENT_ASSIGNED, now=now, note=person['name'])
+            queries.clear_notices(cursor, request_id, rules.NOTICE_NEW, now=now)
+            queries.add_notices(cursor, request_id, [user_id], rules.NOTICE_ASSIGNED, now=now,
+                                exclude=ctx['user_id'])
+            self._notify_participants(cursor, request, now=now, exclude=ctx['user_id'])
+        return self.request_detail(ctx, request_id)
+
+    def transfer_request(self, ctx, request_id, destination_id, note=None):
+        """Передать запрос другому отделу (п. 4 ТЗ: «если изначально выбран неверный
+        получатель. История обработки при этом сохраняется»).
+
+        Запрос встаёт в очередь нового отдела — «Новый», без ответственного; сроки считаются
+        заново по новому отделу (и типу, если он из этого отдела). Переписка, история и прежние
+        сообщения в группе остаются при запросе. У нового отдела есть Telegram-группа — запрос
+        уходит и туда.
+        """
+        now = self._now()
+        with self._cursor() as cursor:
+            request = self._request_for(cursor, ctx, request_id, for_update=True)
+            if not access.can_transfer(ctx, request):
+                raise CardError('Передать этот запрос вам нельзя', 'REQUEST_TRANSFER_FORBIDDEN', 403)
+            target = queries.get_destination(cursor, destination_id) if destination_id else None
+            if (not target or target['department_id'] != request['department_id'] or not target['is_active']
+                    or target['id'] == request['destination_id']):
+                raise CardError('Выберите другой отдел из списка', 'REQUEST_BAD_DESTINATION',
+                                fields={'destination': 'Выберите отдел'})
+            request_type = queries.get_request_type(cursor, request['type_id']) if request['type_id'] else None
+            if request_type and request_type['destination_id'] != target['id']:
+                request_type = None
+            accept_min, resolve_min = rules.effective_sla(target, request_type)
+            fields = {
+                'destination_id': target['id'], 'destination_title': target['title'],
+                'assignee_id': None, 'assignee_name': None, 'assigned_at': None,
+                'stage': rules.STAGE_NEW, 'stage_changed_at': now, 'stage_changed_by': ctx['user_id'],
+                'stage_changed_by_name': ctx['name'], 'paused_at': None,
+                'accept_due_at': rules.due_at(now, accept_min), 'resolve_due_at': rules.due_at(now, resolve_min),
+                'accepted_at': None, 'accept_overdue_at': None, 'resolve_overdue_at': None,
+                'tg_chat_id': target.get('chat_id'), 'tg_chat_title': target.get('chat_title'),
+                'tg_message_id': None,
+                'delivery_status': rules.DELIVERY_PENDING if target.get('chat_id') else rules.DELIVERY_NONE,
+                'delivery_error': None, 'last_message_at': now,
+            }
+            queries.update_request(cursor, request_id, fields, now=now)
+            route = '%s → %s' % (request['destination_title'] or 'Без отдела', target['title'])
+            comment = rules.clean_text(note, rules.NOTE_LIMIT)
+            self._event(cursor, ctx, request_id, rules.EVENT_TRANSFERRED, now=now,
+                        note=route + ('\n' + comment if comment else ''))
+            queries.clear_notices(cursor, request_id, None, now=now)
+            queries.add_notices(cursor, request_id, queries.queue_people(cursor, target['id']), rules.NOTICE_NEW,
+                                now=now, exclude=ctx['user_id'])
+            self._notify_participants(cursor, request, now=now, exclude=ctx['user_id'])
+        error = self.deliver_request(request_id)[1] if target.get('chat_id') else None
+        try:
+            return self.request_detail(ctx, request_id), error
+        except CardError as failure:
+            if failure.status != 403:
+                raise
+        # Передал в отдел, где его нет, — запрос ему больше не виден: в ответе только то, что
+        # передача состоялась (экран закрывает окно и называет новый отдел), без переписки.
+        with self._cursor() as cursor:
+            request = queries.get_request(cursor, request_id)
+        return {'request': request, 'messages': [], 'account': None, 'can_act': False, 'can_move': False,
+                'can_take': False, 'can_assign': False, 'can_transfer': False, 'can_reopen': False,
+                'participants': [], 'joined': False, 'can_join': False, 'can_correct_topic': False,
+                'members': [], 'targets': [], 'labels': {}, 'hidden': [], 'left': True}, error
+
+    def set_request_stage(self, ctx, request_id, stage, resolution=None):
+        """Сменить статус запроса — в любую стадию, в том числе обратно в работу.
+
+        Меняют те, кто ведёт запрос (access.can_move_request). Решён и Отменён — только с
+        итогом или причиной (п. 5 ТЗ): их видит автор. «Новый» возвращает запрос в очередь
+        отдела без ответственного; «В работе» без ответственного делает им того, кто перенёс.
+        «Требуется информация» в отделе с паузой срока останавливает срок решения, выход из
+        неё сдвигает срок на длину паузы (п. 7). Возврат закрытого — «возврат в работу» в
+        аналитике (п. 9). Перенос остаётся строкой в переписке; закрытие уходит короткой
+        отбивкой в Telegram-группу запроса, иначе там продолжат разбираться.
+        """
+        if stage not in rules.REQUEST_STAGES:
+            raise CardError('Такой стадии на доске нет', 'REQUEST_BAD_STAGE')
+        resolution_text = rules.clean_text(resolution, rules.RESOLUTION_LIMIT) or None
+        now = self._now()
+        changed = False
+        with self._cursor() as cursor:
+            request = self._request_for(cursor, ctx, request_id, for_update=True)
             if not access.can_move_request(ctx, request):
-                raise CardError('Переносить запросы по доске могут те, кто её ведёт', 'REQUEST_MOVE_FORBIDDEN', 403)
-            changed = queries.set_request_stage(cursor, request_id, stage, by=ctx['user_id'],
-                                                by_name=ctx['name'], now=now)
-            if changed:
+                raise CardError('Менять статус запроса могут те, кто его ведёт', 'REQUEST_MOVE_FORBIDDEN', 403)
+            settings = queries.get_settings(cursor, request['department_id']) or {}
+            if stage != request['stage'] and stage in (settings.get('stages_hidden') or ()):
+                raise CardError('Этот статус у отдела скрыт', 'REQUEST_BAD_STAGE')
+            problem = rules.resolution_problem(stage, resolution) if stage != request['stage'] else None
+            if problem:
+                raise CardError(problem, 'REQUEST_RESOLUTION_REQUIRED', fields={'resolution': problem})
+            resolution = resolution_text
+            if stage != request['stage']:
+                fields = self._stage_fields(ctx, request, stage, resolution, self._request_sla(cursor, request), now)
+                notify = stage in rules.REQUEST_STAGES_NOTIFY_AUTHOR
+                queries.update_request(cursor, request_id, fields, now=now, notify_author=notify,
+                                       author_exclude=ctx['user_id'])
                 queries.add_message(cursor, request_id=request_id, direction=rules.MESSAGE_STAGE, now=now,
-                                    body=stage, author_user_id=ctx['user_id'], author_name=ctx['name'])
+                                    body=stage, author_user_id=ctx['user_id'], author_name=ctx['name'],
+                                    note=resolution if stage in rules.STAGES_NEED_RESOLUTION else None)
+                if notify:
+                    queries.queue_author_answer_copy(cursor, request_id, now=now, exclude=ctx['user_id'])
+                if stage in rules.REQUEST_STAGES_CLOSED:
+                    queries.clear_notices(cursor, request_id, None, now=now)
+                elif stage == rules.STAGE_NEW:
+                    # Вернули в очередь — отдел снова должен его увидеть.
+                    queries.add_notices(cursor, request_id, queries.queue_people(cursor, request['destination_id']),
+                                        rules.NOTICE_NEW, now=now, exclude=ctx['user_id'])
+                elif fields.get('assignee_id') and not request['assignee_id']:
+                    queries.clear_notices(cursor, request_id, rules.NOTICE_NEW, now=now)
+                self._notify_participants(cursor, request, now=now, exclude=ctx['user_id'])
+                changed = True
         if (changed and stage in rules.REQUEST_STAGES_CLOSED and request['tg_chat_id']
                 and request['tg_message_id']):
-            notice = telegram.build_stage_notice(request_id=request_id, stage=stage, actor_name=ctx['name'])
+            notice = telegram.build_stage_notice(request_id=request_id, stage=stage, actor_name=ctx['name'],
+                                                 label=rules.stage_label(stage, settings.get('stage_labels')),
+                                                 resolution=resolution)
             self._send_following(request['tg_chat_id'], lambda dest: transport.send_message(
                 dest, notice, reply_to_message_id=request['tg_message_id']))
+        return self.request_detail(ctx, request_id)
+
+    @staticmethod
+    def _request_sla(cursor, request):
+        """(минут на принятие, минут на решение, пауза на «Требуется информация») запроса:
+        срок отдела-получателя, а у типа из этого отдела — его собственный."""
+        destination = queries.get_destination(cursor, request['destination_id']) \
+            if request.get('destination_id') else None
+        request_type = queries.get_request_type(cursor, request['type_id']) if request.get('type_id') else None
+        if request_type and destination and request_type['destination_id'] != destination['id']:
+            request_type = None
+        accept_min, resolve_min = rules.effective_sla(destination, request_type)
+        return accept_min, resolve_min, bool((destination or {}).get('pause_on_info'))
+
+    @staticmethod
+    def _stage_fields(ctx, request, stage, resolution, sla, now):
+        """Что меняется в запросе вместе со стадией (см. set_request_stage). sla — _request_sla."""
+        _accept_min, resolve_min, pause_on_info = sla
+        closing = stage in rules.REQUEST_STAGES_CLOSED
+        was_closed = request['stage'] in rules.REQUEST_STAGES_CLOSED
+        answered = request.get('last_inbound_at') is not None
+        fields = {
+            'stage': stage, 'stage_changed_at': now, 'stage_changed_by': ctx['user_id'],
+            'stage_changed_by_name': ctx['name'], 'last_message_at': now,
+            'status': rules.closed_status_for_stage(stage) or (
+                rules.REQUEST_ANSWERED if answered else rules.REQUEST_OPEN),
+        }
+        due = request.get('resolve_due_at')
+        if request.get('paused_at'):
+            due = rules.resume_due(due, request['paused_at'], now)
+            fields.update(resolve_due_at=due, paused_at=None)
+        if stage == rules.STAGE_NEEDS_INFO and due and pause_on_info and not closing:
+            fields['paused_at'] = now
+        if closing:
+            fields.update(resolved_at=now, resolved_by=ctx['user_id'], resolved_by_name=ctx['name'],
+                          resolution=resolution)
+        else:
+            fields.update(resolved_at=None, resolved_by=None, resolved_by_name=None)
+            if was_closed:
+                # Возврат в работу (п. 9 — «количество возвратов»): новый срок решения от
+                # возврата, если срок у отдела или типа есть.
+                fields.update(resolution=None, reopen_count=int(request.get('reopen_count') or 0) + 1,
+                              resolve_overdue_at=None, resolve_due_at=rules.due_at(now, resolve_min))
+        if stage == rules.STAGE_NEW:
+            fields.update(assignee_id=None, assignee_name=None, assigned_at=None)
+        elif not closing and not request.get('assignee_id'):
+            fields.update(assignee_id=ctx['user_id'], assignee_name=ctx['name'], assigned_at=now,
+                          accepted_at=request.get('accepted_at') or now)
+        return fields
+
+    def reopen_request(self, ctx, request_id, note=None):
+        """«Вернуть в работу» — автору, если вопрос остался нерешённым (п. 5 ТЗ).
+
+        С ответственным запрос встаёт «В работу» к нему же, без — «Новым» в очередь отдела.
+        Почему вернули — строкой истории; ответственному (или отделу) — уведомление.
+        """
+        now = self._now()
+        with self._cursor() as cursor:
+            request = self._request_for(cursor, ctx, request_id, for_update=True)
+            if not access.can_reopen(ctx, request):
+                raise CardError('Вернуть в работу можно свой закрытый запрос', 'REQUEST_REOPEN_FORBIDDEN', 403)
+            # С ответственным — к нему «В работу»; без — «Новым» в очередь (автор ответственным не
+            # становится: у «Нового» ответственного нет).
+            stage = rules.STAGE_IN_WORK if request['assignee_id'] else rules.STAGE_NEW
+            fields = self._stage_fields(ctx, request, stage, None, self._request_sla(cursor, request), now)
+            queries.update_request(cursor, request_id, fields, now=now)
+            self._event(cursor, ctx, request_id, rules.EVENT_REOPENED, now=now, note=note)
+            kind = rules.NOTICE_REPLY if request['assignee_id'] else rules.NOTICE_NEW
+            targets = [request['assignee_id']] if request['assignee_id'] else \
+                queries.queue_people(cursor, request['destination_id'])
+            queries.add_notices(cursor, request_id, targets, kind, now=now, exclude=ctx['user_id'])
+            self._notify_participants(cursor, request, now=now, exclude=ctx['user_id'])
         return self.request_detail(ctx, request_id)
 
     def retry_delivery(self, ctx, request_id):
@@ -905,6 +1400,17 @@ class ClientCardsService:
             self._request_for(cursor, ctx, request_id, act=True)
         _ok, error = self.deliver_request(request_id)
         return self.request_detail(ctx, request_id), error
+
+    def open_requests_for_card(self, ctx, card_id):
+        """Открытые запросы по человеку из карточки (п. 10 ТЗ): показываются, когда оператор
+        создаёт запрос, — дополнить существующий вместо второго по тому же вопросу."""
+        with self._cursor() as cursor:
+            card = self._card_for(cursor, ctx, card_id, edit=True)
+            rows = queries.client_open_requests(cursor, card['department_id'], account_id=card['account_id'],
+                                                phone=card['phone'])
+            names = queries.account_names(cursor, [row['account_id'] for row in rows])
+            labels = queries.department_settings_labels(cursor, [card['department_id']])
+        return rows, names, labels
 
     def request_file(self, ctx, request_id, message_id):
         """Вложение переписки: {'url'} — ссылка на наш файл, {'data', 'mime', 'name'} — файл из
@@ -962,7 +1468,162 @@ class ClientCardsService:
             # Повтор апдейта Telegram: ответ уже в нити, второй раз автора не тревожим.
             if added is not None:
                 queries.touch_inbound(cursor, request_id, now=now)
+                queries.queue_author_answer_copy(cursor, request_id, now=now)
+                request = queries.get_request(cursor, request_id)
+                if request:
+                    self._notify_participants(cursor, request, now=now, exclude=None)
         return {'request_id': request_id}
+
+    # ─── Уведомления и просрочка (IC-370, п. 6–7) ────────────────────────────
+
+    def watch(self, *, send=None, limit=50):
+        """Раз в минуту (планировщик бота): отметить просроченные запросы и разослать копии
+        уведомлений в Telegram тем, кто их включил.
+
+        Просрочка (п. 7: «ответственному сотруднику и руководителю поступает уведомление»):
+        ответственному и руководителям отдела-получателя; у отдела без руководителей и у
+        непринятого запроса без ответственного — людям отдела, иначе не узнает никто.
+        Каждый срок отмечается один раз: повторно о той же просрочке не пишем.
+
+        send(chat_id, text) — отправка в Telegram (по умолчанию transport.send_message).
+        Сеть — без открытого курсора: строки сначала забираются (sending), потом отправляются.
+        Возвращает {'overdue': n, 'sent': n, 'failed': n}.
+        """
+        now = self._now()
+        stats = {'overdue': 0, 'sent': 0, 'failed': 0}
+        with self._cursor() as cursor:
+            for item in queries.due_requests(cursor, now):
+                queries.mark_overdue(cursor, item['id'], accept=item['accept'], resolve=item['resolve'], now=now)
+                targets = []
+                if item['assignee_id']:
+                    targets.append(item['assignee_id'])
+                leads = queries.queue_people(cursor, item['destination_id'], (rules.MEMBER_LEAD,))
+                targets.extend(leads)
+                if not leads and not item['assignee_id']:
+                    targets.extend(queries.queue_people(cursor, item['destination_id']))
+                queries.add_notices(cursor, item['id'], targets, rules.NOTICE_OVERDUE, now=now)
+                stats['overdue'] += 1
+            pending = queries.pending_telegram_notices(cursor, limit)
+            queries.mark_telegram_notices(cursor, [item['id'] for item in pending], 'sending')
+            labels = queries.department_settings_labels(cursor, {item['department_id'] for item in pending})
+        send = send or (lambda chat_id, text: transport.send_message(chat_id, text))
+        sent, failed = [], []
+        for item in pending:
+            text = telegram.build_notice_message(item, labels=labels.get(item['department_id']))
+            result, error = send(item['telegram_id'], text)
+            if result is None:
+                log.warning('client_cards: уведомление %s не ушло в Telegram: %s', item['id'], error)
+                failed.append(item['id'])
+            else:
+                sent.append(item['id'])
+        if sent or failed:
+            with self._cursor() as cursor:
+                queries.mark_telegram_notices(cursor, sent, 'sent')
+                queries.mark_telegram_notices(cursor, failed, 'failed')
+        stats.update(sent=len(sent), failed=len(failed))
+        return stats
+
+    def notify_settings(self, ctx):
+        """Что человек получает в Telegram и что ему вообще можно включить: тем, кто разбирает
+        запросы, — о запросах их отделов, автору (оператору с карточкой) — ответы по своим
+        запросам, любому в разделе — новое в запросах, к которым он присоединился. Копия в
+        Telegram — только после тумблера (владелец, 17.12.2026: «они переключают тумблер, только
+        после этого они отправляются в тг»). Звук и мелодия — там же (sound)."""
+        with self._cursor() as cursor:
+            kinds, has_telegram = queries.notify_prefs(cursor, ctx['user_id'])
+            sound_enabled, sound_name = queries.sound_prefs(cursor, ctx['user_id'])
+        available = []
+        if access.queue_ids(ctx) or access.board_department_ids(ctx) or access.managed_department_ids(ctx):
+            available.extend(rules.HANDLER_NOTICE_KINDS)
+        if access.phone_card_enabled(ctx) or access.managed_department_ids(ctx):
+            available.append(rules.TG_ANSWER)
+        if access.can_open_section(ctx):
+            available.append(rules.NOTICE_UPDATE)
+        return {'kinds': [kind for kind in kinds if kind in available], 'has_telegram': has_telegram,
+                'available': [{'value': kind, 'label': rules.TELEGRAM_KIND_LABELS[kind]} for kind in available],
+                'sound': {'enabled': sound_enabled, 'name': sound_name,
+                          'options': [{'value': name, 'label': rules.SOUND_LABELS[name]} for name in rules.SOUND_NAMES]}}
+
+    def save_notify_settings(self, ctx, kinds=None, sound=None):
+        """kinds — что слать в Telegram (None — не менять); sound — {enabled, name} (None — не менять)."""
+        now = self._now()
+        if sound is not None:
+            current = self.notify_settings(ctx)['sound']
+            enabled = bool(sound.get('enabled', current['enabled'])) if isinstance(sound, dict) else current['enabled']
+            raw_name = sound.get('name', current['name']) if isinstance(sound, dict) else current['name']
+            try:
+                name = rules.normalize_sound_name(raw_name)
+            except ValueError as error:
+                raise CardError(str(error), 'NOTIFY_BAD_SOUND')
+            with self._cursor() as cursor:
+                queries.save_sound_prefs(cursor, ctx['user_id'], enabled=enabled, name=name, now=now)
+        if kinds is not None:
+            allowed = {item['value'] for item in self.notify_settings(ctx)['available']}
+            picked = [kind for kind in rules.normalize_telegram_kinds(kinds) if kind in allowed]
+            with self._cursor() as cursor:
+                queries.save_notify_prefs(cursor, ctx['user_id'], picked, now=now)
+        return self.notify_settings(ctx)
+
+    # ─── Аналитика (IC-370, п. 9) ────────────────────────────────────────────
+
+    def analytics(self, ctx, department_id, *, date_from, date_to):
+        """Аналитика запросов отдела за период: тем, кто ведёт все его запросы, — по всему
+        отделу; руководителю отдела-получателя — по его отделам-получателям."""
+        if access.works_board(ctx, department_id):
+            scope = {'department_ids': [int(department_id)], 'queue_ids': None}
+        else:
+            leads = [queue_id for queue_id in access.lead_queue_ids(ctx)
+                     if int(ctx['queues'][queue_id]['department_id']) == int(department_id)]
+            if not leads:
+                raise CardError('Аналитика по запросам вам не открыта', 'REQUEST_ANALYTICS_FORBIDDEN', 403)
+            scope = {'department_ids': [], 'queue_ids': leads}
+        with self._cursor() as cursor:
+            return queries.requests_analytics(cursor, scope['department_ids'], queue_ids=scope['queue_ids'],
+                                              date_from=date_from, date_to=date_to, now=self._now())
+
+    # ─── Отчёты (17.12.2026) ─────────────────────────────────────────────────
+
+    def topics_by_city(self, ctx, department_id, *, date_from, date_to):
+        """«Тематика по городам» — обращения и запросы (для главы Тез КЦ): руководителю отдела."""
+        if not access.can_manage(ctx, department_id):
+            raise CardError('Отчёт отдела вам не открыт', 'CLIENT_CARDS_FORBIDDEN', 403)
+        with self._cursor() as cursor:
+            return queries.topics_by_city(cursor, department_id, date_from=date_from, date_to=date_to)
+
+    def corrections(self, ctx, department_id, *, date_from, date_to):
+        """«Ошибки в категориях» — что ООЗ исправила за операторами (тренинг): руководителю отдела."""
+        if not access.can_manage(ctx, department_id):
+            raise CardError('Отчёт отдела вам не открыт', 'CLIENT_CARDS_FORBIDDEN', 403)
+        with self._cursor() as cursor:
+            return queries.corrections_report(cursor, department_id, date_from=date_from, date_to=date_to)
+
+    def export_requests(self, ctx, department_id, *, search=None, stage=None, status=None, filters=None,
+                        sort=None, limit=5000):
+        """Выгрузка запросов списком (владелец, 17.12.2026, для главы ООЗ: ID водителя/клиента,
+        категория, тематика, текст оператора, статус и номер, город, дата и время) — с теми же
+        фильтрами, что на экране. Тем, кто ведёт все запросы отдела или руководит
+        отделом-получателем: операторам линии выгрузка не нужна. (строки, аккаунты, подписи)."""
+        if department_id is None or not (access.works_board(ctx, department_id) or access.lead_queue_ids(ctx)):
+            raise CardError('Выгрузка запросов вам не открыта', 'REQUEST_EXPORT_FORBIDDEN', 403)
+        scope = self._request_scope(ctx, department_id)
+        if not access.works_board(ctx, department_id):
+            scope = dict(scope, queue_ids=[queue_id for queue_id in access.lead_queue_ids(ctx)
+                                           if int(ctx['queues'][queue_id]['department_id']) == int(department_id)])
+        filters = dict(filters or {})
+        if filters.get('assignee') == 'me':
+            filters['assignee'] = ctx['user_id']
+        category_id = filters.pop('category_id', None)
+        now = self._now()
+        with self._cursor() as cursor:
+            if category_id:
+                filters['category_nodes'] = queries.category_subtree_ids(cursor, category_id)
+            rows, _more = queries.list_requests(
+                cursor, scope['department_ids'], status=status, stage=stage, search=search, limit=limit,
+                filters=filters, sort=sort or rules.REQUEST_SORT_CREATED, queue_ids=scope['queue_ids'],
+                viewer_id=None, now=now)
+            names = queries.account_names(cursor, [row['account_id'] for row in rows])
+            labels = queries.department_settings_labels(cursor, {row['department_id'] for row in rows})
+        return rows, names, labels
 
     # ─── Алерты о росте обращений ────────────────────────────────────────────
 

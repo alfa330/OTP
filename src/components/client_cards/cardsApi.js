@@ -34,6 +34,12 @@ export const createCardsApi = (apiBaseUrl, getHeaders = null) => {
         journal: (params) => axios.get(url('/journal'), config({ params })),
         report: (params) => axios.get(url('/report'), config({ params })),
         reportExport: (params) => axios.get(url('/report/export'), config({ params, responseType: 'blob' })),
+        // Отчёты 17.12.2026: «Тематика по городам» и «Ошибки в категориях» — с выгрузкой в Excel.
+        reportCities: (params) => axios.get(url('/report/cities'), config({ params })),
+        reportCitiesExport: (params) => axios.get(url('/report/cities/export'), config({ params, responseType: 'blob' })),
+        reportCorrections: (params) => axios.get(url('/report/corrections'), config({ params })),
+        reportCorrectionsExport: (params) => axios.get(url('/report/corrections/export'),
+            config({ params, responseType: 'blob' })),
         // Карточка звонка
         phoneState: () => axios.get(url('/phone/state'), config()),
         openCall: (body) => axios.post(url('/phone/calls'), body, config()),
@@ -57,8 +63,35 @@ export const createCardsApi = (apiBaseUrl, getHeaders = null) => {
         request: (id) => axios.get(url(`/requests/${id}`), config()),
         createRequest: (fields, files) => axios.post(url('/requests'), form(fields, files), config()),
         replyRequest: (id, fields, files) => axios.post(url(`/requests/${id}/reply`), form(fields, files), config()),
-        setRequestStage: (id, stage) => axios.post(url(`/requests/${id}/stage`), { stage }, config()),
+        // resolution — итог или причина отмены: без него «Решён» и «Отменён» сервер не примет (IC-370).
+        setRequestStage: (id, stage, resolution = undefined) => axios.post(
+            url(`/requests/${id}/stage`), resolution === undefined ? { stage } : { stage, resolution }, config()),
         retryRequest: (id) => axios.post(url(`/requests/${id}/retry`), {}, config()),
+        // Запросы между отделами (IC-370): принять, назначить, передать, вернуть в работу.
+        takeRequest: (id) => axios.post(url(`/requests/${id}/take`), {}, config()),
+        assignRequest: (id, userId) => axios.post(url(`/requests/${id}/assign`), { user_id: userId }, config()),
+        transferRequest: (id, destinationId, note = '') => axios.post(
+            url(`/requests/${id}/transfer`), { destination_id: destinationId, note }, config()),
+        reopenRequest: (id, note = '') => axios.post(url(`/requests/${id}/reopen`), { note }, config()),
+        // 17.12.2026: присоединиться к запросу и выйти; исправить причину; выгрузка списка в Excel.
+        joinRequest: (id) => axios.post(url(`/requests/${id}/join`), {}, config()),
+        leaveRequest: (id) => axios.delete(url(`/requests/${id}/join`), config()),
+        correctTopic: (id, topic) => axios.post(url(`/requests/${id}/topic`), topic, config()),
+        exportRequests: (params) => axios.get(url('/requests/export'), config({ params, responseType: 'blob' })),
+        // Открытые запросы по человеку из карточки — дополнить вместо второго (п. 10).
+        cardOpenRequests: (cardId) => axios.get(url(`/cards/${cardId}/open_requests`), config()),
+        // Настройки отделов-получателей: люди, типы запросов.
+        people: () => axios.get(url('/people'), config()),
+        createType: (body) => axios.post(url('/types'), body, config()),
+        updateType: (id, body) => axios.patch(url(`/types/${id}`), body, config()),
+        deleteType: (id) => axios.delete(url(`/types/${id}`), config()),
+        reorderTypes: (body) => axios.post(url('/types/reorder'), body, config()),
+        // Уведомления в Telegram — каждый включает себе сам; аналитика по запросам.
+        notify: () => axios.get(url('/notify'), config()),
+        saveNotify: (kinds) => axios.put(url('/notify'), { kinds }, config()),
+        // Звук уведомлений: {enabled, name} — мелодия из списка сервера.
+        saveSound: (sound) => axios.put(url('/notify'), { sound }, config()),
+        analytics: (params) => axios.get(url('/analytics'), config({ params })),
         requestFileJson: (id, messageId) => axios.get(url(`/requests/${id}/files/${messageId}`), config({ responseType: 'blob' })),
     };
 };

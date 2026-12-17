@@ -36,6 +36,13 @@
   file_id Telegram: его прислали туда, а не нам.
 * **Непрочитанное живёт в самом запросе** (author_unread_count/_at): адресат один —
   автор, как у «Обращений».
+* **Запросы между отделами (IC-370).** Адресат запроса — отдел-получатель со своими людьми
+  (client_card_destination_members), сроками и типами запросов (client_card_request_types).
+  Запрос хранит снимки типа, его полей и имени ответственного — как карточка хранит снимок
+  аккаунта: переименованный тип не переписывает прошлые запросы. Сроки лежат готовыми
+  датами (accept_due_at / resolve_due_at) — просрочка ищется по индексу, без пересчёта.
+  Тем, кто разбирает запросы, уведомления идут строками client_card_request_notices (их
+  может быть много на один запрос); автору — по-прежнему счётчиком в самом запросе.
 """
 
 _STATEMENTS = [
@@ -52,6 +59,11 @@ _STATEMENTS = [
         alert_head        BOOLEAN NOT NULL DEFAULT TRUE,
         alert_chat_id     BIGINT,
         alert_chat_title  VARCHAR(255),
+        destination_required BOOLEAN NOT NULL DEFAULT FALSE,
+        default_destination_id INTEGER,
+        see_all_roles     TEXT[] NOT NULL DEFAULT '{head,sv}',
+        stage_labels      JSONB NOT NULL DEFAULT '{}'::jsonb,
+        stages_hidden     TEXT[] NOT NULL DEFAULT '{developers,analysts,two_gis}',
         updated_by        INTEGER,
         updated_by_name   VARCHAR(255),
         updated_at        TIMESTAMP
@@ -195,6 +207,10 @@ _STATEMENTS = [
         chat_id            BIGINT,
         chat_title         VARCHAR(255),
         mention_usernames  TEXT,
+        accept_min         INTEGER,
+        resolve_min        INTEGER,
+        pause_on_info      BOOLEAN NOT NULL DEFAULT TRUE,
+        category_ids       INTEGER[] NOT NULL DEFAULT '{}',
         position           INTEGER NOT NULL DEFAULT 0,
         is_active          BOOLEAN NOT NULL DEFAULT TRUE,
         created_by         INTEGER,
@@ -205,6 +221,53 @@ _STATEMENTS = [
     """
     CREATE INDEX IF NOT EXISTS idx_client_card_destinations
         ON client_card_destinations (department_id, position, id)
+    """,
+
+    # ── Запросы между отделами (IC-370, 17.12.2026) ──────────────────────────────────
+    # Адресат запроса стал отделом-получателем: у него свои люди (кто разбирает запросы в
+    # портале), сроки и типы запросов. Telegram-группа у адресата осталась — по желанию.
+
+    # Люди отдела-получателя. role: executor — берёт запросы в работу, lead — видит все
+    # запросы отдела, переназначает и получает уведомления о просрочке (rules.MEMBER_ROLES).
+    # Отдел портала здесь не при чём: в «Финансы» может входить и бухгалтер, и СВ региона.
+    """
+    CREATE TABLE IF NOT EXISTS client_card_destination_members (
+        destination_id  INTEGER NOT NULL REFERENCES client_card_destinations(id) ON DELETE CASCADE,
+        user_id         INTEGER NOT NULL,
+        role            VARCHAR(16) NOT NULL DEFAULT 'executor',
+        added_by        INTEGER,
+        added_at        TIMESTAMP NOT NULL,
+        PRIMARY KEY (destination_id, user_id)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_client_card_destination_members_user
+        ON client_card_destination_members (user_id)
+    """,
+
+    # Типы запросов отдела-получателя: свои обязательные поля (fields — rules.normalize_type_fields)
+    # и свой срок вместо срока отдела (accept_min / resolve_min; пусто — как у отдела).
+    """
+    CREATE TABLE IF NOT EXISTS client_card_request_types (
+        id              SERIAL PRIMARY KEY,
+        destination_id  INTEGER NOT NULL REFERENCES client_card_destinations(id) ON DELETE CASCADE,
+        title           VARCHAR(160) NOT NULL,
+        fields          JSONB NOT NULL DEFAULT '[]'::jsonb,
+        order_required  BOOLEAN NOT NULL DEFAULT FALSE,
+        files_required  BOOLEAN NOT NULL DEFAULT FALSE,
+        accept_min      INTEGER,
+        resolve_min     INTEGER,
+        category_ids    INTEGER[] NOT NULL DEFAULT '{}',
+        position        INTEGER NOT NULL DEFAULT 0,
+        is_active       BOOLEAN NOT NULL DEFAULT TRUE,
+        created_by      INTEGER,
+        created_at      TIMESTAMP NOT NULL,
+        updated_at      TIMESTAMP NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_client_card_request_types
+        ON client_card_request_types (destination_id, position, id)
     """,
 
     # delivery_status отделён от status, как у «Обращений»: статус — про суть, доставка —
@@ -244,6 +307,22 @@ _STATEMENTS = [
         resolved_at          TIMESTAMP,
         resolved_by          INTEGER,
         resolved_by_name     VARCHAR(255),
+        type_id              INTEGER REFERENCES client_card_request_types(id) ON DELETE SET NULL,
+        type_title           VARCHAR(160),
+        fields               JSONB NOT NULL DEFAULT '[]'::jsonb,
+        order_number         VARCHAR(64),
+        city                 VARCHAR(120),
+        assignee_id          INTEGER,
+        assignee_name        VARCHAR(255),
+        assigned_at          TIMESTAMP,
+        accepted_at          TIMESTAMP,
+        accept_due_at        TIMESTAMP,
+        resolve_due_at       TIMESTAMP,
+        paused_at            TIMESTAMP,
+        resolution           TEXT,
+        reopen_count         INTEGER NOT NULL DEFAULT 0,
+        accept_overdue_at    TIMESTAMP,
+        resolve_overdue_at   TIMESTAMP,
         created_at           TIMESTAMP NOT NULL,
         updated_at           TIMESTAMP NOT NULL
     )
@@ -266,11 +345,33 @@ _STATEMENTS = [
     CREATE INDEX IF NOT EXISTS idx_client_card_requests_unread
         ON client_card_requests (created_by, author_unread_at DESC) WHERE author_unread_count > 0
     """,
+    # IC-370: запросы отдела-получателя, запросы ответственного и открытые запросы со сроком —
+    # их раз в минуту обходит проверка просрочки (ClientCardsService.watch).
+    """
+    CREATE INDEX IF NOT EXISTS idx_client_card_requests_destination
+        ON client_card_requests (destination_id, id DESC) WHERE destination_id IS NOT NULL
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_client_card_requests_assignee
+        ON client_card_requests (assignee_id, id DESC) WHERE assignee_id IS NOT NULL
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_client_card_requests_due
+        ON client_card_requests (id)
+     WHERE stage NOT IN ('resolved', 'failed')
+       AND (accept_due_at IS NOT NULL OR resolve_due_at IS NOT NULL)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_client_card_requests_type
+        ON client_card_requests (type_id) WHERE type_id IS NOT NULL
+    """,
 
     # direction: out — из портала в группу, in — из группы. Корневое сообщение бота лежит
     # здесь же строкой out: ответ в группе находит свой запрос одним поиском по (чат, номер).
     # У запроса без группы: out — пишет автор, in — те, кто ведёт доску. stage — перенос по
     # доске (body — код стадии, автор — кто перенёс): история запроса видна в его переписке.
+    # event — событие обработки (IC-370): body — код (rules.EVENTS), note — подробность
+    # (кому назначен, из какого отдела в какой передан); у stage в note — итог или причина отмены.
     """
     CREATE TABLE IF NOT EXISTS client_card_request_messages (
         id                      SERIAL PRIMARY KEY,
@@ -289,6 +390,7 @@ _STATEMENTS = [
         file_mime               VARCHAR(128),
         file_size               BIGINT,
         file_kind               VARCHAR(16),
+        note                    TEXT,
         created_at              TIMESTAMP NOT NULL
     )
     """,
@@ -300,6 +402,90 @@ _STATEMENTS = [
     """
     CREATE UNIQUE INDEX IF NOT EXISTS uq_client_card_request_messages_tg
         ON client_card_request_messages (tg_chat_id, tg_message_id) WHERE tg_message_id IS NOT NULL
+    """,
+
+    # Уведомления тем, кто разбирает запросы: новый запрос в отделе, назначили ответственным,
+    # автор написал, просрочка (rules.NOTICE_KINDS). Строка гаснет, когда человек открыл
+    # запрос (seen_at). Непрочитанное автора живёт по-прежнему в самом запросе.
+    # tg_state — копия в Telegram тем, кто её включил: pending — ждёт отправки, sent/failed —
+    # отправлена или нет; NULL — в Telegram не идёт.
+    """
+    CREATE TABLE IF NOT EXISTS client_card_request_notices (
+        id          SERIAL PRIMARY KEY,
+        request_id  INTEGER NOT NULL REFERENCES client_card_requests(id) ON DELETE CASCADE,
+        user_id     INTEGER NOT NULL,
+        kind        VARCHAR(16) NOT NULL,
+        created_at  TIMESTAMP NOT NULL,
+        seen_at     TIMESTAMP,
+        tg_state    VARCHAR(8)
+    )
+    """,
+    # Одно непросмотренное уведомление одного вида на запрос: второй ответ автора не плодит строк.
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_client_card_request_notices_open
+        ON client_card_request_notices (request_id, user_id, kind) WHERE seen_at IS NULL
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_client_card_request_notices_user
+        ON client_card_request_notices (user_id, created_at DESC) WHERE seen_at IS NULL
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_client_card_request_notices_tg
+        ON client_card_request_notices (id) WHERE tg_state = 'pending'
+    """,
+
+    # Какие уведомления человек получает ещё и в Telegram (rules.TELEGRAM_KINDS). Строки нет —
+    # только колокол портала: Telegram каждый включает себе сам.
+    """
+    CREATE TABLE IF NOT EXISTS client_card_notify_prefs (
+        user_id        INTEGER PRIMARY KEY,
+        kinds          TEXT[] NOT NULL DEFAULT '{}',
+        sound_enabled  BOOLEAN NOT NULL DEFAULT TRUE,
+        sound_name     VARCHAR(16) NOT NULL DEFAULT 'chime',
+        updated_at     TIMESTAMP
+    )
+    """,
+
+    # Участники запроса (владелец, 17.12.2026: «присоединиться к запросу»): кто сам подписался
+    # следить за чужим запросом — видит его, пишет в общую переписку и получает уведомления.
+    """
+    CREATE TABLE IF NOT EXISTS client_card_request_participants (
+        request_id  INTEGER NOT NULL REFERENCES client_card_requests(id) ON DELETE CASCADE,
+        user_id     INTEGER NOT NULL,
+        joined_at   TIMESTAMP NOT NULL,
+        PRIMARY KEY (request_id, user_id)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_client_card_request_participants_user
+        ON client_card_request_participants (user_id)
+    """,
+
+    # Исправления категории запроса (владелец, 17.12.2026): ООЗ меняет причину, которую выбрал
+    # оператор, — строка сюда. По ним отчёт «Ошибки в категориях»: Анель проводит тренинг.
+    # Снимки названий — как у запроса: переименованная причина не переписывает прошлые ошибки.
+    """
+    CREATE TABLE IF NOT EXISTS client_card_category_corrections (
+        id                   SERIAL PRIMARY KEY,
+        request_id           INTEGER NOT NULL REFERENCES client_card_requests(id) ON DELETE CASCADE,
+        card_id              INTEGER,
+        department_id        INTEGER NOT NULL,
+        operator_id          INTEGER,
+        operator_name        VARCHAR(255),
+        from_category_id     INTEGER,
+        from_subcategory_id  INTEGER,
+        from_title           VARCHAR(500),
+        to_category_id       INTEGER NOT NULL,
+        to_subcategory_id    INTEGER,
+        to_title             VARCHAR(500) NOT NULL,
+        corrected_by         INTEGER,
+        corrected_by_name    VARCHAR(255),
+        corrected_at         TIMESTAMP NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_client_card_category_corrections
+        ON client_card_category_corrections (department_id, corrected_at DESC)
     """,
 
     # Журнал алертов. По нему же гасятся повторы: «когда и с каким числом писали в
@@ -353,6 +539,48 @@ _ADDED_COLUMNS = [
     ('client_card_requests', 'stage_changed_at', 'TIMESTAMP'),
     ('client_card_requests', 'stage_changed_by', 'INTEGER'),
     ('client_card_requests', 'stage_changed_by_name', 'VARCHAR(255)'),
+    # 17.12.2026, IC-370 «Запросы между отделами»: отдел-получатель со сроками, типы запросов,
+    # ответственный, сроки и итог запроса, пояснение к строке истории.
+    ('client_card_settings', 'destination_required', 'BOOLEAN NOT NULL DEFAULT FALSE'),
+    # Отдел, уже выбранный в окне запроса карточки звонка (владелец, 17.12.2026: «запросы в L2
+    # сразу составлялись там же и отправлялись»). Без внешнего ключа: отдел скрывают, а не удаляют.
+    ('client_card_settings', 'default_destination_id', 'INTEGER'),
+    ('client_card_settings', 'see_all_roles', "TEXT[] NOT NULL DEFAULT '{head,sv}'"),
+    ('client_card_settings', 'stage_labels', "JSONB NOT NULL DEFAULT '{}'::jsonb"),
+    # Основные статусы — пять из ТЗ (п. 5): промежуточные стадии доски у отдела скрыты, пока
+    # руководитель не вернёт их в «Настройках» (столбец новый — у строк до него тоже скрыты).
+    ('client_card_settings', 'stages_hidden', "TEXT[] NOT NULL DEFAULT '{developers,analysts,two_gis}'"),
+    ('client_card_destinations', 'accept_min', 'INTEGER'),
+    ('client_card_destinations', 'resolve_min', 'INTEGER'),
+    ('client_card_destinations', 'pause_on_info', 'BOOLEAN NOT NULL DEFAULT TRUE'),
+    # 17.12.2026: ветки причин, по которым окно запроса само подставляет отдел и тип
+    # (владелец: «сделай выбор категорий более удобным»).
+    ('client_card_destinations', 'category_ids', "INTEGER[] NOT NULL DEFAULT '{}'"),
+    ('client_card_request_types', 'category_ids', "INTEGER[] NOT NULL DEFAULT '{}'"),
+    ('client_card_requests', 'type_id', 'INTEGER REFERENCES client_card_request_types(id) ON DELETE SET NULL'),
+    ('client_card_requests', 'type_title', 'VARCHAR(160)'),
+    ('client_card_requests', 'fields', "JSONB NOT NULL DEFAULT '[]'::jsonb"),
+    ('client_card_requests', 'order_number', 'VARCHAR(64)'),
+    ('client_card_requests', 'city', 'VARCHAR(120)'),
+    ('client_card_requests', 'assignee_id', 'INTEGER'),
+    ('client_card_requests', 'assignee_name', 'VARCHAR(255)'),
+    ('client_card_requests', 'assigned_at', 'TIMESTAMP'),
+    ('client_card_requests', 'accepted_at', 'TIMESTAMP'),
+    ('client_card_requests', 'accept_due_at', 'TIMESTAMP'),
+    ('client_card_requests', 'resolve_due_at', 'TIMESTAMP'),
+    ('client_card_requests', 'paused_at', 'TIMESTAMP'),
+    ('client_card_requests', 'resolution', 'TEXT'),
+    ('client_card_requests', 'reopen_count', 'INTEGER NOT NULL DEFAULT 0'),
+    ('client_card_requests', 'accept_overdue_at', 'TIMESTAMP'),
+    ('client_card_requests', 'resolve_overdue_at', 'TIMESTAMP'),
+    ('client_card_request_messages', 'note', 'TEXT'),
+    # 17.12.2026: у запроса своя причина — запрос на каждую причину карточки (владелец: «отдельный
+    # запрос на каждую причину»); по ним исправление категории, отчёт по тематике и ошибкам.
+    ('client_card_requests', 'topic_category_id', 'INTEGER'),
+    ('client_card_requests', 'topic_subcategory_id', 'INTEGER'),
+    # Звук уведомлений и мелодия — каждому свои (владелец: «выбор нескольких мелодий»).
+    ('client_card_notify_prefs', 'sound_enabled', 'BOOLEAN NOT NULL DEFAULT TRUE'),
+    ('client_card_notify_prefs', 'sound_name', "VARCHAR(16) NOT NULL DEFAULT 'chime'"),
 ]
 
 # Чем заполнить только что добавленный столбец у строк, живших до него: запросы, закрытые

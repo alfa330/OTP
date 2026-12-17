@@ -251,6 +251,23 @@ export const reasonFilterOptions = (categories) => {
     ));
 };
 
+/** «Ветки причин» отдела и типа в «Настройках» (17.12.2026): все узлы дерева полными путями —
+ *  [{value, label, name}]; label — для списка («Водитель · Запрос → L2 (ООЗ)»), name — коротко для
+ *  поля («L2 (ООЗ) · водитель»): одинаковые названия у водителя и клиента так не путаются. */
+export const reasonLinkOptions = (categories) => {
+    const named = reasonAudiences(categories).length > 1;
+    return AUDIENCES.flatMap(({ value, label }) => (
+        flattenReasons(reasonsOfAudience(categories, value)).map((item) => {
+            const last = String(item.label).split(PATH_SEPARATOR).pop();
+            return {
+                value: String(item.id),
+                label: named ? `${label} · ${item.label}` : item.label,
+                name: named ? `${last} · ${label.toLowerCase()}` : last,
+            };
+        })
+    ));
+};
+
 /** Причины отчёта по веткам: [{audience, label, categories}] — только ветки с обращениями. */
 export const reportReasonGroups = (categories) => (
     AUDIENCES.map(({ value, label }) => ({ audience: value, label, categories: reasonsOfAudience(categories, value) }))
@@ -514,10 +531,12 @@ export const STAGE_ALL = '';
 export const STAGE_OPEN = 'open';
 
 /** Строка статусов: [{value, label, count, tone}]. counts нет (сервер, который ещё не умеет
- *  список строками) — без чисел: count = null. */
+ *  список строками) — без чисел: count = null. Стадию, которую отдел у себя скрыл (IC-370),
+ *  показываем, только пока в ней остались запросы — иначе их было бы не найти. */
 export const stageFilters = (stages, counts = null) => {
-    const list = Array.isArray(stages) ? stages : [];
     const known = Boolean(counts) && typeof counts === 'object';
+    const list = (Array.isArray(stages) ? stages : [])
+        .filter((item) => !item.hidden || (known && Number(counts[item.value]) > 0));
     const countOf = (stage) => (known ? Number(counts[stage]) || 0 : null);
     const sum = (items) => (known ? items.reduce((total, item) => total + countOf(item.value), 0) : null);
     return [
@@ -563,8 +582,12 @@ export const REQUEST_SORTS = [
 /* Фильтры списка. kind — вид аккаунта обратившегося, destinationId — Telegram-группа
    (DESTINATION_NONE — запрос только в портале), from/to — день создания включительно. */
 export const DESTINATION_NONE = 'none';
+// Исполнитель: «me» — мои, «none» — ещё не приняты (client_cards/rules.py: ASSIGNEE_NONE).
+export const ASSIGNEE_ME = 'me';
+export const ASSIGNEE_NONE = 'none';
 export const EMPTY_REQUEST_FILTERS = Object.freeze({
     from: '', to: '', authorId: '', categoryId: '', kind: '', destinationId: '',
+    typeId: '', assignee: '', city: '', overdue: false,
 });
 export const KIND_FILTERS = [
     { value: '', label: 'Все аккаунты' },
@@ -586,14 +609,25 @@ export const requestListParams = ({ departmentId = null, stage = STAGE_ALL, sear
     if (picked.categoryId) params.category_id = picked.categoryId;
     if (picked.kind) params.kind = picked.kind;
     if (picked.destinationId) params.destination_id = picked.destinationId;
+    if (picked.typeId) params.type_id = picked.typeId;
+    if (picked.assignee) params.assignee = picked.assignee;
+    if (picked.city) params.city = picked.city;
+    if (picked.overdue) params.overdue = 1;
     return params;
 };
 
 /** Сколько фильтров выбрано (статус, поиск и порядок — не в счёт): есть ли что сбрасывать. */
 export const activeFilterCount = (filters) => {
     const picked = { ...EMPTY_REQUEST_FILTERS, ...(filters || {}) };
-    return [picked.from || picked.to, picked.authorId, picked.categoryId, picked.kind, picked.destinationId]
-        .filter(Boolean).length;
+    return [picked.from || picked.to, picked.authorId, picked.categoryId, picked.kind, picked.destinationId,
+        picked.typeId, picked.assignee, picked.city, picked.overdue].filter(Boolean).length;
+};
+
+/** Сколько выбрано из фильтров под «Ещё фильтры» — число на самой кнопке, чтобы скрытый
+ *  фильтр не забылся (на виду — период, отдел, исполнитель и «Просроченные»). */
+export const moreFilterCount = (filters) => {
+    const picked = { ...EMPTY_REQUEST_FILTERS, ...(filters || {}) };
+    return [picked.authorId, picked.categoryId, picked.kind, picked.typeId, picked.city].filter(Boolean).length;
 };
 
 /** «Показать ещё»: порция после последней строки. При порядке по свежести переписки серверу
@@ -644,14 +678,15 @@ export const applyRequest = (rows, request, stage = STAGE_ALL) => {
  *  номер». Аккаунта нет — номер и «Без аккаунта». */
 export const requestPerson = (request) => {
     const account = request?.account;
+    const city = request?.city || account?.city || '';
     if (account) {
         return {
             title: account.full_name || `ID ${account.tez_id}`,
-            sub: [account.kind_label, account.full_name ? `ID ${account.tez_id}` : '', request.phone_text]
+            sub: [account.kind_label, account.full_name ? `ID ${account.tez_id}` : '', request.phone_text, city]
                 .filter(Boolean).join(' · '),
         };
     }
-    return { title: request?.phone_text || '—', sub: 'Без аккаунта' };
+    return { title: request?.phone_text || '—', sub: ['Без аккаунта', city].filter(Boolean).join(' · ') };
 };
 
 /** Причина в строке: путь «Запрос → Проблема с заказом → Не может завершить заказ» длинный, а
@@ -717,4 +752,387 @@ export const errorText = (error, fallback = 'Не получилось — по�
     if (data && typeof data === 'object' && typeof data.error === 'string' && data.error.trim()) return data.error;
     if (!error?.response) return 'Нет связи с порталом';
     return fallback;
+};
+
+
+// ─── Запросы между отделами (IC-370) ─────────────────────────────────────────
+
+/** Минуты → «15 мин», «2 ч», «1 д 4 ч», «1 ч 30 мин». Пусто — '' (срока нет). */
+export const fmtMinutes = (minutes) => {
+    const total = Math.round(Number(minutes) || 0);
+    if (total <= 0) return '';
+    const days = Math.floor(total / 1440);
+    const hours = Math.floor((total % 1440) / 60);
+    const rest = total % 60;
+    return [days ? `${days} д` : '', hours ? `${hours} ч` : '', rest ? `${rest} мин` : ''].filter(Boolean).join(' ');
+};
+
+/** Секунды медианы → «12 мин», «3 ч 10 мин»; нет данных — прочерк. */
+export const fmtDuration = (seconds) => {
+    if (seconds === null || seconds === undefined) return '—';
+    const total = Math.round(Number(seconds) || 0);
+    if (total < 60) return `${total} с`;
+    return fmtMinutes(Math.round(total / 60)) || '0 мин';
+};
+
+/* Срок в настройках задают числом и единицей: «15 минут», «2 часа», «3 дня». Хранится он в
+   минутах (client_cards/rules.py: normalize_sla_minutes). */
+export const SLA_UNITS = [
+    { value: 'min', label: 'мин', minutes: 1 },
+    { value: 'hour', label: 'ч', minutes: 60 },
+    { value: 'day', label: 'дн', minutes: 1440 },
+];
+
+/** Минуты → {value, unit} в самой крупной единице, где число целое. null — срока нет. */
+export const splitMinutes = (minutes) => {
+    const total = Math.round(Number(minutes) || 0);
+    if (total <= 0) return { value: '', unit: 'hour' };
+    const unit = [...SLA_UNITS].reverse().find((item) => total % item.minutes === 0) || SLA_UNITS[0];
+    return { value: String(total / unit.minutes), unit: unit.value };
+};
+
+/** {value, unit} → минуты; пусто, ноль или не число — null (без срока). */
+export const joinMinutes = (value, unit) => {
+    const number = Number(String(value ?? '').replace(',', '.'));
+    if (!Number.isFinite(number) || number <= 0) return null;
+    const step = SLA_UNITS.find((item) => item.value === unit) || SLA_UNITS[0];
+    return Math.round(number * step.minutes);
+};
+
+/** Срок запроса одной строкой для списка и окна: что просрочено, на паузе или до когда.
+ *  {text, tone}: tone 'red' — просрочен, 'amber' — меньше часа до срока, '' — спокойно. */
+export const dueInfo = (request, now = new Date()) => {
+    if (!request || request.closed) return null;
+    if (request.overdue) {
+        const due = request.overdue === 'accept' ? request.accept_due_at : request.resolve_due_at;
+        return { text: `${request.overdue_label || 'Просрочен'}${due ? ` · срок ${fmtWhen(due, now)}` : ''}`, tone: 'red' };
+    }
+    if (request.paused) return { text: 'Срок на паузе — ждём автора', tone: '' };
+    const accept = request.accept_due_at;
+    const resolve = request.resolve_due_at;
+    const due = accept || resolve;
+    if (!due) return null;
+    const left = Date.parse(due) - now.getTime();
+    const label = accept ? 'Принять до' : 'Решить до';
+    return { text: `${label} ${fmtWhen(due, now)}`, tone: left >= 0 && left < 3600000 ? 'amber' : '' };
+};
+
+/** Длительность словами: «40 с», «12 мин», «2 ч 05 мин», «3 д 4 ч». */
+export const fmtSpan = (ms) => {
+    const total = Math.max(0, Math.round(Number(ms) / 1000) || 0);
+    if (total < 60) return `${total} с`;
+    const minutes = Math.floor(total / 60);
+    if (minutes < 60) return `${minutes} мин`;
+    const hours = Math.floor(minutes / 60);
+    if (hours < 24) return `${hours} ч ${String(minutes % 60).padStart(2, '0')} мин`;
+    const days = Math.floor(hours / 24);
+    return `${days} д ${hours % 24} ч`;
+};
+
+/** Таймеры запроса (владелец, 17.12.2026: «таймеры, чтобы можно было отслеживать время и скорость
+ *  обработки»): [{key, label, text, tone}] — открытый: сколько ждёт принятия или сколько в работе и
+ *  сколько до срока (просрочен — на сколько); закрытый: за сколько принят и решён. Экран тикает
+ *  ими сам, сервер присылает только моменты (created_at, accepted_at, resolved_at, сроки). */
+export const requestTimers = (request, now = new Date()) => {
+    if (!request?.created_at) return [];
+    const at = now instanceof Date ? now.getTime() : Number(now);
+    const created = Date.parse(request.created_at);
+    const accepted = request.accepted_at ? Date.parse(request.accepted_at) : null;
+    const resolved = request.resolved_at ? Date.parse(request.resolved_at) : null;
+    const items = [];
+    if (request.closed) {
+        if (accepted) items.push({ key: 'accept', label: 'Принят за', text: fmtSpan(accepted - created), tone: '' });
+        if (resolved) {
+            items.push({ key: 'total', label: request.stage === 'resolved' ? 'Решён за' : 'Закрыт за',
+                text: fmtSpan(resolved - created), tone: '' });
+        }
+        return items;
+    }
+    if (!accepted) {
+        items.push({ key: 'wait', label: 'Ждёт принятия', text: fmtSpan(at - created),
+            tone: request.overdue === 'accept' ? 'red' : '' });
+    } else {
+        items.push({ key: 'accept', label: 'Принят за', text: fmtSpan(accepted - created), tone: '' });
+        items.push({ key: 'work', label: 'В работе', text: fmtSpan(at - accepted), tone: '' });
+    }
+    const due = accepted ? request.resolve_due_at : request.accept_due_at;
+    if (request.paused) {
+        items.push({ key: 'due', label: 'Срок', text: 'на паузе', tone: '' });
+    } else if (due) {
+        const left = Date.parse(due) - at;
+        items.push({ key: 'due', label: left >= 0 ? 'До срока' : 'Просрочен на', text: fmtSpan(Math.abs(left)),
+            tone: left < 0 ? 'red' : left < 3600000 ? 'amber' : '' });
+    }
+    return items;
+};
+
+/** Таймеры одной строкой для списка: открытый — главный («Ждёт 12 мин» или «В работе 1 ч 05 мин») и
+ *  срок («до срока 25 мин» / «просрочен на 10 мин»), закрытый — «Решён за 2 ч 10 мин».
+ *  {text, tone} или null. */
+export const timerLine = (timers) => {
+    const items = timers || [];
+    const total = items.find((item) => item.key === 'total');
+    if (total) return { text: `${total.label} ${total.text}`, tone: '' };
+    const main = items.find((item) => item.key === 'wait' || item.key === 'work');
+    const due = items.find((item) => item.key === 'due');
+    if (!main && !due) return null;
+    const parts = [];
+    if (main) parts.push(`${main.label} ${main.text}`);
+    if (due) parts.push(`${due.label.toLowerCase()} ${due.text}`);
+    const tone = [main?.tone, due?.tone].includes('red') ? 'red' : [main?.tone, due?.tone].includes('amber') ? 'amber' : '';
+    return { text: parts.join(' · '), tone };
+};
+
+/** Ссылка на запрос в портале (владелец, 17.12.2026: «возможность делиться ссылкой»): открывает
+ *  раздел «Запросы КЦ» сразу на этом запросе — у того, кому он виден. */
+export const requestLink = (id, origin = '', base = '/') => {
+    const root = `${String(origin || '').replace(/\/$/, '')}${base && base.startsWith('/') ? base : `/${base || ''}`}`;
+    return `${root}?view=client_cards&cc_request=${encodeURIComponent(id)}`;
+};
+
+/** Причины для исправления категории запроса: только самый глубокий уровень — [{value, label}],
+ *  value «основная:подтема» (подтемы нет — «основная:»); label — путь с веткой «кто звонит». */
+export const reasonLeafOptions = (categories) => {
+    const named = reasonAudiences(categories).length > 1;
+    const result = [];
+    AUDIENCES.forEach(({ value: audience, label }) => {
+        const walk = (nodes, rootId, titles) => (nodes || []).forEach((node) => {
+            if (node.is_active === false) return;
+            const path = [...titles, node.title];
+            const root = rootId ?? node.id;
+            const children = (node.children || []).filter((child) => child.is_active !== false);
+            if (children.length) { walk(children, root, path); return; }
+            const text = path.join(PATH_SEPARATOR);
+            result.push({ value: `${root}:${rootId === null ? '' : node.id}`, label: named ? `${label} · ${text}` : text });
+        });
+        walk(reasonsOfAudience(categories, audience), null, []);
+    });
+    return result;
+};
+
+/** «основная:подтема» → тело запроса на исправление причины. */
+export const topicFromValue = (value) => {
+    const [main, sub] = String(value || '').split(':');
+    return { category_id: Number(main) || null, subcategory_id: sub ? Number(sub) : null };
+};
+
+/** Отделы, которые оператор может выбрать: активные, по порядку настроек. */
+export const requestDestinations = (destinations) => (destinations || []).filter((item) => item.is_active !== false);
+
+/** Типы запросов отдела, которые предлагаются оператору. */
+export const destinationTypes = (destination) => (destination?.types || []).filter((item) => item.is_active !== false);
+
+/** Отделы для фильтра списка запросов. Кто видит все запросы отдела — все отделы и «Без отдела»;
+ *  человек отдела-получателя видит запросы только своих отделов, и фильтр — только по ним: с одним
+ *  своим отделом фильтровать нечего, фильтра нет (IC-370). */
+export const listDestinationFilter = (destinations, { seesAll = true, myQueueIds = [] } = {}) => {
+    const mine = new Set((myQueueIds || []).map(Number));
+    const options = (destinations || []).filter((item) => seesAll || mine.has(Number(item.id)));
+    return { options, withNone: Boolean(seesAll), shown: seesAll ? options.length > 0 : options.length > 1 };
+};
+
+/** Чего не хватает в форме запроса — {поле: текст}, как у сервера (client_cards/service.py:
+ *  _request_form). Экран красит эти поля сразу, сервер всё равно проверит сам. */
+export const requestFormProblems = ({
+    destinations = [], destinationRequired = false, destinationId = null, typeId = null, values = {},
+    orderNumber = '', files = [], body = '',
+} = {}) => {
+    const problems = {};
+    if (String(body || '').trim().length < 3) problems.body = 'Напишите, что нужно от отдела';
+    const active = requestDestinations(destinations);
+    const destination = active.find((item) => item.id === destinationId) || null;
+    if (!destination && destinationRequired && active.length) {
+        problems.destination = 'Выберите отдел, которому адресован запрос';
+    }
+    const types = destinationTypes(destination);
+    const type = types.find((item) => item.id === typeId) || null;
+    if (destination && types.length && !type) problems.type = 'Выберите тип запроса';
+    if (type) {
+        (type.fields || []).forEach((field) => {
+            const value = String(values?.[field.key] ?? '').trim();
+            if (field.required && !value) problems[`field:${field.key}`] = `Заполните поле «${field.label}»`;
+            else if (value && field.kind === 'number' && !Number.isFinite(Number(value.replace(/\s/g, '').replace(',', '.')))) {
+                problems[`field:${field.key}`] = `В поле «${field.label}» нужно число`;
+            }
+        });
+        if (type.order_required && !String(orderNumber || '').trim()) problems.order_number = 'Укажите номер заказа';
+        if (type.files_required && !(files || []).length) problems.files = 'Приложите файл или скриншот';
+    }
+    return problems;
+};
+
+/** Ключи полей формы в порядке на экране — к первому из незаполненных окно и подводит. */
+export const REQUEST_FORM_ORDER = ['destination', 'type', 'fields', 'order_number', 'body', 'files'];
+export const firstProblem = (problems, fieldKeys = []) => {
+    const order = ['destination', 'type', ...fieldKeys.map((key) => `field:${key}`), 'order_number', 'body', 'files'];
+    return order.find((key) => problems?.[key]) || Object.keys(problems || {})[0] || null;
+};
+
+/* ── Запрос на каждую причину (владелец, 17.12.2026: «отдельный запрос на каждую причину») ──
+   В окне — по блоку на причину карточки: свои отдел, тип, поля и номер заказа; «Что нужно» и
+   файлы — общие. Без причин — один блок, как раньше. Ключи ошибок блока — с его номером
+   («0:destination», «1:field:f1»), общие — «body» и «files». */
+
+/** Блоки окна запроса: [{ key, topic, destinationId, typeId, values, orderNumber, routedBy }]. */
+export const composerBlocks = ({ destinations = [], defaultDestinationId = null, topics = [], categories = [] } = {}) => {
+    const list = (topics || []).length ? topics : [null];
+    return list.map((topic) => {
+        const start = composerStart({ destinations, defaultDestinationId, topics: topic ? [topic] : [], categories });
+        return {
+            key: topic ? `${topic.category_id}:${topic.subcategory_id ?? 0}` : 'none',
+            topic,
+            destinationId: start.destinationId,
+            typeId: start.typeId,
+            routedBy: start.routedBy,
+            values: {},
+            orderNumber: '',
+        };
+    });
+};
+
+/** Чего не хватает во всём окне: ошибки блоков с номером блока, общие — без него. */
+export const composerProblems = ({ blocks = [], destinations = [], destinationRequired = false, files = [], body = '' } = {}) => {
+    const result = {};
+    (blocks || []).forEach((block, index) => {
+        const found = requestFormProblems({
+            destinations, destinationRequired, destinationId: block.destinationId, typeId: block.typeId,
+            values: block.values, orderNumber: block.orderNumber, files, body,
+        });
+        Object.entries(found).forEach(([key, message]) => {
+            if (key === 'body' || key === 'files') result[key] = message;
+            else result[`${index}:${key}`] = message;
+        });
+    });
+    return result;
+};
+
+/** Порядок незаполненного на экране: блок за блоком (отдел, тип, поля, заказ), затем текст и файлы. */
+export const composerProblemOrder = (blocks = [], destinations = [], problems = {}) => {
+    const order = [];
+    (blocks || []).forEach((block, index) => {
+        const destination = requestDestinations(destinations).find((item) => item.id === block.destinationId) || null;
+        const type = destinationTypes(destination).find((item) => item.id === block.typeId) || null;
+        ['destination', 'type', ...(type?.fields || []).map((field) => `field:${field.key}`), 'order_number']
+            .forEach((key) => order.push(`${index}:${key}`));
+    });
+    order.push('body', 'files');
+    const known = order.filter((key) => problems?.[key]);
+    const rest = Object.keys(problems || {}).filter((key) => !order.includes(key));
+    return [...known, ...rest];
+};
+
+const plural = (count, one, few, many) => {
+    const n = Math.abs(Number(count)) % 100;
+    const last = n % 10;
+    if (n > 10 && n < 20) return many;
+    if (last === 1) return one;
+    if (last >= 2 && last <= 4) return few;
+    return many;
+};
+export const pluralRequests = (count) => plural(count, 'запрос', 'запроса', 'запросов');
+export const pluralReasons = (count) => plural(count, 'причина', 'причины', 'причин');
+
+/** Строка истории в переписке: что сделали и с какой подробностью. */
+export const historyLine = (message) => {
+    if (!message) return null;
+    if (message.direction === 'stage') return { what: message.stage_label, note: message.note || '' };
+    if (message.direction === 'event') return { what: message.event_label, note: message.note || '' };
+    return null;
+};
+
+/** Варианты фильтра «Исполнитель»: «Мои», «Не приняты», дальше люди по имени. */
+export const assigneeOptions = (people = [], { mine = true } = {}) => [
+    { value: '', label: 'Все исполнители' },
+    ...(mine ? [{ value: ASSIGNEE_ME, label: 'Мои' }] : []),
+    { value: ASSIGNEE_NONE, label: 'Не приняты' },
+    ...(people || []).map((item) => ({ value: String(item.id), label: item.name })),
+];
+
+/** Выбранные в закрытом селекторе — именами в порядке списка: «А, Б, В и ещё 2» (правило
+ *  портала для выбора нескольких: не «Выбрано: N»). names — {value: имя}. */
+export const pickedNames = (values, options, names = {}, limit = 3) => {
+    const picked = new Set((values || []).map(String));
+    const ordered = (options || []).filter((item) => picked.has(String(item.value)))
+        .map((item) => names[String(item.value)] || item.label);
+    if (!ordered.length) return '';
+    const shown = ordered.slice(0, limit).join(', ');
+    return ordered.length > limit ? `${shown} и ещё ${ordered.length - limit}` : shown;
+};
+
+/** Значение поля типа для глаз: дата — «14.12.2026», остальное как есть. */
+export const fieldValueText = (field) => {
+    const value = String(field?.value ?? '');
+    if (field?.kind === 'date' && /^\d{4}-\d{2}-\d{2}$/.test(value)) {
+        const [year, month, day] = value.split('-');
+        return `${day}.${month}.${year}`;
+    }
+    return value;
+};
+
+/** С чего начинается окно запроса из карточки звонка (владелец, 17.12.2026: «запросы в L2 сразу
+ *  составлялись там же и отправлялись»): отдел по умолчанию из настроек уже выбран, если он есть
+ *  среди предлагаемых, а «Что нужно» — комментарий карточки (его можно поправить). */
+/** Отдел и тип запроса по причине карточки (владелец, 17.12.2026: «сделай выбор категорий более
+ *  удобным»). В дереве причин отдел и тип уже названы: «Запрос → L2 (ООЗ) → Финансовые запросы →
+ *  Разморозка баланса». Руководитель привязывает к веткам отдел («L2 (ООЗ)») и тип («Финансовые
+ *  запросы») — в «Настройках», полем «Ветки причин». Отсюда — от выбранной причины вверх по
+ *  дереву: первая привязанная ветка решает; на одной ветке тип сильнее отдела (тип и есть отдел).
+ *  Причины перебираются по порядку карточки. Нашлось — {destinationId, typeId, categoryId, title},
+ *  нет — null. Скрытые отделы и типы не подставляются. */
+export const requestRoute = (topics, categories, destinations) => {
+    const parents = new Map();
+    const titles = new Map();
+    const walk = (nodes, parent) => (nodes || []).forEach((node) => {
+        const id = Number(node.id);
+        parents.set(id, parent);
+        titles.set(id, node.title || '');
+        walk(node.children, id);
+    });
+    walk(categories, null);
+    const active = requestDestinations(destinations);
+    const linked = (item, node) => (item?.category_ids || []).some((id) => Number(id) === node);
+    for (const topic of topics || []) {
+        let node = Number(topic?.subcategory_id ?? topic?.category_id);
+        const seen = new Set();
+        while (Number.isInteger(node) && node > 0 && !seen.has(node)) {
+            seen.add(node);
+            for (const destination of active) {
+                const type = destinationTypes(destination).find((item) => linked(item, node));
+                if (type) return { destinationId: destination.id, typeId: type.id, categoryId: node, title: titles.get(node) || '' };
+            }
+            const destination = active.find((item) => linked(item, node));
+            if (destination) return { destinationId: destination.id, typeId: null, categoryId: node, title: titles.get(node) || '' };
+            node = parents.get(node);
+        }
+    }
+    return null;
+};
+
+/** С чего окно запроса начинает. Отдел и тип — по причине карточки (requestRoute), иначе — отдел
+ *  по умолчанию из настроек. «Что нужно» — комментарий карточки. routedBy — ветка причин, по
+ *  которой подставлено: окно так и пишет, чтобы оператор видел, откуда выбор. */
+export const composerStart = ({ destinations = [], defaultDestinationId = null, comment = '', topics = [],
+    categories = [] } = {}) => {
+    const text = String(comment || '').trim();
+    const route = requestRoute(topics, categories, destinations);
+    if (route) return { destinationId: route.destinationId, typeId: route.typeId, text, routedBy: route.title };
+    const destination = requestDestinations(destinations).find((item) => item.id === defaultDestinationId) || null;
+    return { destinationId: destination ? destination.id : null, typeId: null, text, routedBy: '' };
+};
+
+/** Подпись кнопки запроса в карточке: отдел — если его подставит причина («Запрос в Фин. отдел»),
+ *  иначе «Создать запрос». Владелец, 17.12.2026, о прежней «Запрос в L2» по отделу из настроек:
+ *  «есть запросы только в л2?» — кнопка не должна называть один отдел, когда отделов несколько. */
+export const composerButtonLabel = (destinations, route = null, reasons = 1) => {
+    if (Number(reasons) > 1) return `Создать запросы: ${reasons}`;
+    const destination = route ? requestDestinations(destinations).find((item) => item.id === route.destinationId) : null;
+    return destination ? `Запрос в ${destination.title}` : 'Создать запрос';
+};
+
+/** «Есть новое» для смотрящего: сервер присылает fresh (автору — ответ или статус, получателю —
+ *  его уведомление). Старый сервер без fresh — по счётчику автора, но только у своего запроса:
+ *  видны все запросы отдела, и чужой счётчик точку не зажигает. */
+export const isFreshFor = (request, userId) => {
+    if (typeof request?.fresh === 'boolean') return request.fresh;
+    return Number(request?.unread) > 0 && Number(request?.created_by) === Number(userId);
 };

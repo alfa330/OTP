@@ -21,10 +21,10 @@ import {
 import CardRecord from '../components/client_cards/CardRecord';
 import RequestComposer from '../components/client_cards/RequestComposer';
 import {
-    ACCOUNT_STATUS_CLASSES, AUDIENCES, NO_ACCOUNT_LABEL, accountOriginHint, accountRowLines,
-    accountTitle, callerOptions, canAddTopic, cardAudience, countReasons,
-    errorText, filterCategories, fmtDate, isTopicPicked, looksLikeAccountLink, pickedInBranch, reasonsOfAudience,
-    requestTitle, saveLabel, tezNotice, toggleTopic, topicLabel, topicsOfAudience, topicsPayload,
+    ACCOUNT_STATUS_CLASSES, AUDIENCES, NO_ACCOUNT_LABEL, accountOriginHint, accountRowLines, accountTitle,
+    callerOptions, canAddTopic, cardAudience, composerButtonLabel, countReasons, errorText, filterCategories,
+    fmtDate, isTopicPicked, looksLikeAccountLink, pickedInBranch, reasonsOfAudience, requestRoute, requestTitle, saveLabel,
+    tezNotice, toggleTopic, topicLabel, topicsOfAudience, topicsPayload,
 } from '../components/client_cards/cardRules';
 import { RequestBadge } from '../components/client_cards/ui';
 import { KAZAKHSTAN_CITY_OPTIONS } from '../utils/kazakhstanCities';
@@ -49,8 +49,9 @@ function ReasonLevel({ nodes, branch = [], openPath, searching, topics, limit, o
                     return (
                         <button key={node.id} type="button" aria-pressed={picked} disabled={!picked && full}
                                 onClick={() => onToggle([...branch, node])}
-                                className={`rounded-lg px-2.5 py-1.5 text-left text-[12.5px] transition active:scale-[0.98] disabled:opacity-40 ${
-                                    picked ? 'bg-blue-600 font-medium text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'}`}>
+                                className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] ring-1 ring-inset transition active:scale-[0.98] disabled:opacity-40 ${
+                                    picked ? 'bg-blue-50 font-medium text-blue-700 ring-blue-200' : 'bg-slate-100 text-slate-700 ring-transparent hover:bg-slate-200'}`}>
+                            {picked && <Check size={13} className="shrink-0 text-blue-600" aria-hidden="true" />}
                             {node.title}
                         </button>
                     );
@@ -218,6 +219,7 @@ function TezNotice({ tez, accounts, account, noAccount, onRetry }) {
 
 export default function CallCard({
     api, bundle, boot, toast, onBundle, onCompleted, onOpenExternal, tezPending = false, onRetryTez = null,
+    onOpenRequest = null,
 }) {
     const { card, accounts, account, requests } = bundle;
     const cardId = card.id;
@@ -346,6 +348,9 @@ export default function CallCard({
         options: whoOptions, picked: callerKind, topics, categories: boot.categories, accountKind });
     const reasons = useMemo(() => reasonsOfAudience(boot.categories, audience), [boot.categories, audience]);
     const categories = useMemo(() => filterCategories(reasons, query), [reasons, query]);
+    // Куда уйдёт запрос по выбранной причине — кнопка называет отдел (дерево — целиком, не отфильтрованное поиском).
+    const route = useMemo(() => requestRoute(topics, boot.categories, boot.destinations),
+        [topics, boot.categories, boot.destinations]);
     // Аккаунт сменили с водителя на клиента (или наоборот) — причины чужой ветки уходят и с
     // экрана: сервер снял их с карточки в том же действии.
     useEffect(() => {
@@ -480,11 +485,12 @@ export default function CallCard({
                             <div className="flex flex-wrap gap-1.5">
                                 {topics.map((topic) => (
                                     <span key={`${topic.category_id}:${topic.subcategory_id ?? 0}`}
-                                          className="inline-flex max-w-full items-center gap-1 rounded-lg bg-slate-900 py-1 pl-2.5 pr-1 text-[12.5px] font-medium text-white">
-                                        <span className="min-w-0 truncate">{topicLabel(topic)}</span>
+                                          className="inline-flex max-w-full items-center gap-1 rounded-lg bg-blue-50 py-1 pl-2 pr-1 text-[12.5px] font-medium text-blue-700 ring-1 ring-inset ring-blue-200">
+                                        <Check size={13} className="shrink-0 text-blue-600" aria-hidden="true" />
+                                        <span className="min-w-0 break-words">{topicLabel(topic)}</span>
                                         <button type="button" aria-label={`Убрать причину «${topicLabel(topic)}»`}
                                                 onClick={() => edit(setTopics)(topics.filter((item) => item !== topic))}
-                                                className="grid h-5 w-5 shrink-0 place-items-center rounded-md text-white/60 hover:bg-white/15 hover:text-white">
+                                                className="grid h-5 w-5 shrink-0 place-items-center rounded-md text-blue-400 hover:bg-blue-100 hover:text-blue-700">
                                             <X size={12} />
                                         </button>
                                     </span>
@@ -532,18 +538,30 @@ export default function CallCard({
 
             {personKnown && (
                 <section className="space-y-1.5">
+                    {/* Запросы из этой карточки: статус и кто ведёт; нажатие — переписка (IC-370, п. 2:
+                        «отслеживать статус, читать ответ и дополнять информацию через карточку клиента»). */}
                     {requests.length > 0 && (
                         <ul className="space-y-1">
                             {requests.map((request) => (
-                                <li key={request.id} className={`${iosCard} flex items-center justify-between gap-2 px-3 py-2 text-[12.5px]`}>
-                                    <span className="min-w-0 truncate text-slate-700">{requestTitle(request)}</span>
-                                    <RequestBadge request={request} />
+                                <li key={request.id}>
+                                    <button type="button" onClick={() => onOpenRequest?.(request.id)} disabled={!onOpenRequest}
+                                            className={`${iosCard} flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-[12.5px] transition hover:bg-slate-50 active:scale-[0.99]`}>
+                                        <span className="min-w-0">
+                                            <span className="block truncate text-slate-700">{requestTitle(request)}</span>
+                                            {(request.type_title || request.assignee_name) && (
+                                                <span className="block truncate text-[11.5px] text-slate-400">
+                                                    {[request.type_title, request.assignee_name].filter(Boolean).join(' · ')}
+                                                </span>
+                                            )}
+                                        </span>
+                                        <RequestBadge request={request} />
+                                    </button>
                                 </li>
                             ))}
                         </ul>
                     )}
                     <button type="button" onClick={openComposer} className={`${iosBtnSecondary} w-full`}>
-                        <Send size={14} /> Запрос в другой отдел
+                        <Send size={14} /> {composerButtonLabel(boot.destinations, route, topics.length)}
                     </button>
                 </section>
             )}
@@ -561,6 +579,9 @@ export default function CallCard({
 
             <RequestComposer open={composer} onClose={() => setComposer(false)} api={api} card={{ ...card, topics }}
                              account={account} destinations={boot.destinations} limits={limits} toast={toast}
+                             destinationRequired={Boolean(boot.destination_required)} onOpenRequest={onOpenRequest}
+                             defaultDestinationId={boot.default_destination_id ?? null} comment={comment}
+                             categories={boot.categories}
                              onCreated={() => api.cardBundle(cardId).then(({ data }) => onBundle(data)).catch(() => {})} />
             {done && <span className="sr-only">Карточка заполнена</span>}
         </div>

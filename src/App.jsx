@@ -163,6 +163,7 @@ import MonthPicker from './components/trainings/MonthPicker';
 import { normalizeRole, isAdminLikeRole as isAdminLikeRoleFn, isSupervisorRole, isDepartmentHead, headedDepartmentId, headedDepartmentsOf } from './utils/roles';
 import { yearReviewSeason } from './components/year_review/yearReviewModel';
 import { BACK_OFFICE_EMPLOYEE_ROLES, departmentAllowsView, departmentCodeEmployeeRole, departmentCodeHidesEmployeeDirection, departmentCodeHidesEmployeeInternship, departmentCodeHidesEmployeeSip, departmentCodeHidesEmployeeSupervisor, departmentCodeHidesEmployeeTaxiproId, departmentCodeHidesFrontOfficeTraining, departmentCodeHidesOperatorFields, departmentCodeUsesEmployeeCity, departmentCodeUsesEmployeeJobTitle, departmentEmployeeRole, departmentHidesColleagueSchedules, departmentHidesEmployeeDirection, departmentHidesEmployeeInternship, departmentHidesEmployeeSip, departmentHidesEmployeeSupervisor, departmentHidesEmployeeTaxiproId, departmentHidesFrontOfficeTraining, departmentHidesOperatorFields, departmentRestrictsViews, departmentUsesEmployeeCity, departmentUsesEmployeeJobTitle, departmentsOutsideEmployeeAccounting, departmentUsesSimpleEmployeeAccounting, EMPLOYEE_ACCOUNTING_LISTS_SCOPE, firstAllowedView, hasEmployeeAccountingUserGrant, hasFullEmployeeAccounting, isBackOfficeEmployeeRole, isRestrictedTrainee, keepOutsideEmployeeAccounting, managesEmployeeAccounting, outsideEmployeeAccountingDepartmentIds, personalViewsAllow, rankAndFileTasksAllowed, traineeViewsAllow } from './utils/departmentViews';
+import { createRequestChime } from './components/client_cards/requestSounds';
 // Отдельной строкой: общий импорт выше тесты держат дословно.
 import { departmentHasSupervisorHours, departmentSkipsWikiQr, headsSupervisorHoursDepartment } from './utils/departmentViews';
 import { personalViewsOf, TRAINEE_ONLY_VIEWS } from './utils/departmentViews';
@@ -57726,8 +57727,22 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                колокол. Теперь колокол на экране всегда — в правом верхнем углу,
                порталом мимо шторки, — и звенит он сам. */
 
+            /* Звук «Запросов КЦ» (владелец, 17.12.2026: «звуковое уведомление, когда запрос
+               обрабатывается и поступает»): выросло непрочитанное по запросам (counts.client_cards
+               колокола) — мелодия, которую человек выбрал себе в уведомлениях раздела. В любом
+               разделе портала, не только в «Запросах КЦ»; первое число после входа — не звук. */
+            const requestChimeRef = useRef(null);
+            if (!requestChimeRef.current) {
+                requestChimeRef.current = createRequestChime({
+                    loadSound: () => axios.get(`${API_BASE_URL}/api/client_cards/notify`, { headers: withAccessTokenHeader() })
+                        .then(({ data }) => data?.sound || { enabled: false }),
+                });
+            }
+            useEffect(() => { requestChimeRef.current?.reset(); }, [user?.id]);
+
             const stableNotificationsCounts = useCallback((counts) => {
                 if (!counts || typeof counts !== 'object') return;
+                if ('client_cards' in counts) requestChimeRef.current?.update(counts.client_cards);
                 const currentView = sidebarLatestRef.current?.view;
                 const apply = (key, setter, viewName) => {
                     if (!(key in counts)) return;

@@ -36,6 +36,7 @@ import {
 } from '../components/ui/ios';
 import RequestsPanel from '../components/client_cards/RequestsPanel';
 import { createCardsApi } from '../components/client_cards/cardsApi';
+import { createRequestChime } from '../components/client_cards/requestSounds';
 import {
     NO_ACCOUNT_LABEL, accountTitle, autoAccountId, autoPickWaitsForTez, errorText, eventIsForCall, fmtClock, fmtWhen,
     parseCallMessage, pickBeforeTez,
@@ -198,6 +199,16 @@ export default function ClientCardEmbed() {
     const [attempt, setAttempt] = useState(0);
     const [nonce, setNonce] = useState(0);
     const [current, setCurrent] = useState(null);        // { bundle, receivedAt, callKey, talkStartedAt }
+    /* Звук (владелец, 17.12.2026): по своему запросу ответили, сменился статус, новое в запросе, к
+       которому оператор присоединился, — мелодия, выбранная им в уведомлениях раздела. */
+    const chimeRef = useRef(null);
+    if (!chimeRef.current) {
+        chimeRef.current = createRequestChime({
+            loadSound: () => api.notify().then(({ data }) => data?.sound || { enabled: false }),
+        });
+    }
+    useEffect(() => { chimeRef.current?.reset(); }, [sessionKey]);
+    useEffect(() => { if (boot) chimeRef.current?.update(boot.unread_requests); }, [boot?.unread_requests]);
     // Карточка, по номеру которой сейчас ждём ответа Тез (id), или false.
     const [tezPending, setTezPending] = useState(false);
     const [tab, setTab] = useState('card');
@@ -646,7 +657,8 @@ export default function ClientCardEmbed() {
                             <CallCard key={`${card.id}:${current.draftKey || 0}`} api={api} bundle={current.bundle} boot={boot}
                                       toast={toast} onBundle={applyBundle} onCompleted={onCompleted}
                                       onOpenExternal={openExternal} tezPending={tezPending === card.id}
-                                      onRetryTez={() => lookupTez(card.id)} />
+                                      onRetryTez={() => lookupTez(card.id)}
+                                      onOpenRequest={(id) => { setFocusRequest(id); setTab('requests'); }} />
                         ) : (
                             <IdleScreen boot={boot} busy={busy} onOpenPending={openPending}
                                         onManual={(phone, direction) => openCall({ phone, direction, manual: true })} />
@@ -663,7 +675,7 @@ export default function ClientCardEmbed() {
                 {tab === 'requests' && (
                     <div className="mx-auto h-full w-full max-w-2xl bg-white">
                         <RequestsPanel api={api} toast={toast} limits={boot.limits}
-                                       userId={boot.user?.id} stages={boot.request_stages || []}
+                                       userId={boot.user?.id} stages={boot.request_stages || []} categories={boot.categories || []}
                                        focusRequestId={focusRequest} onFocusHandled={() => setFocusRequest(null)}
                                        onUnread={(count) => setBoot((prev) => (prev && prev.unread_requests !== count
                                            ? { ...prev, unread_requests: count } : prev))} />

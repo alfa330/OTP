@@ -9,16 +9,25 @@
  * доску «Запросы» отдела. Кто что видит, решает сервер (client_cards/access.py); экран
  * рисует вкладки по присланным правам.
  *
+ * IC-370 «Запросы между отделами»: запросы разбирают сами отделы-получатели (их люди видят
+ * раздел только с вкладкой «Запросы»), «Аналитика» по запросам — тем, кто ведёт все запросы
+ * отдела, и руководителям отделов-получателей; копии уведомлений в Telegram каждый включает
+ * себе сам — кнопкой-самолётиком в углу шапки (на месте содержимого вкладки).
+ *
  * Ссылки. ?view=client_cards&cc_request=N — запрос из сообщения в группе отдела;
  * ?view=client_cards&cc_tab=report — отчёт из алерта (их читает сам раздел, readLink).
  * Нажатие уведомления в колоколе приходит пропсом focusRequest из App.jsx.
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import axios from 'axios';
+import { Bell } from 'lucide-react';
 
 import CustomSelect from '../ui/CustomSelect';
 import { APPLE_FONT, IosSegmented, iosCard } from '../ui/ios';
+import AnalyticsTab from './AnalyticsTab';
+import CardDetail from './CardDetail';
 import JournalTab from './JournalTab';
+import NotifyPanel from './NotifyPanel';
 import ReportTab from './ReportTab';
 import RequestsList from './RequestsList';
 import SettingsTab from './SettingsTab';
@@ -27,7 +36,7 @@ import { errorText } from './cardRules';
 import { Spinner } from './ui';
 
 const TAB_STORAGE_KEY = 'client_cards:tab';
-const TABS = ['requests', 'journal', 'report', 'settings'];
+const TABS = ['requests', 'journal', 'analytics', 'report', 'settings'];
 
 const readStoredTab = () => {
     try {
@@ -75,6 +84,10 @@ export default function ClientCardsView({ apiBaseUrl, withAccessTokenHeader, sho
     const [tab, setTab] = useState(() => (link.request ? 'requests' : TABS.includes(link.tab) ? link.tab : readStoredTab()));
     const [focus, setFocus] = useState(link.request);
     const clearFocus = useCallback(() => setFocus(null), []);
+    // «Уведомления в Telegram» — на месте содержимого вкладки, пока открыты.
+    const [notifyOpen, setNotifyOpen] = useState(false);
+    // Карточка клиента, открытая из запроса (IC-370, п. 3).
+    const [cardId, setCardId] = useState(null);
 
     const load = useCallback(async (department) => {
         try {
@@ -102,16 +115,22 @@ export default function ClientCardsView({ apiBaseUrl, withAccessTokenHeader, sho
     // «Настройки» — руководителю и тем, кому их выдали поимённо (без «Отчёта»). Сервер до
     // этого флага его не присылал: тогда настройки — по праву руководителя, как раньше.
     const canSettings = Boolean(boot?.can_settings ?? boot?.can_manage);
+    // Вкладка «Настройки» и тем, кто правит только причины (ООЗ, 17.12.2026): у них в ней одни «Причины обращений».
+    const canCategories = Boolean(boot?.can_categories);
+    const settingsTab = canSettings || canCategories;
     // «Обращения» — руководителю и оператору с карточкой; ведущему доску своих обращений нет.
     const canJournal = boot?.can_journal !== false;
+    const canAnalytics = Boolean(boot?.can_analytics);
     const tabs = useMemo(() => [
         { value: 'requests', label: 'Запросы', count: boot?.unread_requests || undefined },
         canJournal && { value: 'journal', label: 'Обращения' },
+        canAnalytics && { value: 'analytics', label: 'Аналитика' },
         canManage && { value: 'report', label: 'Отчёт' },
-        canSettings && { value: 'settings', label: 'Настройки' },
-    ].filter(Boolean), [canManage, canSettings, canJournal, boot?.unread_requests]);
+        settingsTab && { value: 'settings', label: canSettings ? 'Настройки' : 'Причины' },
+    ].filter(Boolean), [canManage, canSettings, settingsTab, canJournal, canAnalytics, boot?.unread_requests]);
     const active = tabs.some((item) => item.value === tab) ? tab : 'requests';
     const chooseTab = (value) => {
+        setNotifyOpen(false);
         setTab(value);
         try {
             window.localStorage.setItem(TAB_STORAGE_KEY, value);
@@ -154,25 +173,42 @@ export default function ClientCardsView({ apiBaseUrl, withAccessTokenHeader, sho
                     )}
                     {/* Одна вкладка — переключатель ни к чему (у ведущего доску только «Запросы»). */}
                     {tabs.length > 1 && (
-                        <IosSegmented value={active} options={tabs} onChange={chooseTab} slide ariaLabel="Вкладки раздела" />
+                        <IosSegmented value={notifyOpen ? '' : active} options={tabs} onChange={chooseTab} slide ariaLabel="Вкладки раздела" />
                     )}
+                    {/* «Уведомления» — подписанной кнопкой (владелец, 17.12.2026: «с кнопкой получать
+                        уведомления»): Telegram по тумблеру и звук с мелодией. */}
+                    <button type="button" onClick={() => setNotifyOpen((prev) => !prev)} aria-pressed={notifyOpen}
+                            title="Уведомления в Telegram и звук"
+                            className={`inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full px-3.5 text-[13px] font-medium ring-1 ring-inset transition active:scale-[0.97] ${
+                                notifyOpen ? 'bg-blue-50 text-blue-700 ring-blue-200' : 'bg-white text-slate-700 ring-slate-200/70 hover:bg-slate-50'}`}>
+                        <Bell size={15} /> Уведомления
+                    </button>
                 </div>
             </div>
 
-            {active === 'requests' && (
+            {notifyOpen && <NotifyPanel api={api} toast={toast} />}
+
+            {!notifyOpen && active === 'requests' && (
                 <RequestsList key={departmentId} api={api} toast={toast} departmentId={departmentId}
-                              canMove={Boolean(boot.can_move)} userId={boot.user_id} stages={boot.request_stages || []}
+                              canMove={Boolean(boot.can_move)} staff={boot.staff ?? Boolean(boot.can_move)}
+                              userId={boot.user_id} stages={boot.request_stages || []}
                               categories={boot.categories || []} destinations={boot.destinations || []}
-                              focusRequestId={focus} onFocusHandled={clearFocus}
+                              seesAll={boot.sees_all_requests ?? true} myQueueIds={boot.my_queue_ids || []}
+                              canExport={Boolean(boot.can_export)}
+                              focusRequestId={focus} onFocusHandled={clearFocus} onOpenCard={setCardId}
                               onUnread={(count) => setBoot((prev) => (prev && prev.unread_requests !== count
                                   ? { ...prev, unread_requests: count } : prev))} />
             )}
-            {active === 'journal' && (
+            {!notifyOpen && active === 'analytics' && canAnalytics && (
+                <AnalyticsTab api={api} departmentId={departmentId} toast={toast} />
+            )}
+            {cardId && <CardDetail api={api} cardId={cardId} onClose={() => setCardId(null)} />}
+            {!notifyOpen && active === 'journal' && (
                 <JournalTab api={api} departmentId={departmentId} categories={boot.categories} toast={toast}
                             onOpenRequest={(id) => { setFocus(id); chooseTab('requests'); }} />
             )}
-            {active === 'report' && canManage && <ReportTab api={api} departmentId={departmentId} toast={toast} />}
-            {active === 'settings' && canSettings && (
+            {!notifyOpen && active === 'report' && canManage && <ReportTab api={api} departmentId={departmentId} toast={toast} />}
+            {!notifyOpen && active === 'settings' && settingsTab && (
                 <SettingsTab api={api} boot={boot} toast={toast} onBoot={mergeBoot} onReload={() => load(departmentId)} />
             )}
         </>,

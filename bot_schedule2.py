@@ -62785,6 +62785,32 @@ def it_ticket_notices_job():
         logging.exception("IT-заявки: отправка уведомлений в Telegram не прошла")
 
 
+# Запросы между отделами (IC-370): раз в минуту — отметить просроченные запросы (уведомление
+# ответственному и руководителю отдела-получателя) и разослать копии уведомлений в Telegram тем,
+# кто их включил. Своим потоком, как у IT-заявок: зависшая отправка не держит общий пул бота.
+_CLIENT_CARD_REQUESTS_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix='client-card-requests')
+
+
+def client_card_requests_watch_job():
+    service = _CLIENT_CARDS.get('service')
+    if service is None:
+        return
+    try:
+        stats = service.watch()
+        if any(stats.values()):
+            logging.info("Запросы КЦ: просрочка и уведомления — %s", stats)
+    except Exception:
+        logging.exception("Запросы КЦ: проверка просрочки и уведомлений не прошла")
+
+
+async def run_client_card_requests_watch_async():
+    loop = asyncio.get_event_loop()
+    try:
+        return await loop.run_in_executor(_CLIENT_CARD_REQUESTS_POOL, client_card_requests_watch_job)
+    except Exception:
+        logging.exception("Запросы КЦ: задание просрочки упало")
+
+
 async def run_it_ticket_notices_async():
     loop = asyncio.get_event_loop()
     try:
@@ -64345,6 +64371,17 @@ if __name__ == '__main__':
         run_it_ticket_notices_async,
         CronTrigger(minute='*', timezone=ZoneInfo('Asia/Almaty')),
         id='it_ticket_notices',
+        misfire_grace_time=120,
+        max_instances=1,
+        coalesce=True
+    )
+
+    # Запросы между отделами (IC-370): просрочка и копии уведомлений в Telegram — каждую минуту,
+    # чтобы срок «принять за 15 минут» отмечался вовремя.
+    scheduler.add_job(
+        run_client_card_requests_watch_async,
+        CronTrigger(minute='*', timezone=ZoneInfo('Asia/Almaty')),
+        id='client_card_requests_watch',
         misfire_grace_time=120,
         max_instances=1,
         coalesce=True

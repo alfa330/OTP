@@ -6788,6 +6788,13 @@ class SchemaMixin:
                     IF TG_OP = 'UPDATE' THEN
                         targets := targets || ARRAY[OLD.created_by];
                     END IF;
+                ELSIF TG_TABLE_NAME = 'client_card_request_notices' THEN
+                    -- Уведомления тем, кто разбирает запросы (IC-370): адресат —
+                    -- в самой строке; прочтение гасит её во всех вкладках человека.
+                    targets := ARRAY[NEW.user_id];
+                    IF TG_OP = 'UPDATE' THEN
+                        targets := targets || ARRAY[OLD.user_id];
+                    END IF;
                 ELSIF TG_TABLE_NAME = 'complaints' THEN
                     -- Жалоба будит двоих: автора (пришёл ответ для водителя или
                     -- вопрос группы) и того, кому поставлена работа с
@@ -7098,6 +7105,25 @@ class SchemaMixin:
                 """WHEN (
                     OLD.author_unread_count IS DISTINCT FROM NEW.author_unread_count
                     OR OLD.status IS DISTINCT FROM NEW.status
+                )""",
+            ),
+            # Запросы между отделами (IC-370): новое уведомление получателю и его
+            # прочтение. Строки только для Telegram (сразу просмотренные копии
+            # автору) колокол не меняют — их WHEN отсекает. UPDATE created_at —
+            # уведомление подняли (второй ответ автора по тому же запросу).
+            (
+                'trg_bell_client_card_request_notices_insert',
+                'client_card_request_notices',
+                'AFTER INSERT',
+                'WHEN (NEW.seen_at IS NULL)',
+            ),
+            (
+                'trg_bell_client_card_request_notices',
+                'client_card_request_notices',
+                'AFTER UPDATE OF seen_at, created_at',
+                """WHEN (
+                    OLD.seen_at IS DISTINCT FROM NEW.seen_at
+                    OR OLD.created_at IS DISTINCT FROM NEW.created_at
                 )""",
             ),
             # Жалобы (задача #297). INSERT будит ответственного сразу: сотрудника

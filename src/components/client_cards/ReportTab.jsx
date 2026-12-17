@@ -10,7 +10,9 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { BarChart3, ChevronDown, Download, Loader2 } from 'lucide-react';
 
 import IosDateRangePicker from '../ui/DateRangePicker';
-import { IosHint, iosBtnSecondary, iosCard, iosGroupLabel } from '../ui/ios';
+import { IosHint, IosSegmented, iosBtnSecondary, iosCard, iosGroupLabel } from '../ui/ios';
+import { saveBlobResponse } from './download';
+import { CitiesReport, CorrectionsReport } from './ReportViews';
 import {
     NO_ACCOUNT_LABEL as NO_ACCOUNT, almatyToday, errorText, fmtSeconds, fmtShare, periodPreset, reportReasonGroups,
     reportReasonRows,
@@ -66,7 +68,16 @@ const TableHead = ({ first, shareHint }) => (
     </div>
 );
 
+/* Отчёты вкладки (17.12.2026): «Обращения» — как было; «Тематика по городам» (для главы Тез КЦ) и
+   «Ошибки в категориях» (исправления ООЗ — для тренинга) — ReportViews.jsx. Период общий. */
+const REPORT_VIEWS = [
+    { value: 'cards', label: 'Обращения' },
+    { value: 'cities', label: 'Тематика по городам' },
+    { value: 'corrections', label: 'Ошибки в категориях' },
+];
+
 export default function ReportTab({ api, departmentId, toast }) {
+    const [view, setView] = useState('cards');
     const [range, setRange] = useState(() => periodPreset('month', almatyToday()));
     const [data, setData] = useState(null);
     const [failed, setFailed] = useState('');
@@ -89,6 +100,18 @@ export default function ReportTab({ api, departmentId, toast }) {
 
     const exportXlsx = async () => {
         if (exporting) return;
+        if (view !== 'cards') {
+            setExporting(true);
+            try {
+                const response = view === 'cities' ? await api.reportCitiesExport(params) : await api.reportCorrectionsExport(params);
+                saveBlobResponse(response, view === 'cities' ? 'Тематика по городам.xlsx' : 'Ошибки в категориях.xlsx');
+            } catch (error) {
+                toast(errorText(error, 'Выгрузка не собралась'), 'error');
+            } finally {
+                setExporting(false);
+            }
+            return;
+        }
         setExporting(true);
         try {
             const response = await api.reportExport(params);
@@ -124,12 +147,19 @@ export default function ReportTab({ api, departmentId, toast }) {
     return (
         <div className="space-y-4">
             <div className="flex flex-wrap items-center gap-2.5">
+                <IosSegmented value={view} options={REPORT_VIEWS} onChange={setView} ariaLabel="Какой отчёт" />
                 <IosDateRangePicker from={range.from} to={range.to} max={almatyToday()} presets={periodPresets()}
                                     onChange={({ from, to }) => { if (from && to) setRange({ from, to }); }} />
-                <button type="button" onClick={exportXlsx} disabled={exporting || !data || !totals?.calls} className={iosBtnSecondary}>
+                <button type="button" onClick={exportXlsx} disabled={exporting || (view === 'cards' && (!data || !totals?.calls))}
+                        className={iosBtnSecondary}>
                     {exporting ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />} Выгрузить в Excel
                 </button>
             </div>
+
+            {view === 'cities' && <CitiesReport api={api} params={params} toast={toast} />}
+            {view === 'corrections' && <CorrectionsReport api={api} params={params} toast={toast} />}
+            {view === 'cards' && (
+            <>
 
             {failed && (
                 <EmptyState title={failed}>
@@ -275,6 +305,8 @@ export default function ReportTab({ api, departmentId, toast }) {
                         {data.requests.avg_first_reply_sec !== null ? `; первый ответ отдела в среднем через ${fmtSeconds(data.requests.avg_first_reply_sec)}` : ''}.
                     </p>
                 </>
+            )}
+            </>
             )}
         </div>
     );

@@ -751,13 +751,14 @@ def _crm_queries():
 
 # ── Карточка клиента ─────────────────────────────────────────────────────────
 def client_cards(cursor, viewer, limit):
-    """Новое по запросам в другие отделы, которое автор ещё не открывал (задача #335):
-    ответ отдела или ведущего доску, перенос в «Требует информацию», «Решено», «Сделка
-    провалена».
+    """Новое по запросам в другие отделы, которое человек ещё не открывал.
 
-    Адресат один — автор запроса: это он ждёт ответа и передаёт его водителю.
-    Руководитель видит все запросы в разделе, но звонить ему по чужой переписке было бы
-    шумом — как у обращений.
+    Автору (задача #335): ответ отдела или ведущего доску, перенос в «Требует информацию»,
+    «Решено», «Сделка провалена» — это он ждёт ответа и передаёт его водителю. Руководитель
+    видит все запросы в разделе, но звонить ему по чужой переписке было бы шумом.
+
+    Получателю (IC-370, п. 6–7): новый запрос в его отделе, его назначили ответственным,
+    автор написал по запросу, который он ведёт, срок прошёл.
 
     Гасится открытием запроса, а не колоколом: «вам ответили» нельзя закрыть, просто
     заглянув в список. Поэтому у источника нет ветки в mark_seen.
@@ -766,7 +767,7 @@ def client_cards(cursor, viewer, limit):
     from client_cards import rules as client_cards_rules
 
     total, rows = client_cards_queries.unread_for_bell(cursor, viewer['user_id'], limit)
-    return int(total or 0), [{
+    items = [{
         'source': 'client_cards',
         'id': row[0],
         # «Финансы · Выплаты → Не пришла выплата»: куда запрос и о чём он.
@@ -778,6 +779,27 @@ def client_cards(cursor, viewer, limit):
         'target': row[0],
         'tone': 'default',
     } for row in rows]
+    # Получателю (IC-370): новый запрос в его отделе, его назначили, автор написал, просрочка.
+    # Гаснет так же — открытием запроса. Запрос, который и свой, и в работе у самого автора,
+    # стоит одной строкой — свежей.
+    notice_total, notice_rows = client_cards_queries.notices_for_bell(cursor, viewer['user_id'], limit)
+    seen = {item['id'] for item in items}
+    for request_id, kind, at, destination, type_title, topic, _stage in notice_rows:
+        if request_id in seen:
+            continue
+        items.append({
+            'source': 'client_cards',
+            'id': request_id,
+            'title': ' · '.join([part for part in (destination, type_title or topic) if part])
+                     or 'Запрос №%s' % request_id,
+            'body': '%s · Запрос №%s' % (client_cards_rules.NOTICE_LABELS.get(kind, 'Запрос'), request_id),
+            'at': _iso(at),
+            'view': 'client_cards',
+            'target': request_id,
+            'tone': 'warning' if kind == client_cards_rules.NOTICE_OVERDUE else 'default',
+        })
+    items.sort(key=lambda item: item['at'] or '', reverse=True)
+    return int(total or 0) + int(notice_total or 0), items[:limit]
 
 
 # ── Жалобы ───────────────────────────────────────────────────────────────────

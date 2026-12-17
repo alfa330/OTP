@@ -43,13 +43,24 @@ def load_access_context(cursor, user_id):
     # Код отдела — для поимённых допусков к доске (access.BOARD_USER_IDS): id отдела у копий
     # базы свой, код — один.
     cursor.execute("""
-        SELECT s.department_id, s.enabled, s.group_ids, d.code
+        SELECT s.department_id, s.enabled, s.group_ids, d.code, s.see_all_roles
           FROM client_card_settings s
           LEFT JOIN departments d ON d.id = s.department_id
     """)
     departments = {int(dep): {'enabled': bool(enabled), 'group_ids': [int(x) for x in (group_ids or [])],
-                              'code': str(code or '').strip().lower()}
-                   for dep, enabled, group_ids, code in cursor.fetchall()}
+                              'code': str(code or '').strip().lower(),
+                              'see_all_roles': rules.normalize_see_all(see_all)}
+                   for dep, enabled, group_ids, code, see_all in cursor.fetchall()}
+    # Отделы-получатели, где человек состоит (IC-370). Скрытый отдел операторам не
+    # предлагается, но его запросы по-прежнему разбирают его люди.
+    cursor.execute("""
+        SELECT m.destination_id, m.role, dst.department_id, dst.title
+          FROM client_card_destination_members m
+          JOIN client_card_destinations dst ON dst.id = m.destination_id
+         WHERE m.user_id = %s
+    """, (int(user_id),))
+    queues = {int(dest): {'role': role, 'department_id': int(dep), 'title': title}
+              for dest, role, dep, title in cursor.fetchall()}
     return {
         'user_id': int(user_id),
         'name': name or '',
@@ -59,13 +70,16 @@ def load_access_context(cursor, user_id):
         'headed_ids': [int(x) for x in (headed or [])],
         'group_ids': [int(x) for x in (groups or [])],
         'departments': departments,
+        'queues': queues,
     }
 
 
 # ─── Настройки отдела ────────────────────────────────────────────────────────
 
 _SETTINGS_COLUMNS = ('department_id', 'enabled', 'group_ids', 'wrapup_sec', 'alerts', 'alert_head',
-                     'alert_chat_id', 'alert_chat_title', 'updated_by_name', 'updated_at')
+                     'alert_chat_id', 'alert_chat_title', 'updated_by_name', 'updated_at',
+                     'destination_required', 'see_all_roles', 'stage_labels', 'stages_hidden',
+                     'default_destination_id')
 
 
 def _settings(row):
@@ -76,6 +90,13 @@ def _settings(row):
     item['alerts'] = rules.normalize_alerts(alerts)
     item['group_ids'] = [int(x) for x in (item.get('group_ids') or [])]
     item['wrapup_sec'] = rules.normalize_wrapup(item.get('wrapup_sec'))
+    labels = item.get('stage_labels')
+    if isinstance(labels, str):
+        labels = json.loads(labels or '{}')
+    item['stage_labels'] = rules.normalize_stage_labels(labels)
+    item['stages_hidden'] = rules.normalize_hidden_stages(item.get('stages_hidden'))
+    item['see_all_roles'] = rules.normalize_see_all(item.get('see_all_roles'))
+    item['destination_required'] = bool(item.get('destination_required'))
     return item
 
 
@@ -97,13 +118,14 @@ def provide_department(cursor, department_id):
 
 def save_settings(cursor, department_id, fields, *, by, by_name, now):
     """Сохраняет названные поля настроек. Чего в fields нет — не трогает."""
-    allowed = ('enabled', 'group_ids', 'wrapup_sec', 'alerts', 'alert_head', 'alert_chat_id', 'alert_chat_title')
+    allowed = ('enabled', 'group_ids', 'wrapup_sec', 'alerts', 'alert_head', 'alert_chat_id', 'alert_chat_title',
+               'destination_required', 'see_all_roles', 'stage_labels', 'stages_hidden', 'default_destination_id')
     sets, params = [], []
     for key in allowed:
         if key not in fields:
             continue
         value = fields[key]
-        if key == 'alerts':
+        if key in ('alerts', 'stage_labels'):
             value = json.dumps(value, ensure_ascii=False)
         sets.append('%s = %%s' % key)
         params.append(value)
@@ -802,13 +824,15 @@ def card_requests(cursor, card_ids):
 # ─── Адресаты запросов ───────────────────────────────────────────────────────
 
 _DESTINATION_COLUMNS = ('id', 'department_id', 'title', 'chat_id', 'chat_title', 'mention_usernames',
-                        'position', 'is_active')
+                        'position', 'is_active', 'accept_min', 'resolve_min', 'pause_on_info', 'category_ids')
 
 
 def _destination(row):
     item = dict(zip(_DESTINATION_COLUMNS, row))
     item['id'] = int(item['id'])
     item['is_ready'] = item['chat_id'] is not None
+    item['pause_on_info'] = bool(item.get('pause_on_info'))
+    item['category_ids'] = sorted(int(x) for x in (item.get('category_ids') or ()))
     return item
 
 
@@ -831,21 +855,26 @@ def get_destination(cursor, destination_id):
 def create_destination(cursor, department_id, fields, *, by, now):
     cursor.execute("""
         INSERT INTO client_card_destinations (department_id, title, chat_id, chat_title, mention_usernames,
+                                              accept_min, resolve_min, pause_on_info, category_ids,
                                               position, created_by, created_at, updated_at)
         VALUES (%(dep)s, %(title)s, %(chat_id)s, %(chat_title)s, %(mentions)s,
+                %(accept)s, %(resolve)s, %(pause)s, %(categories)s,
                 (SELECT COALESCE(MAX(position), 0) + 1 FROM client_card_destinations
                   WHERE department_id = %(dep)s),
                 %(by)s, %(now)s, %(now)s)
         RETURNING id
     """, {'dep': int(department_id), 'title': fields['title'], 'chat_id': fields.get('chat_id'),
           'chat_title': fields.get('chat_title'), 'mentions': fields.get('mention_usernames'),
+          'accept': fields.get('accept_min'), 'resolve': fields.get('resolve_min'),
+          'pause': bool(fields.get('pause_on_info', True)), 'categories': list(fields.get('category_ids') or []),
           'by': by, 'now': now})
     return int(cursor.fetchone()[0])
 
 
 def update_destination(cursor, destination_id, fields, *, now):
     sets, params = [], []
-    for key in ('title', 'chat_id', 'chat_title', 'mention_usernames', 'is_active'):
+    for key in ('title', 'chat_id', 'chat_title', 'mention_usernames', 'is_active', 'accept_min', 'resolve_min',
+                'pause_on_info', 'category_ids'):
         if key in fields:
             sets.append('%s = %%s' % key)
             params.append(fields[key])
@@ -864,6 +893,191 @@ def destination_in_use(cursor, destination_id):
 
 def delete_destination(cursor, destination_id):
     cursor.execute("DELETE FROM client_card_destinations WHERE id = %s", (int(destination_id),))
+
+
+# ─── Люди отделов-получателей (IC-370) ───────────────────────────────────────
+
+def destination_members(cursor, destination_ids):
+    """Люди отделов: {id отдела: [{user_id, name, role, department, working}]} по роли и имени.
+
+    working=False — человек уволен: в отделе он числится (снять его — решение руководителя),
+    но запросы ему больше не назначаются и уведомления не идут.
+    """
+    ids = sorted({int(x) for x in destination_ids or () if x})
+    if not ids:
+        return {}
+    cursor.execute("""
+        SELECT m.destination_id, m.user_id, u.name, m.role, d.name,
+               COALESCE(u.status, 'working') NOT IN ('fired', 'dismissal')
+          FROM client_card_destination_members m
+          LEFT JOIN users u ON u.id = m.user_id
+          LEFT JOIN departments d ON d.id = u.department_id
+         WHERE m.destination_id = ANY(%s)
+         ORDER BY m.destination_id, CASE m.role WHEN 'lead' THEN 0 ELSE 1 END, u.name, m.user_id
+    """, (ids,))
+    result = {}
+    for dest, user_id, name, role, department, working in cursor.fetchall():
+        result.setdefault(int(dest), []).append({
+            'user_id': int(user_id), 'name': name or 'Сотрудник %s' % user_id, 'role': role,
+            'department': department, 'working': bool(working)})
+    return result
+
+
+def set_destination_members(cursor, destination_id, members, *, by, now):
+    """Состав отдела полным списком [(user_id, role)]: кого нет — убираем, роль — обновляем."""
+    destination_id = int(destination_id)
+    ids = [int(user_id) for user_id, _role in members]
+    cursor.execute("""
+        DELETE FROM client_card_destination_members
+         WHERE destination_id = %s AND NOT (user_id = ANY(%s))
+    """, (destination_id, ids))
+    if members:
+        execute_values(cursor, """
+            INSERT INTO client_card_destination_members (destination_id, user_id, role, added_by, added_at)
+            VALUES %s
+            ON CONFLICT (destination_id, user_id) DO UPDATE SET role = EXCLUDED.role
+        """, [(destination_id, int(user_id), role, by, now) for user_id, role in members])
+
+
+def existing_user_ids(cursor, user_ids):
+    """Какие из названных учёток есть и работают — других в отдел не добавляем."""
+    ids = sorted({int(x) for x in user_ids or () if x})
+    if not ids:
+        return set()
+    cursor.execute("""
+        SELECT id FROM users
+         WHERE id = ANY(%s) AND COALESCE(status, 'working') NOT IN ('fired', 'dismissal')
+    """, (ids,))
+    return {int(row[0]) for row in cursor.fetchall()}
+
+
+def queue_people(cursor, destination_id, roles=rules.MEMBER_ROLES):
+    """Работающие люди отдела-получателя с данными ролями: [user_id]."""
+    if destination_id is None:
+        return []
+    cursor.execute("""
+        SELECT m.user_id
+          FROM client_card_destination_members m
+          JOIN users u ON u.id = m.user_id
+         WHERE m.destination_id = %s AND m.role = ANY(%s)
+           AND COALESCE(u.status, 'working') NOT IN ('fired', 'dismissal')
+         ORDER BY m.user_id
+    """, (int(destination_id), list(roles)))
+    return [int(row[0]) for row in cursor.fetchall()]
+
+
+def people_search(cursor, text, limit=30):
+    """Сотрудники для выбора в отдел-получатель: по имени, работающие. [{id, name, department}]."""
+    query = str(text or '').strip()
+    params = {'limit': int(limit)}
+    where = ["COALESCE(u.status, 'working') NOT IN ('fired', 'dismissal')"]
+    if query:
+        params['q'] = '%' + query.replace('\\', '\\\\').replace('%', r'\%').replace('_', r'\_') + '%'
+        where.append("u.name ILIKE %(q)s")
+    cursor.execute("""
+        SELECT u.id, u.name, d.name
+          FROM users u
+          LEFT JOIN departments d ON d.id = u.department_id
+         WHERE """ + ' AND '.join(where) + """
+         ORDER BY u.name, u.id
+         LIMIT %(limit)s
+    """, params)
+    return [{'id': int(row[0]), 'name': row[1] or 'Сотрудник %s' % row[0], 'department': row[2]}
+            for row in cursor.fetchall()]
+
+
+# ─── Типы запросов (IC-370, п. 1) ────────────────────────────────────────────
+
+_TYPE_COLUMNS = ('id', 'destination_id', 'title', 'fields', 'order_required', 'files_required', 'accept_min',
+                 'resolve_min', 'position', 'is_active', 'category_ids')
+
+
+def _request_type(row):
+    item = dict(zip(_TYPE_COLUMNS, row))
+    item['id'] = int(item['id'])
+    item['destination_id'] = int(item['destination_id'])
+    fields = item.get('fields')
+    if isinstance(fields, str):
+        fields = json.loads(fields or '[]')
+    item['fields'] = fields if isinstance(fields, list) else []
+    item['order_required'] = bool(item.get('order_required'))
+    item['files_required'] = bool(item.get('files_required'))
+    item['is_active'] = bool(item.get('is_active'))
+    item['category_ids'] = sorted(int(x) for x in (item.get('category_ids') or ()))
+    return item
+
+
+def request_types(cursor, destination_ids, *, include_inactive=False):
+    """Типы запросов отделов-получателей в порядке показа: [{id, destination_id, title, fields, …}]."""
+    ids = sorted({int(x) for x in destination_ids or () if x})
+    if not ids:
+        return []
+    cursor.execute("SELECT " + ', '.join(_TYPE_COLUMNS) + """
+          FROM client_card_request_types
+         WHERE destination_id = ANY(%s) AND (%s OR is_active)
+         ORDER BY destination_id, position, id
+    """, (ids, bool(include_inactive)))
+    return [_request_type(row) for row in cursor.fetchall()]
+
+
+def get_request_type(cursor, type_id):
+    cursor.execute("SELECT " + ', '.join(_TYPE_COLUMNS) + " FROM client_card_request_types WHERE id = %s",
+                   (int(type_id),))
+    row = cursor.fetchone()
+    return _request_type(row) if row else None
+
+
+def create_request_type(cursor, destination_id, fields, *, by, now):
+    cursor.execute("""
+        INSERT INTO client_card_request_types (destination_id, title, fields, order_required, files_required,
+                                               accept_min, resolve_min, category_ids, position, created_by,
+                                               created_at, updated_at)
+        VALUES (%(dest)s, %(title)s, %(fields)s, %(order)s, %(files)s, %(accept)s, %(resolve)s, %(categories)s,
+                (SELECT COALESCE(MAX(position), 0) + 1 FROM client_card_request_types
+                  WHERE destination_id = %(dest)s),
+                %(by)s, %(now)s, %(now)s)
+        RETURNING id
+    """, {'dest': int(destination_id), 'title': fields['title'],
+          'fields': json.dumps(fields.get('fields') or [], ensure_ascii=False),
+          'order': bool(fields.get('order_required')), 'files': bool(fields.get('files_required')),
+          'accept': fields.get('accept_min'), 'resolve': fields.get('resolve_min'),
+          'categories': list(fields.get('category_ids') or []), 'by': by, 'now': now})
+    return int(cursor.fetchone()[0])
+
+
+def update_request_type(cursor, type_id, fields, *, now):
+    sets, params = [], []
+    for key in ('title', 'fields', 'order_required', 'files_required', 'accept_min', 'resolve_min', 'is_active',
+                'category_ids'):
+        if key in fields:
+            value = fields[key]
+            if key == 'fields':
+                value = json.dumps(value or [], ensure_ascii=False)
+            sets.append('%s = %%s' % key)
+            params.append(value)
+    if not sets:
+        return
+    params.extend([now, int(type_id)])
+    cursor.execute("UPDATE client_card_request_types SET " + ', '.join(sets)
+                   + ", updated_at = %s WHERE id = %s", params)
+
+
+def request_type_in_use(cursor, type_id):
+    cursor.execute("SELECT EXISTS (SELECT 1 FROM client_card_requests WHERE type_id = %s)", (int(type_id),))
+    return bool(cursor.fetchone()[0])
+
+
+def delete_request_type(cursor, type_id):
+    cursor.execute("DELETE FROM client_card_request_types WHERE id = %s", (int(type_id),))
+
+
+def reorder_request_types(cursor, destination_id, ordered_ids, *, now):
+    """Порядок типов отдела — как прислан; чужие id не трогаем."""
+    for position, type_id in enumerate(ordered_ids, start=1):
+        cursor.execute("""
+            UPDATE client_card_request_types SET position = %s, updated_at = %s
+             WHERE id = %s AND destination_id = %s
+        """, (position, now, int(type_id), int(destination_id)))
 
 
 def move_chat(cursor, old_chat_id, new_chat_id, *, now):
@@ -903,55 +1117,180 @@ _REQUEST_COLUMNS = ('id', 'department_id', 'card_id', 'destination_id', 'destina
                     'account_id', 'phone', 'topic_title', 'created_by', 'created_by_name', 'tg_chat_id',
                     'tg_chat_title', 'tg_message_id', 'delivery_status', 'delivery_error', 'first_reply_at',
                     'last_message_at', 'last_inbound_at', 'author_unread_count', 'author_unread_at',
-                    'resolved_at', 'resolved_by_name', 'created_at')
-_REQUEST_SELECT = ', '.join('r.' + column for column in _REQUEST_COLUMNS)
+                    'resolved_at', 'resolved_by_name', 'created_at',
+                    # IC-370: тип и его поля, заказ, город, ответственный, сроки, итог.
+                    'type_id', 'type_title', 'fields', 'order_number', 'city', 'assignee_id', 'assignee_name',
+                    'assigned_at', 'accepted_at', 'accept_due_at', 'resolve_due_at', 'paused_at', 'resolution',
+                    'reopen_count', 'accept_overdue_at', 'resolve_overdue_at',
+                    # 17.12.2026: своя причина запроса (запрос на каждую причину карточки).
+                    'topic_category_id', 'topic_subcategory_id')
+# Участники (присоединившиеся) — подзапросом: по ним решаются права (access.is_participant).
+_REQUEST_SELECT = (', '.join('r.' + column for column in _REQUEST_COLUMNS)
+                   + ", ARRAY(SELECT p.user_id FROM client_card_request_participants p"
+                     " WHERE p.request_id = r.id ORDER BY p.joined_at, p.user_id)")
 
 
 def _request(row):
     item = dict(zip(_REQUEST_COLUMNS, row))
+    item['participant_ids'] = [int(x) for x in (row[len(_REQUEST_COLUMNS)] or [])] \
+        if len(row) > len(_REQUEST_COLUMNS) else []
     item['id'] = int(item['id'])
+    fields = item.get('fields')
+    if isinstance(fields, str):
+        fields = json.loads(fields or '[]')
+    item['fields'] = fields if isinstance(fields, list) else []
+    item['reopen_count'] = int(item.get('reopen_count') or 0)
     return item
 
 
 def create_request(cursor, *, department_id, card_id, destination, body, account_id, phone, topic_title,
-                   by, by_name, now):
+                   by, by_name, now, request_type=None, fields=None, order_number=None, city=None,
+                   accept_due_at=None, resolve_due_at=None, topic=None):
     """Новый запрос — в первую колонку доски. destination None — только на доске: в
-    Telegram ему уходить некуда (доставка 'none')."""
+    Telegram ему уходить некуда (доставка 'none'); с отделом без Telegram-группы — тоже.
+
+    request_type, fields, order_number, city и сроки — IC-370: тип запроса и снимок его
+    полей, номер заказа, город обратившегося, когда запрос должны принять и решить.
+    """
     destination = destination or {}
-    delivery = rules.DELIVERY_PENDING if destination else rules.DELIVERY_NONE
+    request_type = request_type or {}
+    delivery = rules.DELIVERY_PENDING if destination.get('chat_id') else rules.DELIVERY_NONE
     cursor.execute("""
         INSERT INTO client_card_requests (department_id, card_id, destination_id, destination_title, body,
                                           account_id, phone, topic_title, created_by, created_by_name,
                                           tg_chat_id, tg_chat_title, delivery_status, stage,
+                                          type_id, type_title, fields, order_number, city,
+                                          accept_due_at, resolve_due_at, topic_category_id, topic_subcategory_id,
                                           last_message_at, created_at, updated_at)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                %s, %s)
         RETURNING id
     """, (int(department_id), card_id, destination.get('id'), destination.get('title'), body, account_id, phone,
           topic_title, by, by_name, destination.get('chat_id'), destination.get('chat_title'), delivery,
-          rules.STAGE_NEW, now, now, now))
+          rules.STAGE_NEW, request_type.get('id'), request_type.get('title'),
+          json.dumps(fields or [], ensure_ascii=False), order_number, city, accept_due_at, resolve_due_at,
+          (topic or {}).get('category_id'), (topic or {}).get('subcategory_id'), now, now, now))
     return int(cursor.fetchone()[0])
 
 
-def get_request(cursor, request_id):
-    cursor.execute("SELECT " + _REQUEST_SELECT + " FROM client_card_requests r WHERE r.id = %s",
-                   (int(request_id),))
+def get_request(cursor, request_id, *, for_update=False):
+    cursor.execute("SELECT " + _REQUEST_SELECT + " FROM client_card_requests r WHERE r.id = %s"
+                   + (" FOR UPDATE" if for_update else ""), (int(request_id),))
     row = cursor.fetchone()
     return _request(row) if row else None
 
 
-def _requests_where(department_ids, *, author_id=None, search=None, filters=None):
-    """Общее условие списка и счётчиков стадий: отделы, «только свои», фильтры, поиск.
+# Что можно менять в запросе одним UPDATE (update_request): решения о значениях — в сервисе.
+_REQUEST_WRITABLE = ('stage', 'status', 'stage_changed_at', 'stage_changed_by', 'stage_changed_by_name',
+                     'resolved_at', 'resolved_by', 'resolved_by_name', 'resolution', 'assignee_id', 'assignee_name',
+                     'assigned_at', 'accepted_at', 'accept_due_at', 'resolve_due_at', 'paused_at', 'reopen_count',
+                     'accept_overdue_at', 'resolve_overdue_at', 'destination_id', 'destination_title',
+                     'tg_chat_id', 'tg_chat_title', 'tg_message_id', 'delivery_status', 'delivery_error',
+                     'last_message_at', 'topic_title', 'topic_category_id', 'topic_subcategory_id')
+
+
+def update_request(cursor, request_id, fields, *, now, notify_author=False, author_exclude=None):
+    """Записать названные поля запроса (только _REQUEST_WRITABLE) и updated_at.
+
+    notify_author — автору загорается «непрочитано» (от него ждут информацию, запрос закрыт),
+    если действие сделал не он сам (author_exclude — кто сделал).
+    """
+    sets, params = [], []
+    for key in _REQUEST_WRITABLE:
+        if key in fields:
+            sets.append('%s = %%s' % key)
+            params.append(fields[key])
+    if notify_author:
+        sets.append("author_unread_count = author_unread_count + CASE WHEN created_by IS DISTINCT FROM %s "
+                    "THEN 1 ELSE 0 END")
+        params.append(author_exclude)
+        sets.append("author_unread_at = CASE WHEN created_by IS DISTINCT FROM %s THEN %s ELSE author_unread_at END")
+        params.extend([author_exclude, now])
+    sets.append('updated_at = %s')
+    params.append(now)
+    params.append(int(request_id))
+    cursor.execute("UPDATE client_card_requests SET " + ', '.join(sets) + " WHERE id = %s", params)
+    return cursor.rowcount > 0
+
+
+def take_request(cursor, request_id, *, user_id, user_name, now):
+    """«Принять в работу» одним UPDATE: ответственным становится тот, кто успел первым.
+
+    Условие «ответственного ещё нет» стоит в самом UPDATE, а не в проверке перед ним: двое,
+    нажавшие одновременно, не возьмут запрос оба (п. 4 ТЗ). True — принял этот человек.
+    Новый запрос переходит «В работу»; в другой открытой стадии (кто-то вернул его в
+    «Требуется информация» без ответственного) стадия остаётся.
+    """
+    cursor.execute("""
+        UPDATE client_card_requests
+           SET assignee_id = %(user)s, assignee_name = %(name)s, assigned_at = %(now)s,
+               accepted_at = COALESCE(accepted_at, %(now)s),
+               stage = CASE WHEN stage = 'new' THEN 'in_work' ELSE stage END,
+               stage_changed_at = CASE WHEN stage = 'new' THEN %(now)s ELSE stage_changed_at END,
+               stage_changed_by = CASE WHEN stage = 'new' THEN %(user)s ELSE stage_changed_by END,
+               stage_changed_by_name = CASE WHEN stage = 'new' THEN %(name)s ELSE stage_changed_by_name END,
+               last_message_at = %(now)s, updated_at = %(now)s
+         WHERE id = %(id)s AND assignee_id IS NULL AND stage NOT IN ('resolved', 'failed')
+    """, {'user': int(user_id), 'name': user_name, 'now': now, 'id': int(request_id)})
+    return cursor.rowcount > 0
+
+
+def _visibility(params, *, department_ids, queue_ids=None, viewer_id=None):
+    """Какие запросы человеку видны в списке (одна форма правила для списка и счётчиков):
+    все запросы отделов, которые он ведёт целиком, запросы его отделов-получателей, свои и
+    те, где он ответственный (access.can_view_request — то же правило для одного запроса)."""
+    parts = []
+    deps = [int(x) for x in department_ids or ()]
+    if deps:
+        params['deps'] = deps
+        parts.append("r.department_id = ANY(%(deps)s)")
+    queues = [int(x) for x in queue_ids or ()]
+    if queues:
+        params['queues'] = queues
+        parts.append("r.destination_id = ANY(%(queues)s)")
+    if viewer_id:
+        params['viewer'] = int(viewer_id)
+        parts.append("r.created_by = %(viewer)s")
+        parts.append("r.assignee_id = %(viewer)s")
+    if not parts:
+        return 'FALSE'
+    return '(' + ' OR '.join(parts) + ')'
+
+
+# Просрочен сейчас: не приняли вовремя или срок решения прошёл не на паузе (rules.request_overdue).
+_OVERDUE_NOW_SQL = """(r.stage NOT IN ('resolved', 'failed')
+                       AND ((r.accepted_at IS NULL AND r.accept_due_at < %(now)s)
+                            OR (r.paused_at IS NULL AND r.resolve_due_at < %(now)s)))"""
+# Срок нарушали хоть раз — для аналитики: принят или решён позже срока, просрочка отмечена
+# проверкой или идёт прямо сейчас.
+_OVERDUE_EVER_SQL = """(r.accept_overdue_at IS NOT NULL OR r.resolve_overdue_at IS NOT NULL
+                        OR (r.accepted_at IS NOT NULL AND r.accepted_at > r.accept_due_at)
+                        OR (r.stage = 'resolved' AND r.resolved_at > r.resolve_due_at)
+                        OR """ + _OVERDUE_NOW_SQL + ")"
+
+
+def _requests_where(department_ids, *, author_id=None, search=None, filters=None, queue_ids=None,
+                    viewer_id=None, now=None):
+    """Общее условие списка и счётчиков стадий: видимость, «только свои», фильтры, поиск.
     (where, params).
+
+    department_ids — отделы, все запросы которых человек видит; queue_ids и viewer_id —
+    его отделы-получатели и он сам (свои запросы и где он ответственный). Без queue_ids и
+    viewer_id — прежнее правило: все запросы названных отделов.
 
     filters — фильтры списка, все необязательны:
         date_from, date_to   создан в [date_from, date_to) — наивное время Алматы;
-        created_by           кто создал (фильтр «Оператор» у тех, кто видит запросы отдела);
+        created_by           кто создал (фильтр «Автор» у тех, кто видит чужие запросы);
         kind                 driver | client — вид аккаунта, none — запрос без аккаунта;
-        destination          id группы или rules.DESTINATION_NONE — запрос только в портале;
-        category_nodes       причина и её подтемы любого уровня у карточки запроса.
+        destination          id отдела-получателя или rules.DESTINATION_NONE — без отдела;
+        category_nodes       причина и её подтемы любого уровня у карточки запроса;
+        type_id              тип запроса;
+        assignee             id ответственного или rules.ASSIGNEE_NONE — ещё не приняли;
+        city                 город обратившегося;
+        overdue              True — только просроченные сейчас.
     """
-    params = {'deps': [int(x) for x in department_ids]}
-    where = ["r.department_id = ANY(%(deps)s)"]
+    params = {}
+    where = [_visibility(params, department_ids=department_ids, queue_ids=queue_ids, viewer_id=viewer_id)]
     if author_id:
         params['author'] = int(author_id)
         where.append("r.created_by = %(author)s")
@@ -985,17 +1324,32 @@ def _requests_where(department_ids, *, author_id=None, search=None, filters=None
         where.append("""EXISTS (SELECT 1 FROM client_card_topics rt
                                  WHERE rt.card_id = r.card_id
                                    AND COALESCE(rt.subcategory_id, rt.category_id) = ANY(%(nodes)s))""")
+    if filters.get('type_id'):
+        params['type_id'] = int(filters['type_id'])
+        where.append("r.type_id = %(type_id)s")
+    assignee = filters.get('assignee')
+    if assignee == rules.ASSIGNEE_NONE:
+        where.append("r.assignee_id IS NULL")
+    elif assignee:
+        params['assignee'] = int(assignee)
+        where.append("r.assignee_id = %(assignee)s")
+    if filters.get('city'):
+        params['city'] = str(filters['city'])
+        where.append("r.city = %(city)s")
+    if filters.get('overdue'):
+        params['now'] = now or rules.now_almaty()
+        where.append(_OVERDUE_NOW_SQL)
     text = str(search or '').strip()
     if text:
         digits = ''.join(ch for ch in text if ch.isdigit())
         if digits and not any(ch.isalpha() for ch in text):
-            # Цифры — номер запроса; от четырёх цифр ещё и кусок телефона или ID аккаунта.
-            # Короче — только номер: «12» нашло бы каждый второй телефон.
+            # Цифры — номер запроса; от четырёх цифр ещё и кусок телефона, ID аккаунта или
+            # номер заказа (IC-370, п. 8). Короче — только номер: «12» нашло бы каждый второй телефон.
             params['number'] = int(digits) if len(digits) <= 9 else -1
             if len(digits) >= 4:
                 params['digits'] = '%' + digits + '%'
                 params['tez_id'] = int(digits) if len(digits) <= 12 else -1
-                where.append("""(r.id = %(number)s OR r.phone LIKE %(digits)s
+                where.append("""(r.id = %(number)s OR r.phone LIKE %(digits)s OR r.order_number LIKE %(digits)s
                                  OR EXISTS (SELECT 1 FROM client_card_accounts sa
                                              WHERE sa.id = r.account_id AND sa.tez_id = %(tez_id)s))""")
             else:
@@ -1004,6 +1358,7 @@ def _requests_where(department_ids, *, author_id=None, search=None, filters=None
             params['text'] = '%' + text.replace('\\', '\\\\').replace('%', r'\%').replace('_', r'\_') + '%'
             where.append("""(r.body ILIKE %(text)s OR r.topic_title ILIKE %(text)s
                              OR r.destination_title ILIKE %(text)s OR r.created_by_name ILIKE %(text)s
+                             OR r.type_title ILIKE %(text)s OR r.order_number ILIKE %(text)s
                              OR EXISTS (SELECT 1 FROM client_card_accounts sa
                                          WHERE sa.id = r.account_id AND sa.full_name ILIKE %(text)s))""")
     return where, params
@@ -1018,18 +1373,24 @@ _REQUEST_ORDER = {
 
 
 def list_requests(cursor, department_ids, *, author_id=None, status=None, stage=None, search=None, before=None,
-                  limit=40, filters=None, sort=rules.REQUEST_SORT_UPDATED):
-    """Запросы отделов; author_id — только свои (оператор).
+                  limit=40, filters=None, sort=rules.REQUEST_SORT_UPDATED, queue_ids=None, viewer_id=None,
+                  now=None):
+    """Запросы, видимые человеку (_requests_where); author_id — только свои (оператор).
 
     status: 'active' — открытые стадии, 'resolved' — «Решено»; stage — одна стадия. filters —
     фильтры списка (_requests_where). sort — порядок (rules.REQUEST_SORTS), по умолчанию по
     свежести переписки. before — (last_message_at, id) последней строки прошлой порции; при
     порядке по номеру нужен только id.
+
+    viewer_id — ещё и «есть новое для меня» в строке (notice): непросмотренное уведомление
+    человека по этому запросу (новый запрос в отделе, автор написал, назначили, просрочка).
     """
     sort = sort if sort in _REQUEST_ORDER else rules.REQUEST_SORT_UPDATED
-    where, params = _requests_where(department_ids, author_id=author_id, search=search, filters=filters)
+    where, params = _requests_where(department_ids, author_id=author_id, search=search, filters=filters,
+                                    queue_ids=queue_ids, viewer_id=viewer_id, now=now)
     params['limit'] = int(limit) + 1
     params['closed'] = list(rules.REQUEST_STAGES_CLOSED)
+    params['me'] = int(viewer_id) if viewer_id else -1
     if status == 'active':
         where.append("NOT (r.stage = ANY(%(closed)s))")
     elif status == 'resolved':
@@ -1047,18 +1408,27 @@ def list_requests(cursor, department_ids, *, author_id=None, status=None, stage=
             where.append("r.id < %(before_id)s")
         else:
             where.append("r.id > %(before_id)s")
-    cursor.execute("SELECT " + _REQUEST_SELECT + " FROM client_card_requests r WHERE " + ' AND '.join(where)
+    cursor.execute("SELECT " + _REQUEST_SELECT + """,
+                   EXISTS (SELECT 1 FROM client_card_request_notices n
+                            WHERE n.request_id = r.id AND n.user_id = %(me)s AND n.seen_at IS NULL)
+              FROM client_card_requests r WHERE """ + ' AND '.join(where)
                    + " ORDER BY " + _REQUEST_ORDER[sort] + " LIMIT %(limit)s", params)
-    rows = [_request(row) for row in cursor.fetchall()]
+    rows = []
+    for row in cursor.fetchall():
+        item = _request(row[:-1])
+        item['notice'] = bool(row[-1])
+        rows.append(item)
     has_more = len(rows) > int(limit)
     return rows[:int(limit)], has_more
 
 
-def request_counts(cursor, department_ids, *, author_id=None, search=None, filters=None):
+def request_counts(cursor, department_ids, *, author_id=None, search=None, filters=None, queue_ids=None,
+                   viewer_id=None, now=None):
     """Сколько запросов в каждой стадии при тех же отделах, фильтрах и поиске, что у списка,
     кроме самой стадии: {стадия: n}. Это строка статусов над списком — то, что раньше
     показывали счётчики колонок доски."""
-    where, params = _requests_where(department_ids, author_id=author_id, search=search, filters=filters)
+    where, params = _requests_where(department_ids, author_id=author_id, search=search, filters=filters,
+                                    queue_ids=queue_ids, viewer_id=viewer_id, now=now)
     cursor.execute("SELECT r.stage, COUNT(*) FROM client_card_requests r WHERE " + ' AND '.join(where)
                    + " GROUP BY r.stage", params)
     counts = {stage: 0 for stage in rules.REQUEST_STAGES}
@@ -1068,52 +1438,80 @@ def request_counts(cursor, department_ids, *, author_id=None, search=None, filte
     return counts
 
 
-def request_authors(cursor, department_ids):
-    """Кто создавал запросы отделов — варианты фильтра «Оператор»: [{id, name}] по имени.
+def request_authors(cursor, department_ids, *, queue_ids=None, viewer_id=None):
+    """Кто создавал видимые запросы — варианты фильтра «Автор»: [{id, name}] по имени.
     Имя — из последнего запроса человека: его могли переименовать."""
+    params = {}
+    visible = _visibility(params, department_ids=department_ids, queue_ids=queue_ids, viewer_id=viewer_id)
     cursor.execute("""
         SELECT r.created_by, (ARRAY_AGG(r.created_by_name ORDER BY r.id DESC))[1]
           FROM client_card_requests r
-         WHERE r.department_id = ANY(%s) AND r.created_by IS NOT NULL
+         WHERE """ + visible + """ AND r.created_by IS NOT NULL
          GROUP BY r.created_by
-    """, ([int(x) for x in department_ids],))
+    """, params)
     authors = [{'id': int(user_id), 'name': name or 'Сотрудник %s' % user_id} for user_id, name in cursor.fetchall()]
     return sorted(authors, key=lambda item: (item['name'].lower(), item['id']))
 
 
-def set_request_stage(cursor, request_id, stage, *, by, by_name, now):
-    """Перенести запрос в стадию доски. Возвращает True, если стадия сменилась.
-
-    Вместе со стадией: статус (закрыта ли и есть ли ответ), отметка закрытия, кто перенёс,
-    свежесть — перенесённая карточка встаёт наверх своей колонки, как в Битриксе. Автору
-    загорается «непрочитано», если от него ждут информацию или запрос закрыт
-    (rules.REQUEST_STAGES_NOTIFY_AUTHOR) и перенёс не он сам.
-    """
-    closed = stage in rules.REQUEST_STAGES_CLOSED
+def request_assignees(cursor, department_ids, *, queue_ids=None, viewer_id=None):
+    """Кто был ответственным по видимым запросам — варианты фильтра «Исполнитель»."""
+    params = {}
+    visible = _visibility(params, department_ids=department_ids, queue_ids=queue_ids, viewer_id=viewer_id)
     cursor.execute("""
-        UPDATE client_card_requests
-           SET stage = %(stage)s,
-               status = COALESCE(%(closed_status)s,
-                                 CASE WHEN last_inbound_at IS NOT NULL THEN 'answered' ELSE 'open' END),
-               resolved_at = CASE WHEN %(closed)s THEN %(now)s ELSE NULL END,
-               resolved_by = CASE WHEN %(closed)s THEN %(by)s ELSE NULL END,
-               resolved_by_name = CASE WHEN %(closed)s THEN %(by_name)s ELSE NULL END,
-               stage_changed_at = %(now)s, stage_changed_by = %(by)s, stage_changed_by_name = %(by_name)s,
-               author_unread_count = author_unread_count
-                   + CASE WHEN %(notify)s AND created_by IS DISTINCT FROM %(by)s THEN 1 ELSE 0 END,
-               author_unread_at = CASE WHEN %(notify)s AND created_by IS DISTINCT FROM %(by)s
-                                       THEN %(now)s ELSE author_unread_at END,
-               last_message_at = %(now)s, updated_at = %(now)s
-         WHERE id = %(id)s AND stage <> %(stage)s
-    """, {'stage': stage, 'closed_status': rules.closed_status_for_stage(stage), 'closed': closed,
-          'notify': stage in rules.REQUEST_STAGES_NOTIFY_AUTHOR, 'now': now, 'by': by, 'by_name': by_name,
-          'id': int(request_id)})
-    return cursor.rowcount > 0
+        SELECT r.assignee_id, (ARRAY_AGG(r.assignee_name ORDER BY r.id DESC))[1]
+          FROM client_card_requests r
+         WHERE """ + visible + """ AND r.assignee_id IS NOT NULL
+         GROUP BY r.assignee_id
+    """, params)
+    people = [{'id': int(user_id), 'name': name or 'Сотрудник %s' % user_id} for user_id, name in cursor.fetchall()]
+    return sorted(people, key=lambda item: (item['name'].lower(), item['id']))
+
+
+def request_cities(cursor, department_ids, *, queue_ids=None, viewer_id=None):
+    """Города видимых запросов — варианты фильтра «Город», по алфавиту."""
+    params = {}
+    visible = _visibility(params, department_ids=department_ids, queue_ids=queue_ids, viewer_id=viewer_id)
+    cursor.execute("SELECT DISTINCT r.city FROM client_card_requests r WHERE " + visible
+                   + " AND r.city IS NOT NULL AND r.city <> '' ORDER BY r.city", params)
+    return [row[0] for row in cursor.fetchall()]
+
+
+def requests_of_card(cursor, card_id):
+    """Запросы, созданные из карточки звонка, — целиком (для проверки прав на карточку)."""
+    cursor.execute("SELECT " + _REQUEST_SELECT + " FROM client_card_requests r WHERE r.card_id = %s ORDER BY r.id",
+                   (int(card_id),))
+    return [_request(row) for row in cursor.fetchall()]
+
+
+def client_open_requests(cursor, department_id, *, account_id=None, phone=None, limit=10):
+    """Открытые запросы по человеку (п. 10 ТЗ): по аккаунту и по номеру, с которого звонят.
+
+    Их показывают при создании запроса — оператор дополняет существующий, а не заводит
+    второй по тому же вопросу. Свои и коллег по отделу: клиента ведёт вся линия.
+    """
+    params = {'dep': int(department_id), 'limit': int(limit)}
+    who = []
+    if account_id:
+        params['account'] = int(account_id)
+        who.append("r.account_id = %(account)s")
+    if phone:
+        params['phone'] = phone
+        who.append("r.phone = %(phone)s")
+    if not who:
+        return []
+    cursor.execute("SELECT " + _REQUEST_SELECT + """
+          FROM client_card_requests r
+         WHERE r.department_id = %(dep)s AND r.stage NOT IN ('resolved', 'failed')
+           AND (""" + ' OR '.join(who) + """)
+         ORDER BY r.id DESC
+         LIMIT %(limit)s
+    """, params)
+    return [_request(row) for row in cursor.fetchall()]
 
 
 _MESSAGE_COLUMNS = ('id', 'request_id', 'direction', 'body', 'author_user_id', 'author_name', 'tg_chat_id',
                     'tg_message_id', 'tg_from_id', 'tg_username', 'reply_to_tg_message_id', 'file_ref',
-                    'file_name', 'file_mime', 'file_size', 'file_kind', 'created_at')
+                    'file_name', 'file_mime', 'file_size', 'file_kind', 'created_at', 'note')
 
 # Нить длиннее не читают с экрана; переписка по одному запросу — десятки строк, не тысячи.
 MESSAGES_LIMIT = 300
@@ -1146,20 +1544,24 @@ def get_message(cursor, request_id, message_id):
 
 def add_message(cursor, *, request_id, direction, now, body=None, author_user_id=None, author_name=None,
                 tg_chat_id=None, tg_message_id=None, tg_from_id=None, tg_username=None,
-                reply_to_tg_message_id=None, file=None):
-    """Строка переписки. None — такое сообщение Telegram уже записано (повтор апдейта)."""
+                reply_to_tg_message_id=None, file=None, note=None):
+    """Строка переписки. None — такое сообщение Telegram уже записано (повтор апдейта).
+
+    note — пояснение к служебной строке (IC-370): итог или причина отмены у строки стадии,
+    кому назначен и куда передан — у строки события.
+    """
     file = file or {}
     cursor.execute("""
         INSERT INTO client_card_request_messages (
             request_id, direction, body, author_user_id, author_name, tg_chat_id, tg_message_id,
             tg_from_id, tg_username, reply_to_tg_message_id, file_ref, file_name, file_mime, file_size,
-            file_kind, created_at)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            file_kind, created_at, note)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         ON CONFLICT (tg_chat_id, tg_message_id) WHERE tg_message_id IS NOT NULL DO NOTHING
         RETURNING id
     """, (int(request_id), direction, body, author_user_id, author_name, tg_chat_id, tg_message_id,
           tg_from_id, tg_username, reply_to_tg_message_id, file.get('ref'), file.get('name'),
-          file.get('mime'), file.get('size'), file.get('kind'), now))
+          file.get('mime'), file.get('size'), file.get('kind'), now, note))
     row = cursor.fetchone()
     return int(row[0]) if row else None
 
@@ -1253,6 +1655,353 @@ def user_names(cursor, ids):
         return {}
     cursor.execute("SELECT id, name FROM users WHERE id = ANY(%s)", (ids,))
     return {int(user_id): name or '' for user_id, name in cursor.fetchall()}
+
+
+# ─── Уведомления тем, кто разбирает запросы (IC-370, п. 6–7) ─────────────────
+
+def add_notices(cursor, request_id, user_ids, kind, *, now, exclude=None):
+    """Уведомление вида kind людям user_ids (кроме exclude — того, кто сделал действие).
+
+    Уволенным не пишем. Непросмотренное уведомление того же вида по тому же запросу не
+    дублируется, а поднимается наверх (created_at): второй ответ автора — та же строка.
+    Копия в Telegram (tg_state='pending') — тем, кто включил этот вид себе и привязал Telegram;
+    у поднятой строки она второй раз не уходит. Возвращает, скольким людям записано.
+    """
+    ids = sorted({int(x) for x in user_ids or () if x} - ({int(exclude)} if exclude else set()))
+    if not ids:
+        return 0
+    cursor.execute("""
+        INSERT INTO client_card_request_notices (request_id, user_id, kind, created_at, tg_state)
+        SELECT %(request)s, u.id, %(kind)s, %(now)s,
+               CASE WHEN u.telegram_id IS NOT NULL AND %(kind)s = ANY(COALESCE(p.kinds, '{}'))
+                    THEN 'pending' END
+          FROM users u
+          LEFT JOIN client_card_notify_prefs p ON p.user_id = u.id
+         WHERE u.id = ANY(%(users)s) AND COALESCE(u.status, 'working') NOT IN ('fired', 'dismissal')
+        ON CONFLICT (request_id, user_id, kind) WHERE seen_at IS NULL
+        DO UPDATE SET created_at = EXCLUDED.created_at
+    """, {'request': int(request_id), 'kind': kind, 'now': now, 'users': ids})
+    return cursor.rowcount
+
+
+def queue_author_answer_copy(cursor, request_id, *, now, exclude=None):
+    """Копия в Telegram автору запроса (ответ, «Требуется информация», закрытие), если он её
+    включил (rules.TG_ANSWER). В колоколе автор видит это своим «непрочитано» в запросе,
+    поэтому строка сразу просмотрена (seen_at) и живёт только ради отправки в Telegram."""
+    cursor.execute("""
+        INSERT INTO client_card_request_notices (request_id, user_id, kind, created_at, seen_at, tg_state)
+        SELECT r.id, r.created_by, %(kind)s, %(now)s, %(now)s, 'pending'
+          FROM client_card_requests r
+          JOIN users u ON u.id = r.created_by
+          JOIN client_card_notify_prefs p ON p.user_id = u.id
+         WHERE r.id = %(request)s AND r.created_by IS DISTINCT FROM %(exclude)s
+           AND u.telegram_id IS NOT NULL AND %(kind)s = ANY(p.kinds)
+           AND COALESCE(u.status, 'working') NOT IN ('fired', 'dismissal')
+    """, {'request': int(request_id), 'kind': rules.TG_ANSWER, 'now': now,
+          'exclude': int(exclude) if exclude else None})
+    return cursor.rowcount
+
+
+def clear_notices(cursor, request_id, kind, *, now):
+    """Погасить уведомления по запросу у всех: kind — только этого вида, None — все.
+
+    «Новый запрос» больше ни к чему, когда запрос приняли; после закрытия и передачи в другой
+    отдел ни одно прежнее уведомление по нему уже не зовёт к действию.
+    """
+    if kind:
+        cursor.execute("""
+            UPDATE client_card_request_notices SET seen_at = %s
+             WHERE request_id = %s AND kind = %s AND seen_at IS NULL
+        """, (now, int(request_id), kind))
+    else:
+        cursor.execute("""
+            UPDATE client_card_request_notices SET seen_at = %s
+             WHERE request_id = %s AND seen_at IS NULL
+        """, (now, int(request_id)))
+
+
+def mark_notices_seen(cursor, request_id, user_id, *, now):
+    """Человек открыл запрос — его уведомления по нему гаснут."""
+    cursor.execute("""
+        UPDATE client_card_request_notices SET seen_at = %s
+         WHERE request_id = %s AND user_id = %s AND seen_at IS NULL
+    """, (now, int(request_id), int(user_id)))
+    return cursor.rowcount
+
+
+def notices_for_bell(cursor, user_id, limit):
+    """Для колокола: (сколько запросов ждут человека, строки [запрос, вид, когда, отдел, тип,
+    причина, стадия]) — по одной строке на запрос, самым свежим уведомлением."""
+    cursor.execute("""
+        SELECT COUNT(DISTINCT request_id) FROM client_card_request_notices
+         WHERE user_id = %s AND seen_at IS NULL
+    """, (int(user_id),))
+    total = int(cursor.fetchone()[0] or 0)
+    if not total:
+        return 0, []
+    cursor.execute("""
+        SELECT DISTINCT ON (n.request_id) n.request_id, n.kind, n.created_at, r.destination_title, r.type_title,
+               r.topic_title, r.stage
+          FROM client_card_request_notices n
+          JOIN client_card_requests r ON r.id = n.request_id
+         WHERE n.user_id = %s AND n.seen_at IS NULL
+         ORDER BY n.request_id, n.created_at DESC
+    """, (int(user_id),))
+    rows = sorted(cursor.fetchall(), key=lambda row: (row[2], row[0]), reverse=True)
+    return total, rows[:int(limit)]
+
+
+def notices_total(cursor, user_id):
+    """Сколько запросов ждут человека как получателя (бейдж вкладки «Запросы»)."""
+    cursor.execute("""
+        SELECT COUNT(DISTINCT request_id) FROM client_card_request_notices
+         WHERE user_id = %s AND seen_at IS NULL
+    """, (int(user_id),))
+    return int(cursor.fetchone()[0] or 0)
+
+
+def pending_telegram_notices(cursor, limit=50):
+    """Уведомления, ждущие копии в Telegram, с тем, что нужно тексту: [{…}]. Строки берутся под
+    замок без ожидания — два захода проверки одну строку не отправят дважды."""
+    cursor.execute("""
+        SELECT n.id, n.kind, n.request_id, u.telegram_id, r.destination_title, r.type_title, r.topic_title,
+               r.stage, r.body, r.created_by_name, r.assignee_name, r.department_id
+          FROM client_card_request_notices n
+          JOIN users u ON u.id = n.user_id
+          JOIN client_card_requests r ON r.id = n.request_id
+         WHERE n.tg_state = 'pending'
+         ORDER BY n.id
+         LIMIT %s
+           FOR UPDATE OF n SKIP LOCKED
+    """, (int(limit),))
+    columns = ('id', 'kind', 'request_id', 'telegram_id', 'destination_title', 'type_title', 'topic_title',
+               'stage', 'body', 'created_by_name', 'assignee_name', 'department_id')
+    return [dict(zip(columns, row)) for row in cursor.fetchall()]
+
+
+def mark_telegram_notices(cursor, ids, state):
+    ids = [int(x) for x in ids or ()]
+    if ids:
+        cursor.execute("UPDATE client_card_request_notices SET tg_state = %s WHERE id = ANY(%s)", (state, ids))
+
+
+def notify_prefs(cursor, user_id):
+    """Что человек получает в Telegram и привязан ли он вообще: (виды, есть ли Telegram)."""
+    cursor.execute("""
+        SELECT COALESCE(p.kinds, '{}'), u.telegram_id IS NOT NULL
+          FROM users u LEFT JOIN client_card_notify_prefs p ON p.user_id = u.id
+         WHERE u.id = %s
+    """, (int(user_id),))
+    row = cursor.fetchone()
+    if not row:
+        return [], False
+    return rules.normalize_telegram_kinds(row[0]), bool(row[1])
+
+
+def save_notify_prefs(cursor, user_id, kinds, *, now):
+    cursor.execute("""
+        INSERT INTO client_card_notify_prefs (user_id, kinds, updated_at) VALUES (%s, %s, %s)
+        ON CONFLICT (user_id) DO UPDATE SET kinds = EXCLUDED.kinds, updated_at = EXCLUDED.updated_at
+    """, (int(user_id), list(kinds), now))
+
+
+def sound_prefs(cursor, user_id):
+    """Звук уведомлений человека: (включён, мелодия). Строки нет — включён, мелодия по умолчанию."""
+    cursor.execute("SELECT sound_enabled, sound_name FROM client_card_notify_prefs WHERE user_id = %s",
+                   (int(user_id),))
+    row = cursor.fetchone()
+    if not row:
+        return True, rules.SOUND_DEFAULT
+    name = row[1] if row[1] in rules.SOUND_NAMES else rules.SOUND_DEFAULT
+    return bool(row[0]), name
+
+
+def save_sound_prefs(cursor, user_id, *, enabled, name, now):
+    cursor.execute("""
+        INSERT INTO client_card_notify_prefs (user_id, sound_enabled, sound_name, updated_at)
+        VALUES (%s, %s, %s, %s)
+        ON CONFLICT (user_id) DO UPDATE SET sound_enabled = EXCLUDED.sound_enabled,
+                                            sound_name = EXCLUDED.sound_name, updated_at = EXCLUDED.updated_at
+    """, (int(user_id), bool(enabled), name, now))
+
+
+# ─── Участники запроса и исправления категории (17.12.2026) ─────────────────
+
+def add_participant(cursor, request_id, user_id, *, now):
+    """Присоединиться к запросу. Повтор ничего не меняет. True — человек добавлен сейчас."""
+    cursor.execute("""
+        INSERT INTO client_card_request_participants (request_id, user_id, joined_at) VALUES (%s, %s, %s)
+        ON CONFLICT (request_id, user_id) DO NOTHING
+    """, (int(request_id), int(user_id), now))
+    return cursor.rowcount > 0
+
+
+def remove_participant(cursor, request_id, user_id):
+    cursor.execute("DELETE FROM client_card_request_participants WHERE request_id = %s AND user_id = %s",
+                   (int(request_id), int(user_id)))
+    return cursor.rowcount > 0
+
+
+def request_participants(cursor, request_id):
+    """Участники запроса по времени присоединения: [{user_id, name}]."""
+    cursor.execute("""
+        SELECT p.user_id, COALESCE(u.name, '')
+          FROM client_card_request_participants p
+          LEFT JOIN users u ON u.id = p.user_id
+         WHERE p.request_id = %s
+         ORDER BY p.joined_at, p.user_id
+    """, (int(request_id),))
+    return [{'user_id': int(row[0]), 'name': row[1]} for row in cursor.fetchall()]
+
+
+def replace_card_topic(cursor, card_id, old, new):
+    """Причина карточки old (category_id, subcategory_id) → new: исправление категории запроса
+    правит и обращение, по которому он создан, — отчёты по причинам считают исправленное.
+    Новая уже есть в карточке — старая просто снимается; старой нет — новая добавляется."""
+    card_id = int(card_id)
+    cursor.execute("""
+        SELECT 1 FROM client_card_topics
+         WHERE card_id = %s AND category_id = %s AND subcategory_id IS NOT DISTINCT FROM %s
+    """, (card_id, new[0], new[1]))
+    if cursor.fetchone():
+        if old and old[0] is not None:
+            cursor.execute("""
+                DELETE FROM client_card_topics
+                 WHERE card_id = %s AND category_id = %s AND subcategory_id IS NOT DISTINCT FROM %s
+            """, (card_id, old[0], old[1]))
+        return
+    if old and old[0] is not None:
+        cursor.execute("""
+            UPDATE client_card_topics SET category_id = %s, subcategory_id = %s
+             WHERE card_id = %s AND category_id = %s AND subcategory_id IS NOT DISTINCT FROM %s
+        """, (new[0], new[1], card_id, old[0], old[1]))
+        if cursor.rowcount:
+            return
+    cursor.execute("""
+        INSERT INTO client_card_topics (card_id, category_id, subcategory_id, position)
+        VALUES (%s, %s, %s, (SELECT COALESCE(MAX(position), -1) + 1 FROM client_card_topics WHERE card_id = %s))
+    """, (card_id, new[0], new[1], card_id))
+
+
+def add_correction(cursor, *, request, operator_name, from_topic, from_title, to_topic, to_title, by, by_name, now):
+    cursor.execute("""
+        INSERT INTO client_card_category_corrections
+            (request_id, card_id, department_id, operator_id, operator_name, from_category_id, from_subcategory_id,
+             from_title, to_category_id, to_subcategory_id, to_title, corrected_by, corrected_by_name, corrected_at)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        RETURNING id
+    """, (int(request['id']), request.get('card_id'), int(request['department_id']), request.get('created_by'),
+          operator_name, from_topic[0], from_topic[1], from_title, to_topic[0], to_topic[1], to_title,
+          by, by_name, now))
+    return int(cursor.fetchone()[0])
+
+
+def department_settings_labels(cursor, department_ids):
+    """Свои названия статусов отделов: {отдел: {стадия: название}} — подписать строки списка."""
+    ids = sorted({int(x) for x in department_ids or () if x})
+    if not ids:
+        return {}
+    cursor.execute("SELECT department_id, stage_labels FROM client_card_settings WHERE department_id = ANY(%s)",
+                   (ids,))
+    result = {}
+    for department_id, labels in cursor.fetchall():
+        if isinstance(labels, str):
+            labels = json.loads(labels or '{}')
+        result[int(department_id)] = rules.normalize_stage_labels(labels)
+    return result
+
+
+# ─── Просрочка (IC-370, п. 7) ────────────────────────────────────────────────
+
+def due_requests(cursor, now, limit=200):
+    """Открытые запросы, у которых срок только что прошёл и о просрочке ещё не писали:
+    [{id, kind, destination_id, assignee_id}] — kind 'accept' или 'resolve'. Под замок без
+    ожидания: строку, которую прямо сейчас кто-то принимает в работу, пропускаем до
+    следующего захода."""
+    cursor.execute("""
+        SELECT r.id, r.destination_id, r.assignee_id,
+               (r.accepted_at IS NULL AND r.accept_due_at < %(now)s AND r.accept_overdue_at IS NULL),
+               (r.paused_at IS NULL AND r.resolve_due_at < %(now)s AND r.resolve_overdue_at IS NULL)
+          FROM client_card_requests r
+         WHERE r.stage NOT IN ('resolved', 'failed')
+           AND (r.accept_due_at IS NOT NULL OR r.resolve_due_at IS NOT NULL)
+           AND ((r.accepted_at IS NULL AND r.accept_due_at < %(now)s AND r.accept_overdue_at IS NULL)
+                OR (r.paused_at IS NULL AND r.resolve_due_at < %(now)s AND r.resolve_overdue_at IS NULL))
+         ORDER BY r.id
+         LIMIT %(limit)s
+           FOR UPDATE OF r SKIP LOCKED
+    """, {'now': now, 'limit': int(limit)})
+    result = []
+    for request_id, destination_id, assignee_id, accept, resolve in cursor.fetchall():
+        result.append({'id': int(request_id), 'destination_id': destination_id, 'assignee_id': assignee_id,
+                       'accept': bool(accept), 'resolve': bool(resolve)})
+    return result
+
+
+def mark_overdue(cursor, request_id, *, accept, resolve, now):
+    cursor.execute("""
+        UPDATE client_card_requests
+           SET accept_overdue_at = CASE WHEN %(accept)s THEN %(now)s ELSE accept_overdue_at END,
+               resolve_overdue_at = CASE WHEN %(resolve)s THEN %(now)s ELSE resolve_overdue_at END
+         WHERE id = %(id)s
+    """, {'accept': bool(accept), 'resolve': bool(resolve), 'now': now, 'id': int(request_id)})
+
+
+# ─── Аналитика запросов (IC-370, п. 9) ───────────────────────────────────────
+
+_ANALYTICS_GROUPS = {
+    # Отдел — по нынешнему названию, а запрос без отдела — своей строкой.
+    'destination': ("r.destination_id", "COALESCE(MAX(dst.title), MAX(r.destination_title), 'Без отдела')"),
+    'type': ("r.type_id", "COALESCE(MAX(r.type_title), 'Без типа')"),
+    'assignee': ("r.assignee_id", "COALESCE(MAX(r.assignee_name), 'Не приняты')"),
+}
+
+
+def requests_analytics(cursor, department_ids, *, date_from, date_to, now, queue_ids=None, viewer_id=None):
+    """Аналитика запросов, созданных за [date_from, date_to): итог и разрезы по отделам,
+    типам и исполнителям (п. 9: «в разрезе отделов, типов запросов и исполнителей»).
+
+    Время — медианой, а не средним: один запрос, пролежавший неделю, не должен делать
+    «обычное» время принятия в разы больше настоящего. Возвратов — сколько раз закрытые
+    запросы возвращали в работу.
+    """
+    params = {'date_from': date_from, 'date_to': date_to, 'now': now}
+    visible = _visibility(params, department_ids=department_ids, queue_ids=queue_ids, viewer_id=viewer_id)
+    measures = """
+        COUNT(*) AS received,
+        COUNT(*) FILTER (WHERE r.stage = 'resolved') AS resolved,
+        COUNT(*) FILTER (WHERE r.stage = 'failed') AS cancelled,
+        COUNT(*) FILTER (WHERE r.stage NOT IN ('resolved', 'failed')) AS open,
+        COUNT(*) FILTER (WHERE """ + _OVERDUE_NOW_SQL + """) AS overdue_now,
+        COUNT(*) FILTER (WHERE """ + _OVERDUE_EVER_SQL + """) AS overdue_ever,
+        percentile_cont(0.5) WITHIN GROUP (ORDER BY EXTRACT(EPOCH FROM (r.accepted_at - r.created_at)))
+            FILTER (WHERE r.accepted_at IS NOT NULL) AS accept_median,
+        percentile_cont(0.5) WITHIN GROUP (ORDER BY EXTRACT(EPOCH FROM (r.first_reply_at - r.created_at)))
+            FILTER (WHERE r.first_reply_at IS NOT NULL) AS reply_median,
+        percentile_cont(0.5) WITHIN GROUP (ORDER BY EXTRACT(EPOCH FROM (r.resolved_at - r.created_at)))
+            FILTER (WHERE r.stage = 'resolved' AND r.resolved_at IS NOT NULL) AS resolve_median,
+        COALESCE(SUM(r.reopen_count), 0) AS reopens
+    """
+    base = (" FROM client_card_requests r LEFT JOIN client_card_destinations dst ON dst.id = r.destination_id"
+            " WHERE " + visible + " AND r.created_at >= %(date_from)s AND r.created_at < %(date_to)s")
+    names = ('received', 'resolved', 'cancelled', 'open', 'overdue_now', 'overdue_ever', 'accept_median',
+             'reply_median', 'resolve_median', 'reopens')
+
+    def pack(values):
+        item = dict(zip(names, values))
+        for key in ('accept_median', 'reply_median', 'resolve_median'):
+            item[key] = int(round(float(item[key]))) if item[key] is not None else None
+        for key in ('received', 'resolved', 'cancelled', 'open', 'overdue_now', 'overdue_ever', 'reopens'):
+            item[key] = int(item[key] or 0)
+        return item
+
+    cursor.execute("SELECT " + measures + base, params)
+    result = {'total': pack(cursor.fetchone())}
+    for group, (key, title) in _ANALYTICS_GROUPS.items():
+        cursor.execute("SELECT " + key + ", " + title + ", " + measures + base
+                       + " GROUP BY " + key + " ORDER BY COUNT(*) DESC, 2", params)
+        result[group] = [dict(pack(row[2:]), id=row[0], title=row[1]) for row in cursor.fetchall()]
+    return result
 
 
 # ─── Алерты о росте обращений ────────────────────────────────────────────────
@@ -1488,6 +2237,109 @@ def reason_tree(rows, index):
         return nodes
 
     return level(None)
+
+
+def topic_city_table(rows, index):
+    """[(id причины, id обращения или запроса, город)] → таблица «тематика × город».
+
+    {cities: [{city, count}] — от частых к редким, total, unknown, tree: [{id, title, audience,
+    total, cities: {город: число}, children}]}. Как в отчёте по причинам (reason_tree): число у
+    причины с подтемами — обращения с ЛЮБОЙ её подтемой без двойного счёта. Причины, которой
+    уже нет в справочнике, в дереве нет: такие строки — в unknown.
+    """
+    known = [(node, item, city) for node, item, city in rows if node is not None and node in index]
+    unknown = len({item for node, item, _city in rows if node is None or node not in index})
+    by_city = {}
+    for node, item, city in known:
+        by_city.setdefault(city or '', []).append((node, item))
+    rolled = {city: rules.rollup_people(pairs, index) for city, pairs in by_city.items()}
+    total = rules.rollup_people([(node, item) for node, item, _city in known], index)
+    city_counts = {city: len({item for _node, item in pairs}) for city, pairs in by_city.items()}
+    cities = sorted(city_counts, key=lambda city: (-city_counts[city], city))
+    children = rules.category_children(index)
+
+    def level(parent_id):
+        nodes = []
+        for node_id in children.get(parent_id, ()):
+            if node_id not in total:
+                continue
+            nodes.append({'id': node_id, 'title': index[node_id].get('title'),
+                          'audience': index[node_id].get('audience'), 'total': len(total[node_id]),
+                          'cities': {city: len(rolled[city][node_id]) for city in cities
+                                     if node_id in rolled[city]},
+                          'children': level(node_id)})
+        nodes.sort(key=lambda node: (-node['total'], node['title'] or '', node['id']))
+        return nodes
+
+    return {'cities': [{'city': city, 'count': city_counts[city]} for city in cities],
+            'total': len({item for _node, item, _city in known}), 'unknown': unknown, 'tree': level(None)}
+
+
+def topics_by_city(cursor, department_id, *, date_from, date_to):
+    """Отчёт «Тематика по городам» (владелец, 17.12.2026, для главы Тез КЦ): обращения и запросы
+    за период [date_from, date_to) — причина × город.
+
+    Обращения — заполненные карточки, город — карточки. Запросы — по своей причине
+    (topic_category_id/topic_subcategory_id), город — запроса; запросы до 17.12.2026 без
+    причины — числом unknown.
+    """
+    params = {'dep': int(department_id), 'from': date_from, 'to': date_to}
+    index = category_index(cursor, department_id)
+    cursor.execute("""
+        SELECT DISTINCT """ + _CHOSEN + """, c.id, COALESCE(c.city, '')
+          FROM client_cards c
+          JOIN client_card_topics t ON t.card_id = c.id
+    """ + _PERIOD_WHERE + " AND c.status = 'done'", params)
+    cards = [(int(node), int(card), city) for node, card, city in cursor.fetchall()]
+    cursor.execute("""
+        SELECT COALESCE(r.topic_subcategory_id, r.topic_category_id), r.id, COALESCE(r.city, '')
+          FROM client_card_requests r
+         WHERE r.department_id = %(dep)s AND r.created_at >= %(from)s AND r.created_at < %(to)s
+    """, params)
+    requests = [(int(node) if node is not None else None, int(request), city)
+                for node, request, city in cursor.fetchall()]
+    return {'cards': topic_city_table(cards, index), 'requests': topic_city_table(requests, index)}
+
+
+def corrections_report(cursor, department_id, *, date_from, date_to, limit=2000):
+    """Отчёт «Ошибки в категориях» (владелец, 17.12.2026): какие причины ООЗ исправила за
+    операторами за период — для тренинга. {items, operators, pairs, total}.
+
+    operators — по каждому оператору: исправлений и всего его запросов за тот же период;
+    pairs — частые пары «выбрал → исправили на»."""
+    params = {'dep': int(department_id), 'from': date_from, 'to': date_to, 'limit': int(limit)}
+    period = " WHERE c.department_id = %(dep)s AND c.corrected_at >= %(from)s AND c.corrected_at < %(to)s"
+    cursor.execute("""
+        SELECT c.id, c.request_id, c.operator_id, COALESCE(c.operator_name, ''), COALESCE(c.from_title, ''),
+               c.to_title, COALESCE(c.corrected_by_name, ''), c.corrected_at
+          FROM client_card_category_corrections c""" + period + """
+         ORDER BY c.corrected_at DESC, c.id DESC
+         LIMIT %(limit)s
+    """, params)
+    items = [{'id': int(row[0]), 'request_id': int(row[1]),
+              'operator_id': int(row[2]) if row[2] is not None else None, 'operator_name': row[3],
+              'from_title': row[4], 'to_title': row[5], 'corrected_by_name': row[6], 'corrected_at': row[7]}
+             for row in cursor.fetchall()]
+    cursor.execute("""
+        SELECT c.operator_id, MAX(c.operator_name), COUNT(*),
+               (SELECT COUNT(*) FROM client_card_requests r
+                 WHERE r.department_id = %(dep)s AND r.created_by = c.operator_id
+                   AND r.created_at >= %(from)s AND r.created_at < %(to)s)
+          FROM client_card_category_corrections c""" + period + """
+         GROUP BY c.operator_id
+         ORDER BY 3 DESC, 2
+    """, params)
+    operators = [{'operator_id': int(row[0]) if row[0] is not None else None, 'name': row[1] or '',
+                  'corrections': int(row[2]), 'requests': int(row[3] or 0)} for row in cursor.fetchall()]
+    cursor.execute("""
+        SELECT COALESCE(c.from_title, ''), c.to_title, COUNT(*)
+          FROM client_card_category_corrections c""" + period + """
+         GROUP BY 1, 2
+         ORDER BY 3 DESC, 1, 2
+         LIMIT 20
+    """, params)
+    pairs = [{'from_title': row[0], 'to_title': row[1], 'count': int(row[2])} for row in cursor.fetchall()]
+    return {'items': items, 'operators': operators, 'pairs': pairs, 'total': sum(item['corrections'] for item in operators)}
 
 
 def report(cursor, department_id, *, date_from, date_to):

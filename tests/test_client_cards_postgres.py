@@ -15,9 +15,11 @@ import contextlib
 import os
 import uuid
 from datetime import datetime, timedelta
+from io import BytesIO
 from urllib.parse import quote
 
 import pytest
+from openpyxl import load_workbook
 
 from client_cards import (
     access, queries, records, report, routes, rules, schema, service as service_module, transport,
@@ -29,6 +31,7 @@ PORT = os.environ.get('CLIENT_CARDS_TEST_PORT')
 pytestmark = pytest.mark.skipif(not PORT, reason='needs local PostgreSQL (CLIENT_CARDS_TEST_PORT)')
 
 TEZ, OP, OOZ = 560, 367, 2008
+XLSX = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
 SUPER, HEAD, SV, ANNA, BORIS, SALES, OUTSIDER = 1, 300, 3, 30, 31, 40, 50
 # Глава отдела обработки запросов: ведёт доску «Запросы» Тез КЦ поимённо (access.BOARD_USER_IDS
 # в тестах подменён на эту выдуманную учётку).
@@ -1045,10 +1048,17 @@ def test_request_goes_to_group_with_files_and_answers_come_back(world):
     with pytest.raises(CardError) as error:
         w.svc.set_request_stage(anna, request['id'], rules.STAGE_RESOLVED)
     assert (error.value.code, error.value.status) == ('REQUEST_MOVE_FORBIDDEN', 403)
-    closed = w.svc.set_request_stage(w.ctx(HEAD), request['id'], rules.STAGE_RESOLVED)
+    # IC-370, п. 5: закрыть без результата нельзя — его увидит автор.
+    with pytest.raises(CardError) as error:
+        w.svc.set_request_stage(w.ctx(HEAD), request['id'], rules.STAGE_RESOLVED)
+    assert error.value.code == 'REQUEST_RESOLUTION_REQUIRED' and 'resolution' in error.value.fields
+    closed = w.svc.set_request_stage(w.ctx(HEAD), request['id'], rules.STAGE_RESOLVED,
+                                     resolution='Выплату провели повторно')
     assert closed['request']['status'] == rules.REQUEST_RESOLVED and closed['request']['stage'] == rules.STAGE_RESOLVED
     assert closed['request']['resolved_by_name'] == 'Глава Теза'
-    assert w.outbox.messages[-1]['text'] == '✅ Запрос №%d — Решено (Глава Теза)' % request['id']
+    # Группе — отбивка словами доски и итог (IC-370, п. 5).
+    assert w.outbox.messages[-1]['text'] == ('✅ Запрос №%d — Решён (Глава Теза)\nИтог: Выплату провели повторно'
+                                             % request['id'])
     assert w.outbox.messages[-1]['reply_to'] == root['message_id']
     with pytest.raises(CardError) as error:
         w.svc.reply(anna, request['id'], body='ещё вопрос')
@@ -1069,7 +1079,6 @@ def test_request_visibility_and_validation(world):
     anna, boris, head = w.ctx(ANNA), w.ctx(BORIS), w.ctx(HEAD)
     card_id = _ready_card(w, anna)
     for kwargs, code in (({'body': ' '}, 'REQUEST_EMPTY'), ({'destination_id': 999999}, 'REQUEST_BAD_DESTINATION'),
-                         ({'destination_id': w.no_chat}, 'REQUEST_NO_CHAT'),
                          ({'uploads': [{'name': 'f%d.png' % i, 'data': b'x', 'mime': 'image/png'}
                                        for i in range(rules.REQUEST_FILES_LIMIT + 1)]}, 'REQUEST_TOO_MANY_FILES')):
         with pytest.raises(CardError) as error:
@@ -1080,17 +1089,30 @@ def test_request_visibility_and_validation(world):
         _request(w, boris, card_id)  # чужая карточка
     detail, _error = _request(w, anna, card_id)
     request_id = detail['request']['id']
+    # IC-370: отдел без Telegram-группы — обычный получатель, запрос просто остаётся в портале.
+    portal_only, error = _request(w, anna, card_id, destination_id=w.no_chat, body='В отдел без группы')
+    assert error is None and portal_only['request']['delivery_status'] == rules.DELIVERY_NONE
+    # Коллега по линии видит открытый запрос по тому же клиенту и может его дополнить (п. 10),
+    # но статус не меняет; чужой отдел запрос не видит.
+    seen = w.svc.request_detail(boris, request_id)
+    assert seen['can_act'] is True and seen['can_move'] is False
     with pytest.raises(CardError) as error:
-        w.svc.request_detail(boris, request_id)
+        w.svc.request_detail(w.ctx(OUTSIDER), request_id)
     assert error.value.status == 403
     assert w.svc.request_detail(head, request_id)['can_act'] is True
 
     boris_card = _ready_card(w, boris, key='r2')
     _request(w, boris, boris_card, body='Второй запрос от Бориса')
+    # Операторы линии видят все запросы отдела, не только свои (владелец, 17.12.2026: «чтобы
+    # оператор не видел только свои, а все заявки»); «только мои» — по-прежнему фильтром.
     rows, _more, _names = w.svc.list_requests(anna)
-    assert [row['id'] for row in rows] == [request_id]
+    assert len(rows) == 3 and {row['id'] for row in rows} >= {portal_only['request']['id'], request_id}
+    assert request_id in [row['id'] for row in w.svc.list_requests(boris)[0]]
+    assert [row['id'] for row in w.svc.list_requests(anna, mine=True)[0]] == [portal_only['request']['id'], request_id]
+    # Продажник Тез КЦ без карточки в телефоне раздела не видит вовсе.
+    assert w.svc.list_requests(w.ctx(SALES))[0] == []
     rows, _more, _names = w.svc.list_requests(head)
-    assert len(rows) == 2
+    assert len(rows) == 3
     assert [row['id'] for row in w.svc.list_requests(head, search='Борис')[0]] == [rows[0]['id']]
     assert [row['id'] for row in w.svc.list_requests(head, search=str(request_id))[0]] == [request_id]
     assert w.svc.list_requests(head, status='resolved')[0] == []
@@ -1183,8 +1205,9 @@ def test_board_moves_and_who_hears_about_them(world):
     second = _request(w, boris, _ready_card(w, boris, key='b2'), destination_id=None,
                       body='Не списались бонусы за поездку')[0]['request']['id']
 
-    # Автор по доске не двигает, коллега и чужой отдел запрос даже не видят.
-    for ctx, code in ((anna, 'REQUEST_MOVE_FORBIDDEN'), (boris, 'REQUEST_FORBIDDEN'),
+    # Автор и коллега по линии (видит запрос по п. 10 IC-370) по доске не двигают, чужой отдел
+    # запрос даже не видит.
+    for ctx, code in ((anna, 'REQUEST_MOVE_FORBIDDEN'), (boris, 'REQUEST_MOVE_FORBIDDEN'),
                       (w.ctx(OUTSIDER), 'REQUEST_FORBIDDEN')):
         with pytest.raises(CardError) as failure:
             w.svc.set_request_stage(ctx, first, rules.STAGE_IN_WORK)
@@ -1219,10 +1242,13 @@ def test_board_moves_and_who_hears_about_them(world):
     assert {stage: n for stage, n in page['counts'].items() if n} == {rules.STAGE_NEW: 1, rules.STAGE_NEEDS_INFO: 1}
     assert page['authors'] == [{'id': ANNA, 'name': 'Анна Оператор'}, {'id': BORIS, 'name': 'Борис Оператор'}]
     assert w.svc.requests_page(head, summary=True)['counts'][rules.STAGE_NEW] == 1
-    # Оператору — только свои; выбирать оператора ему не из кого.
+    # Оператору линии — все запросы отдела (владелец, 17.12.2026: «чтобы оператор не видел только
+    # свои, а все заявки») и выбор автора; «только мои» — фильтром.
     own = w.svc.requests_page(anna, summary=True)
-    assert [row['id'] for row in own['rows']] == [first] and own['authors'] == []
-    assert own['counts'][rules.STAGE_NEEDS_INFO] == 1 and own['counts'][rules.STAGE_NEW] == 0
+    assert [row['id'] for row in own['rows']] == [first, second] and len(own['authors']) == 2
+    mine = w.svc.requests_page(anna, mine=True, summary=True)
+    assert [row['id'] for row in mine['rows']] == [first] and mine['authors'] == []
+    assert mine['counts'][rules.STAGE_NEEDS_INFO] == 1 and mine['counts'][rules.STAGE_NEW] == 0
     # Без сводки её и нет: список оператора в телефоне её не просит.
     assert 'counts' not in w.svc.requests_page(anna)
     # Поиск — и в строках, и в счётчиках.
@@ -1234,7 +1260,7 @@ def test_board_moves_and_who_hears_about_them(world):
     assert [row['id'] for row in staged['rows']] == [second] and staged['counts'] == page['counts']
     # «Открытые» — все незакрытые стадии.
     assert [row['id'] for row in w.svc.list_requests(boarder, stage=rules.STAGE_NEW)[0]] == [second]
-    w.svc.set_request_stage(boarder, second, rules.STAGE_FAILED)
+    w.svc.set_request_stage(boarder, second, rules.STAGE_FAILED, resolution='Водитель отказался')
     assert [row['id'] for row in w.svc.list_requests(boarder, status='active')[0]] == [first]
     assert w.svc.list_requests(boarder, status='resolved')[0] == []
     failed = w.svc.request_detail(boarder, second)['request']
@@ -1242,10 +1268,13 @@ def test_board_moves_and_who_hears_about_them(world):
     with w.db._get_cursor() as cursor:
         assert queries.unread_total(cursor, BORIS) == 1
 
-    # Ведущий доску — не руководитель Тез КЦ: обращение по запросу ему не открыто.
+    # Ведущий доску — не руководитель Тез КЦ, но запрос из этой карточки разбирает он: карточку
+    # клиента ему открыть можно (IC-370, п. 3), править — нет. Чужой отдел — по-прежнему нет.
     card_id = w.svc.request_detail(boarder, first)['request']['card_id']
+    opened = w.svc.card_detail(boarder, card_id)
+    assert opened['card']['id'] == card_id and opened['can_edit'] is False
     with pytest.raises(CardError) as failure:
-        w.svc.card_detail(boarder, card_id)
+        w.svc.card_detail(w.ctx(OUTSIDER), card_id)
     assert failure.value.status == 403
 
 
@@ -1279,7 +1308,7 @@ def test_requests_list_orders_and_pages(world, monkeypatch):
     assert walk(rules.REQUEST_SORT_UPDATED) == [ids[0]] + ids[:0:-1]
     # Без порядка — по свежести переписки, как раньше: так листает список оператор в телефоне.
     assert walk(None) == walk(rules.REQUEST_SORT_UPDATED)
-    # Порции и со стадией: «Новое обращение» — четыре, перенесённого там нет.
+    # Порции и со стадией: «Новый» — четыре, перенесённого там нет.
     assert walk(rules.REQUEST_SORT_CREATED, stage=rules.STAGE_NEW) == ids[:0:-1]
     assert walk(rules.REQUEST_SORT_OLDEST, status='active') == ids
     with w.db._get_cursor() as cursor:
@@ -1346,9 +1375,9 @@ def test_requests_list_filters(world):
     # Фильтры складываются, поиск — поверх них.
     assert listed(created_by=ANNA, category_id=w.orders, date_from=day(13))[0] == [lost_request]
     assert w.svc.requests_page(boarder, filters={'kind': rules.KIND_DRIVER}, search='списание')['rows'] == []
-    # Оператору видны только свои: чужое имя в фильтре их не подменяет.
-    assert listed(anna, created_by=BORIS)[0] == [driver_request, lost_request]
-    assert listed(boris) == ([client_request], {rules.STAGE_NEW: 1})
+    # Оператору линии видны все запросы отдела, и фильтр по автору работает и у него.
+    assert listed(anna, created_by=BORIS)[0] == [client_request]
+    assert listed(boris) == ([driver_request, client_request, lost_request], {rules.STAGE_NEW: 2, rules.STAGE_IN_WORK: 1})
     # Кто создавал запросы — варианты фильтра «Оператор», по имени; фильтры на них не влияют.
     assert w.svc.requests_page(boarder, filters={'created_by': BORIS}, summary=True)['authors'] == [
         {'id': ANNA, 'name': 'Анна Оператор'}, {'id': BORIS, 'name': 'Борис Оператор'}]
@@ -2072,9 +2101,11 @@ def test_api_phone_card_flow(api):
     assert status == 200 and state['enabled'] is True and state['wrapup_sec'] == 60
     assert [node['title'] for node in state['categories']] == ['Заказы', 'Выплаты']
     # Оператору — название отдела и готов ли он; id чужого чата не уходит.
+    sla = {'accept_min': None, 'resolve_min': None, 'pause_on_info': True, 'types': [], 'category_ids': []}
     assert state['destinations'] == [
-        {'id': w.finance, 'title': 'Финансы', 'is_active': True, 'is_ready': True, 'chat_title': 'Тез · Финансы'},
-        {'id': w.no_chat, 'title': 'Модерация', 'is_active': True, 'is_ready': False, 'chat_title': None}]
+        dict(sla, id=w.finance, title='Финансы', is_active=True, is_ready=True, chat_title='Тез · Финансы'),
+        dict(sla, id=w.no_chat, title='Модерация', is_active=True, is_ready=False, chat_title=None)]
+    assert state['destination_required'] is False
     assert state['pending'] == [] and state['user'] == {'id': ANNA, 'name': 'Анна Оператор'}
     # Черновики: за сколько дней они в списке и есть ли у отдела записи разговоров.
     assert state['records'] is True and state['pending_days'] == service_module.PENDING_DAYS == 7
@@ -2197,7 +2228,7 @@ def test_api_requests_flow(api):
     assert created['can_move'] is False
     request = created['request']
     assert request['status_label'] == 'Ждёт ответа' and request['chat_title'] == 'Тез · Финансы'
-    assert (request['stage'], request['stage_label'], request['closed']) == ('new', 'Новое обращение', False)
+    assert (request['stage'], request['stage_label'], request['closed']) == ('new', 'Новый', False)
     assert request['account']['url'].endswith('/admin/drivers/12345') and request['unread'] == 0
     assert [(m['direction'], bool(m['file']), m['pending']) for m in created['messages']] == [
         ('out', False, False), ('out', True, False)]
@@ -2213,10 +2244,15 @@ def test_api_requests_flow(api):
     status, listing = api.get('/requests')
     assert listing['unread_requests'] == 1 and listing['items'][0]['unread'] == 1
     assert listing['items'][0]['status'] == 'answered'
-    assert api.get('/requests', user=BORIS)[1]['items'] == []
+    # Коллега по линии видит запрос в списке (все запросы отдела), но «есть новое» — только у автора.
+    boris_list = api.get('/requests', user=BORIS)[1]['items']
+    assert [row['id'] for row in boris_list] == [request['id']] and boris_list[0]['fresh'] is False
+    assert boris_list[0]['can_move'] is False and boris_list[0]['can_take'] is False
     assert len(api.get('/requests', user=HEAD)[1]['items']) == 1
     assert api.get('/requests?mine=1', user=HEAD)[1]['items'] == []
-    assert api.get('/requests/%d' % request['id'], user=BORIS)[0] == 403
+    # Коллега по линии открывает запрос по ссылке (п. 10 IC-370), но статус не меняет.
+    status, seen = api.get('/requests/%d' % request['id'], user=BORIS)
+    assert status == 200 and seen['can_move'] is False and seen['can_take'] is False
 
     status, detail = api.get('/requests/%d' % request['id'])
     assert detail['request']['unread'] == 0 and api.get('/requests')[1]['unread_requests'] == 0
@@ -2235,11 +2271,12 @@ def test_api_requests_flow(api):
     # Закрыть запрос — переносом по доске; автору это не открыто.
     status, body = api.post('/requests/%d/stage' % request['id'], json={'stage': 'resolved'})
     assert (status, body['code']) == (403, 'REQUEST_MOVE_FORBIDDEN')
-    status, moved = api.post('/requests/%d/stage' % request['id'], json={'stage': 'resolved'}, user=HEAD)
+    status, moved = api.post('/requests/%d/stage' % request['id'], json={'stage': 'resolved', 'resolution': 'Готово'},
+                             user=HEAD)
     assert status == 200 and moved['can_move'] is True
     assert (moved['request']['status'], moved['request']['stage_label'], moved['request']['closed']) == (
-        'resolved', 'Решено', True)
-    assert (moved['messages'][-1]['direction'], moved['messages'][-1]['stage_label']) == ('stage', 'Решено')
+        'resolved', 'Решён', True)
+    assert (moved['messages'][-1]['direction'], moved['messages'][-1]['stage_label']) == ('stage', 'Решён')
     assert api.post('/requests/%d/stage' % request['id'], json={'stage': 'bogus'}, user=HEAD)[1]['code'] == 'REQUEST_BAD_STAGE'
     assert api.post('/requests/%d/stage' % request['id'], json={'stage': 'in_work'},
                     user=HEAD)[1]['request']['status'] == 'answered'
@@ -2266,7 +2303,9 @@ def test_api_requests_list(api):
     status, screen = api.get('', user=BOARDER)
     assert status == 200 and screen['department_id'] == TEZ and screen['user_id'] == BOARDER
     assert (screen['can_manage'], screen['can_move'], screen['can_journal']) == (False, True, False)
-    assert [item['label'] for item in screen['request_stages']][:3] == ['Новое обращение', 'В работе', 'Требует информацию']
+    assert [item['label'] for item in screen['request_stages']][:3] == ['Новый', 'В работе', 'Требуется информация']
+    # Промежуточные стадии Битрикс24 у отдела скрыты по умолчанию: основные статусы — пять из ТЗ.
+    assert [item['value'] for item in screen['request_stages'] if item['hidden']] == ['developers', 'analysts', 'two_gis']
     # Настройки, отчёт и журнал отдела — не его.
     assert api.put('/settings', json={'department_id': TEZ, 'enabled': False}, user=BOARDER)[0] == 403
     assert api.get('/report', user=BOARDER)[0] == 403
@@ -2282,17 +2321,19 @@ def test_api_requests_list(api):
     assert listing['counts'] == {stage: 2 if stage == 'new' else 0 for stage in rules.REQUEST_STAGES}
     assert listing['authors'] == [{'id': ANNA, 'name': 'Анна Оператор'}]
     row = listing['items'][1]
-    assert (row['stage'], row['stage_label'], row['created_by_name']) == ('new', 'Новое обращение', 'Анна Оператор')
+    assert (row['stage'], row['stage_label'], row['created_by_name']) == ('new', 'Новый', 'Анна Оператор')
     assert row['account']['tez_id'] == 12345 and row['topic_title'] == 'Заказы → Не приходят заказы'
     # Без ?counts=1 сводки нет — так отвечает и сервер до списка строками: по ней экран узнаёт новый.
     plain = api.get('/requests', user=BOARDER)[1]
     assert 'counts' not in plain and 'authors' not in plain
-    # Оператору — свои запросы, выбирать оператора не из кого; чужому оператору отдела — пусто.
+    # Операторы линии видят все запросы отдела; «только мои» — ?mine=1; автор — фильтром.
     own = api.get('/requests?counts=1')[1]
-    assert [item['id'] for item in own['items']] == [second_id, request_id] and own['authors'] == []
-    assert ids('?author_id=%d' % BORIS, user=ANNA) == [second_id, request_id]
+    assert [item['id'] for item in own['items']] == [second_id, request_id] and own['authors'] == [
+        {'id': ANNA, 'name': 'Анна Оператор'}]
+    assert ids('?author_id=%d' % BORIS, user=ANNA) == []
     boris = api.get('/requests?counts=1', user=BORIS)[1]
-    assert boris['items'] == [] and sum(boris['counts'].values()) == 0
+    assert [item['id'] for item in boris['items']] == [second_id, request_id]
+    assert api.get('/requests?mine=1', user=BORIS)[1]['items'] == []
 
     # Переписка без группы: ведущий доску пишет оператору — у того «непрочитано», а запрос
     # становится свежим по переписке, но не по номеру.
@@ -2327,6 +2368,11 @@ def test_api_requests_list(api):
     # Непонятное значение — фильтра нет, а не ошибка.
     assert ids('?kind=bogus&destination_id=x&author_id=abc&category_id=&from=вчера') == [request_id, second_id]
 
+    # Промежуточные стадии по умолчанию скрыты (основные статусы — пять из ТЗ): перенести туда нельзя,
+    # пока руководитель не вернёт стадию в «Настройках».
+    status, refused = api.post('/requests/%d/stage' % request_id, json={'stage': 'developers'}, user=BOARDER)
+    assert status == 400, refused
+    assert api.put('/settings', user=HEAD, json={'department_id': TEZ, 'stages_hidden': []})[0] == 200
     status, moved = api.post('/requests/%d/stage' % request_id, json={'stage': 'developers'}, user=BOARDER)
     assert status == 200 and moved['request']['stage_label'] == 'Передано разработчикам'
     assert moved['request']['stage_changed_by_name'] == 'Ведущий Доски'
@@ -2348,7 +2394,7 @@ def test_api_management(api):
     assert screen['head'] == {'name': 'Глава Теза', 'has_telegram': True}
     assert screen['destinations'][0]['chat_id'] == CHAT_FINANCE and 'all_departments' not in screen
     status, screen = api.get('')
-    assert screen['can_manage'] is False and screen['settings'] == {'enabled': True}
+    assert screen['can_manage'] is False and screen['settings'] == {'enabled': True, 'destination_required': False}
     assert 'groups' not in screen and 'chats' not in screen and 'chat_id' not in screen['destinations'][0]
     assert any(item['id'] == OP and not item['provided'] for item in api.get('', user=SUPER)[1]['all_departments'])
 
@@ -2469,7 +2515,8 @@ def test_api_settings_editor(api, monkeypatch):
     head = api.get('', user=HEAD)[1]
     assert (head['can_settings'], head['can_manage']) == (True, True)
     operator = api.get('')[1]
-    assert operator['can_settings'] is False and operator['settings'] == {'enabled': True}
+    assert operator['can_settings'] is False
+    assert operator['settings'] == {'enabled': True, 'destination_required': False}
 
     # Все четыре блока: карточка в телефоне, причины, адресаты, алерты.
     status, body = api.put('/settings', user=BOARDER, json={
@@ -2499,6 +2546,227 @@ def test_api_settings_editor(api, monkeypatch):
     assert api.get('/journal', user=BOARDER)[1]['own_only'] is True
     # Выдать раздел другому отделу — только администратору компании.
     assert api.post('/departments', user=BOARDER, json={'department_id': OP})[0] == 403
+
+
+def test_api_reason_links_for_destination_and_type(api):
+    """«Ветки причин» (владелец, 17.12.2026: «сделай выбор категорий более удобным»): отдел и тип
+    привязываются к веткам дерева причин своего отдела — окно запроса подставляет их по причине
+    карточки. Привязки видит и оператор (они нужны окну), править — тот, кто правит настройки."""
+    w = api.w
+    status, body = api.patch('/destinations/%d' % w.finance, user=HEAD, json={'category_ids': [w.money, w.money]})
+    assert status == 200
+    finance = next(item for item in body['destinations'] if item['id'] == w.finance)
+    assert finance['category_ids'] == [w.money]
+    status, body = api.post('/types', user=HEAD, json={'destination_id': w.finance, 'title': 'Не пришла выплата',
+                                                       'category_ids': [w.money]})
+    assert status == 201
+    finance = next(item for item in body['destinations'] if item['id'] == w.finance)
+    created = next(item for item in finance['types'] if item['title'] == 'Не пришла выплата')
+    assert created['category_ids'] == [w.money]
+    # Привязки уходят и в телефон: по ним окно запроса подставляет отдел и тип.
+    state = api.get('/phone/state')[1]
+    phone_finance = next(item for item in state['destinations'] if item['id'] == w.finance)
+    assert phone_finance['category_ids'] == [w.money]
+    assert next(item for item in phone_finance['types'] if item['id'] == created['id'])['category_ids'] == [w.money]
+    # Снять привязку — пустым списком; правка других полей привязку не трогает.
+    status, body = api.patch('/types/%d' % created['id'], user=HEAD, json={'title': 'Выплата'})
+    assert status == 200
+    status, body = api.patch('/types/%d' % created['id'], user=HEAD, json={'category_ids': []})
+    finance = next(item for item in body['destinations'] if item['id'] == w.finance)
+    assert next(item for item in finance['types'] if item['id'] == created['id'])['category_ids'] == []
+    # Причина чужого отдела или несуществующая — отказ полем, ничего не сохраняется.
+    with w.db._get_cursor() as cursor:
+        foreign = queries.create_category(cursor, OP, title='Чужая', parent_id=None, by=SUPER, now=w.clock())
+    for bad in ([foreign], [987654], 'x'):
+        status, body = api.patch('/destinations/%d' % w.finance, user=HEAD, json={'category_ids': bad})
+        assert (status, body['code']) == (400, 'CLIENT_CARDS_BAD_CATEGORIES'), bad
+    status, body = api.post('/types', user=HEAD, json={'destination_id': w.finance, 'title': 'Другой',
+                                                       'category_ids': [foreign]})
+    assert (status, body['code']) == (400, 'CLIENT_CARDS_BAD_CATEGORIES')
+    assert next(item for item in api.get('', user=HEAD)[1]['destinations']
+                if item['id'] == w.finance)['category_ids'] == [w.money]
+    # Оператор настроек не правит.
+    assert api.patch('/destinations/%d' % w.finance, user=ANNA, json={'category_ids': []})[0] == 404
+
+
+def _two_reasons(w, ctx, key):
+    """Карточка с двумя причинами одной ветки: «Не приходят заказы» и «Отмена заказа»."""
+    card_id = _ready_card(w, ctx, key=key)
+    w.svc.save_card(ctx, card_id, {'topics': [{'category_id': w.orders, 'subcategory_id': w.no_orders},
+                                              {'category_id': w.orders, 'subcategory_id': w.cancel}]})
+    return card_id
+
+
+def test_api_request_per_reason(api):
+    """Запрос на каждую причину карточки (владелец, 17.12.2026: «отдельный запрос на каждую
+    причину»): у каждого запроса своя причина; без неё — первая; не из карточки — отказ."""
+    w = api.w
+    card_id = _two_reasons(w, w.ctx(ANNA), 'per-reason')
+    status, first = api.post('/requests', json={'card_id': card_id, 'body': 'Не приходят заказы второй день',
+                                                'topic': {'category_id': w.orders, 'subcategory_id': w.no_orders}})
+    assert status == 201 and first['request']['topic_title'] == 'Заказы → Не приходят заказы'
+    status, second = api.post('/requests', json={'card_id': card_id, 'body': 'Отменил заказ по ошибке',
+                                                 'topic': {'category_id': w.orders, 'subcategory_id': w.cancel}})
+    assert status == 201 and second['request']['topic_title'] == 'Заказы → Отмена заказа'
+    assert (second['request']['topic_category_id'], second['request']['topic_subcategory_id']) == (w.orders, w.cancel)
+    assert first['request']['id'] != second['request']['id']
+    # Без причины — первая причина карточки, как до 17.12.
+    status, plain = api.post('/requests', json={'card_id': card_id, 'body': 'Ещё вопрос по заказу'})
+    assert status == 201 and plain['request']['topic_subcategory_id'] == w.no_orders
+    # Причины нет в карточке — отказ, запрос не создаётся.
+    before = len(api.get('/requests?counts=1', user=HEAD)[1]['items'])
+    status, body = api.post('/requests', json={'card_id': card_id, 'body': 'Выплата',
+                                               'topic': {'category_id': w.money}})
+    assert (status, body['code']) == (400, 'REQUEST_BAD_TOPIC')
+    assert len(api.get('/requests?counts=1', user=HEAD)[1]['items']) == before
+
+
+def test_api_join_request_one_thread_and_notices(api):
+    """«Присоединиться к запросу» (17.12.2026): коллега по линии присоединяется — пишет в общую
+    переписку и получает уведомления о новом; вышел — больше не участник. Запрос без отдела
+    будит ведущих доску поимённо (ООЗ): его иначе никто не заметит."""
+    w = api.w
+    card_id = _ready_card(w, w.ctx(ANNA), key='join')
+    status, created = api.post('/requests', json={'card_id': card_id, 'body': 'Водитель не видит заказы'})
+    request_id = created['request']['id']
+    with w.db._get_cursor() as cursor:
+        cursor.execute("SELECT user_id, kind FROM client_card_request_notices WHERE request_id = %s", (request_id,))
+        assert cursor.fetchall() == [(BOARDER, rules.NOTICE_NEW)]
+    # Коллега по линии видит запрос и может присоединиться; автор — нет.
+    status, detail = api.get('/requests/%d' % request_id, user=BORIS)
+    assert status == 200 and (detail['can_join'], detail['joined']) == (True, False)
+    assert api.get('/requests/%d' % request_id)[1]['can_join'] is False
+    status, detail = api.post('/requests/%d/join' % request_id, user=BORIS)
+    assert status == 200 and detail['joined'] is True and detail['can_join'] is False
+    assert detail['participants'] == [{'user_id': BORIS, 'name': 'Борис Оператор'}]
+    assert detail['messages'][-1]['event_label'] == rules.EVENT_LABELS[rules.EVENT_JOINED]
+    # Повтор — без второй строки истории.
+    assert api.post('/requests/%d/join' % request_id, user=BORIS)[1]['messages'][-1]['id'] == detail['messages'][-1]['id']
+    # Ведущий доску отвечает — участнику «новое в запросе».
+    assert api.post('/requests/%d/reply' % request_id, json={'body': 'Проверяем аккаунт'}, user=BOARDER)[0] == 200
+    with w.db._get_cursor() as cursor:
+        cursor.execute("""SELECT kind FROM client_card_request_notices
+                           WHERE request_id = %s AND user_id = %s AND seen_at IS NULL""", (request_id, BORIS))
+        assert [row[0] for row in cursor.fetchall()] == [rules.NOTICE_UPDATE]
+    # Участник пишет в общую переписку; в списке видно, сколько участников и что он среди них.
+    status, written = api.post('/requests/%d/reply' % request_id, user=BORIS,
+                               json={'body': 'Водитель перезвонил — заказов всё ещё нет'})
+    assert status == 200 and written['messages'][-1]['body'] == 'Водитель перезвонил — заказов всё ещё нет'
+    row = next(item for item in api.get('/requests', user=BORIS)[1]['items'] if item['id'] == request_id)
+    assert (row['participants_count'], row['joined']) == (1, True)
+    # Вышел — не участник; запрос ему по-прежнему виден как коллеге по линии.
+    status, left = api.delete('/requests/%d/join' % request_id, user=BORIS)
+    assert status == 200 and (left['joined'], left['participants'], left['can_join']) == (False, [], True)
+    # Чужой отдел запрос не видит и присоединиться не может.
+    assert api.post('/requests/%d/join' % request_id, user=OUTSIDER)[0] == 403
+
+
+def test_api_correct_topic_and_corrections_report(api, monkeypatch):
+    """Исправление причины (владелец, 17.12.2026: «для ООЗ — редактирования категорий после
+    выбора опера»): причина меняется у запроса и в обращении; ошибка оператора — в отчёт
+    «Ошибки в категориях» руководителю. Автор себя не исправляет; правится только самый глубокий уровень."""
+    monkeypatch.setattr(access, 'CATEGORY_USER_IDS', {'tez': (BOARDER,)})
+    w = api.w
+    anna = w.ctx(ANNA)
+    card_id = _ready_card(w, anna, key='topic-fix')
+    status, created = api.post('/requests', json={'card_id': card_id, 'body': 'Отмена заказа не проходит'})
+    request_id = created['request']['id']
+    assert api.get('/requests/%d' % request_id, user=BOARDER)[1]['can_correct_topic'] is True
+    assert api.get('/requests/%d' % request_id)[1]['can_correct_topic'] is False
+    assert api.post('/requests/%d/topic' % request_id,
+                    json={'category_id': w.orders, 'subcategory_id': w.cancel})[0] == 403
+    status, body = api.post('/requests/%d/topic' % request_id, user=BOARDER, json={'category_id': w.orders})
+    assert (status, body['code']) == (400, 'REQUEST_BAD_TOPIC')
+    status, fixed = api.post('/requests/%d/topic' % request_id, user=BOARDER,
+                             json={'category_id': w.orders, 'subcategory_id': w.cancel})
+    assert status == 200 and fixed['request']['topic_title'] == 'Заказы → Отмена заказа'
+    event = fixed['messages'][-1]
+    assert event['event_label'] == rules.EVENT_LABELS[rules.EVENT_TOPIC_CORRECTED]
+    assert event['note'] == '«Заказы → Не приходят заказы» → «Заказы → Отмена заказа»'
+    # Обращение исправлено вместе с запросом: отчёты по причинам считают исправленное.
+    with w.db._get_cursor() as cursor:
+        cursor.execute("SELECT category_id, subcategory_id FROM client_card_topics WHERE card_id = %s", (card_id,))
+        assert cursor.fetchall() == [(w.orders, w.cancel)]
+    # Та же причина ещё раз — ничего не меняется, второй строки ошибки нет.
+    api.post('/requests/%d/topic' % request_id, user=BOARDER, json={'category_id': w.orders, 'subcategory_id': w.cancel})
+    status, report = api.get('/report/corrections', user=HEAD)
+    assert status == 200 and report['total'] == 1
+    item = report['items'][0]
+    assert (item['request_id'], item['operator_id'], item['operator_name']) == (request_id, ANNA, 'Анна Оператор')
+    assert (item['from_title'], item['to_title'], item['corrected_by_name']) == (
+        'Заказы → Не приходят заказы', 'Заказы → Отмена заказа', 'Ведущий Доски')
+    assert report['operators'] == [{'operator_id': ANNA, 'name': 'Анна Оператор', 'corrections': 1, 'requests': 1}]
+    assert report['pairs'] == [{'from_title': 'Заказы → Не приходят заказы', 'to_title': 'Заказы → Отмена заказа',
+                                'count': 1}]
+    # Отчёт — руководителю отдела; выгрузка — xlsx с тремя листами.
+    assert api.get('/report/corrections', user=BOARDER)[0] == 403
+    status, response = api.get('/report/corrections/export', user=HEAD)
+    assert status == 200 and response.mimetype == XLSX
+    book = load_workbook(BytesIO(response.get_data()))
+    assert book.sheetnames == ['По операторам', 'Исправления', 'Частые ошибки']
+    assert book['Исправления']['B2'].value == request_id
+
+
+def test_api_topics_by_city_and_requests_export(api):
+    """«Тематика по городам» (для главы Тез КЦ) и выгрузка запросов списком (для главы ООЗ),
+    владелец, 17.12.2026."""
+    w = api.w
+    anna = w.ctx(ANNA)
+    for key, city in (('city-1', 'Алматы'), ('city-2', 'Алматы'), ('city-3', 'Астана')):
+        card_id = _ready_card(w, anna, key=key)
+        w.svc.save_card(anna, card_id, {'city': city})
+        w.svc.call_event(anna, card_id, 'ended')
+        w.svc.complete_card(anna, card_id)
+        api.post('/requests', json={'card_id': card_id, 'body': 'Нет заказов, город %s' % city})
+    status, report = api.get('/report/cities', user=HEAD)
+    assert status == 200
+    cards = report['cards']
+    assert [(item['city'], item['count']) for item in cards['cities']] == [('Алматы', 2), ('Астана', 1)]
+    orders = cards['tree'][0]
+    assert (orders['title'], orders['total'], orders['cities']) == ('Заказы', 3, {'Алматы': 2, 'Астана': 1})
+    assert orders['children'][0]['title'] == 'Не приходят заказы'
+    requests = report['requests']
+    assert requests['total'] == 3 and requests['unknown'] == 0
+    assert requests['tree'][0]['cities'] == {'Алматы': 2, 'Астана': 1}
+    assert api.get('/report/cities', user=BOARDER)[0] == 403
+    status, response = api.get('/report/cities/export', user=HEAD)
+    assert status == 200 and response.mimetype == XLSX
+    book = load_workbook(BytesIO(response.get_data()))
+    assert book.sheetnames == ['Обращения', 'Запросы']
+    sheet = book['Обращения']
+    assert [sheet.cell(row=4, column=column).value for column in (1, 2, 3, 4)] == ['Тематика', 'Алматы', 'Астана', 'Всего']
+    # Выгрузка запросов: ведущему доску — все запросы отдела; оператору — нельзя.
+    status, response = api.get('/requests/export', user=BOARDER)
+    assert status == 200 and response.mimetype == XLSX
+    sheet = load_workbook(BytesIO(response.get_data()))['Запросы']
+    assert sheet['A1'].value == '№ запроса' and sheet['J1'].value == 'Тематика (причина)'
+    assert sheet.max_row >= 4 and sheet['J2'].value == 'Заказы → Не приходят заказы'
+    assert sheet['B2'].number_format == 'dd.mm.yyyy hh:mm'
+    assert api.get('/requests/export')[0] == 403
+
+
+def test_api_notify_sound_and_category_editors(api, monkeypatch):
+    """Звук уведомлений и мелодия — каждому свои; Telegram — только по тумблеру. ООЗ правит причины,
+    но не остальные настройки (владелец, 17.12.2026)."""
+    w = api.w
+    state = api.get('/notify')[1]
+    assert state['sound'] == {'enabled': True, 'name': 'chime',
+                              'options': [{'value': name, 'label': rules.SOUND_LABELS[name]} for name in rules.SOUND_NAMES]}
+    assert state['kinds'] == []
+    status, saved = api.put('/notify', json={'sound': {'enabled': False, 'name': 'rise'}})
+    assert status == 200 and (saved['sound']['enabled'], saved['sound']['name']) == (False, 'rise')
+    assert saved['kinds'] == []
+    assert api.put('/notify', json={'sound': {'name': 'гимн'}})[1]['code'] == 'NOTIFY_BAD_SOUND'
+    # Новое по запросам, к которым присоединился, — в Telegram может включить любой в разделе.
+    assert rules.NOTICE_UPDATE in [item['value'] for item in state['available']]
+
+    monkeypatch.setattr(access, 'CATEGORY_USER_IDS', {'tez': (BOARDER,)})
+    screen = api.get('', user=BOARDER)[1]
+    assert (screen['can_categories'], screen['can_settings']) == (True, False)
+    status, body = api.post('/categories', user=BOARDER, json={'department_id': TEZ, 'title': 'Регистрация'})
+    assert status == 201 and body['categories'][-1]['title'] == 'Регистрация'
+    assert api.put('/settings', user=BOARDER, json={'department_id': TEZ, 'wrapup_sec': 30})[0] == 403
+    assert api.post('/categories', user=SALES, json={'department_id': TEZ, 'title': 'Нельзя'})[0] == 403
 
 
 def test_api_card_record(api):
@@ -2575,3 +2843,355 @@ def test_api_journal_and_report(api):
     status, response = api.get('/report/export?from=2026-11-12&to=2026-11-12', user=HEAD)
     assert status == 200 and response.mimetype == routes.XLSX_MIME and response.data[:2] == b'PK'
     assert 'attachment' in response.headers['Content-Disposition']
+
+
+# ─── Запросы между отделами (IC-370) ─────────────────────────────────────────
+
+EXEC_ONE, EXEC_TWO, L2_LEAD = 70, 71, 72
+
+
+def _l2(w, *, accept=15, resolve=120, pause=True, chat=None, types=True):
+    """Отдел-получатель «L2»: два исполнителя и руководитель (все — из ООЗ, не из Тез КЦ),
+    сроки и тип «Возврат средств» со своими полями и обязательным номером заказа."""
+    with w.db._get_cursor() as cursor:
+        cursor.execute("""
+            INSERT INTO users (id, name, role, status, department_id, telegram_id) VALUES
+                (70, 'Исполнитель Один', 'operator', 'working', 2008, 700070),
+                (71, 'Исполнитель Два', 'operator', 'working', 2008, NULL),
+                (72, 'Руководитель Эл-Два', 'sv', 'working', 2008, 700072)
+            ON CONFLICT (id) DO NOTHING
+        """)
+        destination = queries.create_destination(
+            cursor, TEZ, {'title': 'L2', 'chat_id': chat, 'chat_title': 'Тез · L2' if chat else None,
+                          'accept_min': accept, 'resolve_min': resolve, 'pause_on_info': pause},
+            by=HEAD, now=w.clock())
+        queries.set_destination_members(cursor, destination, [(EXEC_ONE, 'executor'), (EXEC_TWO, 'executor'),
+                                                              (L2_LEAD, 'lead')], by=HEAD, now=w.clock())
+        type_id = None
+        if types:
+            type_id = queries.create_request_type(cursor, destination, {
+                'title': 'Возврат средств', 'order_required': True,
+                'fields': rules.normalize_type_fields([
+                    {'label': 'Сумма', 'kind': 'number', 'required': True},
+                    {'label': 'Способ', 'kind': 'choice', 'options': ['Карта', 'Наличные']}])},
+                by=HEAD, now=w.clock())
+    return destination, type_id
+
+
+def _notices(w, request_id):
+    with w.db._get_cursor() as cursor:
+        cursor.execute("""
+            SELECT user_id, kind, seen_at IS NULL FROM client_card_request_notices
+             WHERE request_id = %s ORDER BY user_id, kind
+        """, (request_id,))
+        return cursor.fetchall()
+
+
+def test_ic370_queue_take_assign_pause_close_reopen_transfer(world):
+    w = world
+    anna, boris = w.ctx(ANNA), w.ctx(BORIS)
+    l2, refund = _l2(w)
+    card_id = _ready_card(w, anna)
+    w.svc.save_card(anna, card_id, {'city': 'Алматы'})
+
+    # Отдел с типами: без типа нельзя; у типа — свои обязательные поля и номер заказа. Всё сразу.
+    with pytest.raises(CardError) as error:
+        _request(w, anna, card_id, destination_id=l2)
+    assert error.value.code == 'REQUEST_EMPTY' or error.value.fields == {'type': 'Выберите тип запроса'}
+    with pytest.raises(CardError) as error:
+        _request(w, anna, card_id, destination_id=l2, type_id=refund, field_values={'f2': 'Чек'}, body='ок')
+    assert set(error.value.fields) == {'body', 'field:f1', 'field:f2', 'order_number'}
+    assert error.value.code == 'REQUEST_INVALID'
+
+    detail, error = _request(w, anna, card_id, destination_id=l2, type_id=refund, order_number=' 55 01 ',
+                             field_values={'f1': '1 500', 'f2': 'карта'})
+    request = detail['request']
+    assert error is None and request['stage'] == rules.STAGE_NEW and request['delivery_status'] == rules.DELIVERY_NONE
+    assert (request['type_title'], request['order_number'], request['city']) == ('Возврат средств', '5501', 'Алматы')
+    assert [(f['label'], f['value']) for f in request['fields']] == [('Сумма', '1500'), ('Способ', 'Карта')]
+    assert request['accept_due_at'] == w.clock() + timedelta(minutes=15)
+    assert request['resolve_due_at'] == w.clock() + timedelta(minutes=120)
+    rid = request['id']
+    # Новый запрос — всем людям отдела; в Telegram-группу не уходит (её у отдела нет).
+    assert _notices(w, rid) == [(EXEC_ONE, 'new', True), (EXEC_TWO, 'new', True), (L2_LEAD, 'new', True)]
+    assert w.outbox.messages == []
+
+    one, two, lead = w.ctx(EXEC_ONE), w.ctx(EXEC_TWO), w.ctx(L2_LEAD)
+    # Люди L2 видят запрос в списке (они из другого отдела портала); чужой отдел — нет; коллега по
+    # линии видит все запросы отдела, но вести его не может.
+    assert [row['id'] for row in w.svc.list_requests(one)[0]] == [rid]
+    assert w.svc.list_requests(w.ctx(OUTSIDER))[0] == [] and [row['id'] for row in w.svc.list_requests(boris)[0]] == [rid]
+    assert w.svc.request_detail(boris, rid)['can_move'] is False
+    seen = w.svc.request_detail(two, rid)
+    assert seen['can_take'] is True and seen['can_act'] is False and seen['can_move'] is False
+    with pytest.raises(CardError):
+        w.svc.reply(two, rid, body='Я посмотрю')  # сначала «Принять в работу»
+
+    w.clock.tick(minutes=5)
+    taken = w.svc.take_request(one, rid)
+    assert taken['request']['assignee_id'] == EXEC_ONE and taken['request']['stage'] == rules.STAGE_IN_WORK
+    assert taken['request']['accepted_at'] == w.clock()
+    with pytest.raises(CardError) as error:
+        w.svc.take_request(two, rid)
+    assert (error.value.code, error.value.status) == ('REQUEST_TAKEN', 409) and 'Исполнитель Один' in error.value.message
+    # «Новый» больше не зовёт никого: запрос уже взяли.
+    assert all(not unseen for _user, kind, unseen in _notices(w, rid) if kind == 'new')
+    events = [(m['body'], m['author_name']) for m in taken['messages'] if m['direction'] == rules.MESSAGE_EVENT]
+    assert events == [(rules.EVENT_TAKEN, 'Исполнитель Один')]
+
+    # Ответ исполнителя в портале — автору «непрочитано»; ответ автора — исполнителю уведомление.
+    w.svc.reply(one, rid, body='Пришлите скрин выплаты')
+    with w.db._get_cursor() as cursor:
+        assert queries.unread_total(cursor, ANNA) == 1
+    w.svc.reply(anna, rid, body='Скрин в чате водителя')
+    assert (EXEC_ONE, 'reply', True) in _notices(w, rid)
+    assert [row['notice'] for row in w.svc.requests_page(one)['rows']] == [True]
+    w.svc.request_detail(one, rid)
+    assert (EXEC_ONE, 'reply', True) not in _notices(w, rid)
+
+    # «Требуется информация» в отделе с паузой останавливает срок решения; выход сдвигает его.
+    paused = w.svc.set_request_stage(one, rid, rules.STAGE_NEEDS_INFO)['request']
+    assert paused['paused_at'] == w.clock()
+    w.clock.tick(minutes=40)
+    resumed = w.svc.set_request_stage(one, rid, rules.STAGE_IN_WORK)['request']
+    assert resumed['paused_at'] is None
+    assert resumed['resolve_due_at'] == request['resolve_due_at'] + timedelta(minutes=40)
+
+    # Руководитель отдела переназначает; назначенному — уведомление, в истории — кому.
+    reassigned = w.svc.assign_request(lead, rid, EXEC_TWO)
+    assert reassigned['request']['assignee_name'] == 'Исполнитель Два'
+    assert (EXEC_TWO, 'assigned', True) in _notices(w, rid)
+    assert [(m['body'], m['note']) for m in reassigned['messages']
+            if m['direction'] == rules.MESSAGE_EVENT][-1] == (rules.EVENT_ASSIGNED, 'Исполнитель Два')
+    with pytest.raises(CardError) as error:
+        w.svc.assign_request(lead, rid, OUTSIDER)
+    assert error.value.code == 'REQUEST_BAD_ASSIGNEE'
+    # Прежний ответственный больше не ведёт запрос.
+    assert w.svc.request_detail(one, rid)['can_move'] is False
+
+    # Закрыть — только с результатом; автору «непрочитано», уведомления по запросу гаснут.
+    with pytest.raises(CardError):
+        w.svc.set_request_stage(two, rid, rules.STAGE_RESOLVED, resolution='ок')
+    closed = w.svc.set_request_stage(two, rid, rules.STAGE_RESOLVED, resolution='Возврат 1500 ₸ проведён')
+    assert closed['request']['resolution'] == 'Возврат 1500 ₸ проведён'
+    stage_row = [m for m in closed['messages'] if m['direction'] == rules.MESSAGE_STAGE][-1]
+    assert (stage_row['body'], stage_row['note']) == (rules.STAGE_RESOLVED, 'Возврат 1500 ₸ проведён')
+    assert all(not unseen for _user, _kind, unseen in _notices(w, rid))
+
+    # Автор возвращает в работу: к тому же ответственному, счётчик возвратов, новый срок решения.
+    with pytest.raises(CardError):
+        w.svc.reopen_request(boris, rid)
+    w.clock.tick(minutes=10)
+    reopened = w.svc.reopen_request(anna, rid, note='Деньги так и не пришли')
+    assert reopened['request']['stage'] == rules.STAGE_IN_WORK and reopened['request']['assignee_id'] == EXEC_TWO
+    assert reopened['request']['reopen_count'] == 1 and reopened['request']['resolution'] is None
+    assert reopened['request']['resolve_due_at'] == w.clock() + timedelta(minutes=120)
+    assert (EXEC_TWO, 'reply', True) in _notices(w, rid)
+
+    # Передача в другой отдел: «Новый», без ответственного, сроки — по новому отделу; у «Финансов»
+    # есть группа — запрос уходит туда, история и переписка остаются при запросе.
+    moved, error = w.svc.transfer_request(two, rid, w.finance, note='Это к финансам')
+    # Исполнитель L2 в «Финансах» не состоит — запрос ему больше не виден: в ответе только итог.
+    assert error is None and moved['left'] is True and moved['messages'] == []
+    request_after = moved['request']
+    assert (request_after['destination_id'], request_after['stage'], request_after['assignee_id']) == \
+        (w.finance, rules.STAGE_NEW, None)
+    assert request_after['accept_due_at'] is None and request_after['delivery_status'] == 'sent'
+    assert w.outbox.messages[-1]['chat_id'] == CHAT_FINANCE and 'Возврат средств' in w.outbox.messages[-1]['text']
+    history = w.svc.request_detail(w.ctx(HEAD), rid)['messages']
+    transferred = [m for m in history if m['direction'] == rules.MESSAGE_EVENT
+                   and m['body'] == rules.EVENT_TRANSFERRED][-1]
+    assert transferred['note'] == 'L2 → Финансы\nЭто к финансам'
+    # L2 запрос больше не видит; ответ из группы «Финансов» находит запрос.
+    with pytest.raises(CardError):
+        w.svc.request_detail(two, rid)
+    root = w.outbox.messages[-1]['message_id']
+    assert w.svc.ingest_group_reply(chat_id=CHAT_FINANCE, reply_to_message_id=root,
+                                    message={'message_id': 9001, 'text': 'Проверим', 'from': {'id': 5}}) == \
+        {'request_id': rid}
+
+
+def test_ic370_destination_required_and_portal_only_request(world):
+    w = world
+    anna = w.ctx(ANNA)
+    l2, _refund = _l2(w, types=False)
+    card_id = _ready_card(w, anna)
+    with w.db._get_cursor() as cursor:
+        queries.save_settings(cursor, TEZ, {'destination_required': True}, by=HEAD, by_name='Глава', now=w.clock())
+    with pytest.raises(CardError) as error:
+        _request(w, anna, card_id, destination_id=None)
+    assert error.value.fields == {'destination': 'Выберите отдел, которому адресован запрос'}
+    detail, error = _request(w, anna, card_id, destination_id=l2)
+    assert error is None and detail['request']['type_id'] is None and detail['request']['accept_due_at'] is not None
+
+
+def test_ic370_overdue_notices_once_and_telegram_copies(world):
+    w = world
+    anna = w.ctx(ANNA)
+    l2, refund = _l2(w)
+    # Исполнитель Один включил себе Telegram о новых запросах и просрочке; руководитель — о просрочке.
+    w.svc.save_notify_settings(w.ctx(EXEC_ONE), ['new', 'overdue', 'answer'])
+    w.svc.save_notify_settings(w.ctx(L2_LEAD), ['overdue'])
+    assert w.svc.notify_settings(w.ctx(EXEC_ONE))['kinds'] == ['new', 'overdue']  # «ответы автору» — не его
+    card_id = _ready_card(w, anna)
+    rid = _request(w, anna, card_id, destination_id=l2, type_id=refund, order_number='1',
+                   field_values={'f1': '10'})[0]['request']['id']
+    sent = []
+    stats = w.svc.watch(send=lambda chat_id, text: (sent.append((chat_id, text)) or ({'message_id': 1}, None)))
+    assert stats == {'overdue': 0, 'sent': 1, 'failed': 0}
+    assert sent[0][0] == 700070 and '🆕 Новый запрос' in sent[0][1] and '№%d' % rid in sent[0][1]
+
+    # Срок принятия прошёл: руководителю (и только ему — ответственного ещё нет), один раз.
+    w.clock.tick(minutes=16)
+    sent.clear()
+    stats = w.svc.watch(send=lambda chat_id, text: (sent.append((chat_id, text)) or ({'message_id': 1}, None)))
+    assert stats['overdue'] == 1 and [chat for chat, _text in sent] == [700072]
+    assert (L2_LEAD, 'overdue', True) in _notices(w, rid) and (EXEC_ONE, 'overdue', True) not in _notices(w, rid)
+    assert w.svc.watch(send=lambda *_args: ({'message_id': 1}, None))['overdue'] == 0
+    listed = w.svc.requests_page(w.ctx(L2_LEAD), filters={'overdue': True})['rows']
+    assert [row['id'] for row in listed] == [rid]
+
+    # Взяли с опозданием, срок решения тоже прошёл: ответственному и руководителю.
+    w.svc.take_request(w.ctx(EXEC_ONE), rid)
+    w.clock.tick(minutes=121)
+    stats = w.svc.watch(send=lambda chat_id, text: (sent.append((chat_id, text)) or ({'message_id': 1}, None)))
+    assert stats['overdue'] == 1
+    with w.db._get_cursor() as cursor:
+        cursor.execute("SELECT accept_overdue_at IS NOT NULL, resolve_overdue_at IS NOT NULL "
+                       "FROM client_card_requests WHERE id = %s", (rid,))
+        assert cursor.fetchone() == (True, True)
+    assert (EXEC_ONE, 'overdue', True) in _notices(w, rid)
+    # Бейдж колокола: у руководителя — запрос со строкой «Срок прошёл».
+    from notifications import sources
+    with w.db._get_cursor() as cursor:
+        total, items = sources.client_cards(cursor, {'user_id': L2_LEAD}, 10)
+    assert total == 1 and items[0]['tone'] == 'warning' and 'Срок прошёл' in items[0]['body']
+
+
+def test_ic370_analytics_and_open_requests_of_the_client(world):
+    w = world
+    anna = w.ctx(ANNA)
+    l2, refund = _l2(w)
+    card_id = _ready_card(w, anna)
+    fields = {'type_id': refund, 'order_number': '1', 'field_values': {'f1': '5'}}
+    first = _request(w, anna, card_id, destination_id=l2, **fields)[0]['request']['id']
+    second = _request(w, anna, card_id, destination_id=l2, **fields)[0]['request']['id']
+    third = _request(w, anna, card_id, destination_id=w.finance)[0]['request']['id']
+    one = w.ctx(EXEC_ONE)
+    w.clock.tick(minutes=10)
+    w.svc.take_request(one, first)
+    w.clock.tick(minutes=50)
+    w.svc.set_request_stage(one, first, rules.STAGE_RESOLVED, resolution='Готово')
+    w.svc.reopen_request(anna, first)
+    w.svc.set_request_stage(one, first, rules.STAGE_RESOLVED, resolution='Готово окончательно')
+    w.clock.tick(minutes=30)
+    w.svc.watch(send=lambda *_args: ({'message_id': 1}, None))  # second не приняли за 15 минут
+
+    # Открытые запросы по человеку из карточки (п. 10): закрытый первый — нет.
+    rows, _names, _labels = w.svc.open_requests_for_card(anna, card_id)
+    assert [row['id'] for row in rows] == [third, second]
+
+    start, end = w.clock() - timedelta(days=1), w.clock() + timedelta(days=1)
+    data = w.svc.analytics(w.ctx(HEAD), TEZ, date_from=start, date_to=end)
+    assert (data['total']['received'], data['total']['resolved'], data['total']['open']) == (3, 1, 2)
+    assert data['total']['reopens'] == 1 and data['total']['overdue_ever'] == 1
+    assert data['total']['accept_median'] == 600 and data['total']['resolve_median'] == 3600
+    by_destination = {item['title']: item['received'] for item in data['destination']}
+    assert by_destination == {'L2': 2, 'Финансы': 1}
+    assert {item['title'] for item in data['type']} == {'Возврат средств', 'Без типа'}
+    assert {item['title']: item['resolved'] for item in data['assignee']} == {'Исполнитель Один': 1, 'Не приняты': 0}
+    # Руководителю L2 — только его отдел; исполнителю аналитика не открыта.
+    lead_data = w.svc.analytics(w.ctx(L2_LEAD), TEZ, date_from=start, date_to=end)
+    assert lead_data['total']['received'] == 2
+    with pytest.raises(CardError):
+        w.svc.analytics(one, TEZ, date_from=start, date_to=end)
+
+
+def test_ic370_api_settings_types_and_actions(api):
+    w = api.w
+    _l2(w, types=False)
+    status, screen = api.get('', user=HEAD)
+    l2 = next(item for item in screen['destinations'] if item['title'] == 'L2')
+    # Руководитель первым, дальше по имени.
+    assert [m['user_id'] for m in l2['members']] == [L2_LEAD, EXEC_TWO, EXEC_ONE]
+    assert screen['stage_defaults'][0] == {'value': 'new', 'label': 'Новый', 'hideable': False}
+    # Руководитель видит все запросы отдела; руководитель L2 — только запросы L2: фильтр отделов у него свой.
+    assert (screen['sees_all_requests'], screen['my_queue_ids']) == (True, [])
+    status, lead_screen = api.get('', user=L2_LEAD)
+    assert status == 200 and (lead_screen['sees_all_requests'], lead_screen['my_queue_ids']) == (False, [l2['id']])
+    # Сроки и люди отдела — в одной правке; уволенных и несуществующих в отдел не берём.
+    status, body = api.patch('/destinations/%d' % l2['id'], user=HEAD, json={
+        'accept_min': '30', 'resolve_min': '', 'pause_on_info': False,
+        'members': [{'user_id': EXEC_ONE, 'role': 'lead'}, {'user_id': 999}]})
+    assert status == 200
+    l2 = next(item for item in body['destinations'] if item['title'] == 'L2')
+    assert (l2['accept_min'], l2['resolve_min'], l2['pause_on_info']) == (30, None, False)
+    assert [(m['user_id'], m['role']) for m in l2['members']] == [(EXEC_ONE, 'lead')]
+    assert api.patch('/destinations/%d' % l2['id'], user=HEAD, json={'accept_min': 'час'})[0] == 400
+    assert api.patch('/destinations/%d' % l2['id'], user=ANNA, json={'accept_min': 10})[0] == 404
+    # Типы: поля проверяются, по типу с запросами удалить нельзя — только скрыть.
+    status, body = api.post('/types', user=HEAD, json={'destination_id': l2['id'], 'title': 'Возврат',
+                                                       'fields': [{'label': 'Сумма', 'kind': 'number', 'required': True}],
+                                                       'files_required': True})
+    assert status == 201
+    refund = next(item for item in body['destinations'] if item['id'] == l2['id'])['types'][0]
+    assert refund['fields'][0]['key'] == 'f1' and refund['files_required'] is True
+    status, body = api.post('/types', user=HEAD, json={'destination_id': l2['id'], 'title': 'Х',
+                                                       'fields': [{'label': 'В', 'kind': 'choice', 'options': ['1']}]})
+    assert status == 400 and body['code'] == 'CLIENT_CARDS_BAD_FIELDS'
+    # Настройки раздела: свои названия статусов и скрытые «Передано …».
+    status, body = api.put('/settings', user=HEAD, json={'stage_labels': {'new': 'Новый', 'failed': 'Отменён'},
+                                                         'stages_hidden': ['developers', 'new'],
+                                                         'see_all_roles': ['head'], 'destination_required': True})
+    assert status == 200 and body['settings']['stages_hidden'] == ['developers']
+    assert [item['label'] for item in body['request_stages']][:1] == ['Новый']
+    assert body['settings']['see_all_roles'] == ['head'] and body['settings']['destination_required'] is True
+    # Отдел по умолчанию: только свой и не скрытый; телефон получает его готовым.
+    status, body = api.put('/settings', user=HEAD, json={'default_destination_id': l2['id']})
+    assert status == 200 and body['settings']['default_destination_id'] == l2['id']
+    assert api.get('/phone/state')[1]['default_destination_id'] == l2['id']
+    assert api.put('/settings', user=HEAD, json={'default_destination_id': 999999})[1]['code'] == 'CLIENT_CARDS_BAD_DESTINATION'
+    api.patch('/destinations/%d' % l2['id'], user=HEAD, json={'is_active': False})
+    assert api.get('/phone/state')[1]['default_destination_id'] is None  # скрытый отдел не предлагается
+    api.patch('/destinations/%d' % l2['id'], user=HEAD, json={'is_active': True})
+    # Человек для отдела ищется по всему штату.
+    status, people = api.get('/people?q=Исполнитель', user=HEAD)
+    assert status == 200 and {item['id'] for item in people['items']} == {EXEC_ONE, EXEC_TWO}
+    assert api.get('/people', user=ANNA)[0] == 403
+
+    # Запрос из карточки по ручке: тип с файлом — без файла не уходит, поля красятся.
+    card_id = _ready_card(w, w.ctx(ANNA))
+    w.svc.save_card(w.ctx(ANNA), card_id, {'city': 'Алматы'})
+    status, body = api.post('/requests', json={'card_id': card_id, 'destination_id': l2['id'],
+                                               'type_id': refund['id'], 'body': 'Проверьте', 'fields': {}})
+    assert status == 400 and set(body['fields']) == {'field:f1', 'files'}
+    from io import BytesIO
+    status, body = api.post('/requests', data={
+        'card_id': str(card_id), 'destination_id': str(l2['id']), 'type_id': str(refund['id']),
+        'body': 'Проверьте возврат', 'fields': '{"f1": "700"}', 'order_number': '42',
+        'files': (BytesIO(b'png'), 'скрин.png')}, content_type='multipart/form-data')
+    assert status == 201 and body['request']['fields'] == [{'label': 'Сумма', 'value': '700', 'kind': 'number'}]
+    rid = body['request']['id']
+    status, open_rows = api.get('/cards/%d/open_requests' % card_id)
+    assert [row['id'] for row in open_rows['items']] == [rid]
+    # Ответственный по ручкам: принять, назначить, закрыть с итогом, вернуть в работу.
+    status, body = api.post('/requests/%d/take' % rid, user=EXEC_ONE)
+    assert status == 200 and body['request']['assignee_id'] == EXEC_ONE and body['can_assign'] is True
+    assert api.post('/requests/%d/take' % rid, user=EXEC_TWO)[0] == 403  # не в отделе после правки состава
+    status, body = api.post('/requests/%d/stage' % rid, user=EXEC_ONE, json={'stage': 'failed'})
+    assert status == 400 and 'resolution' in body['fields']
+    status, body = api.post('/requests/%d/stage' % rid, user=EXEC_ONE, json={'stage': 'failed', 'resolution': 'Дубль'})
+    assert status == 200 and body['request']['stage_label'] == 'Отменён' and body['request']['resolution'] == 'Дубль'
+    status, body = api.post('/requests/%d/reopen' % rid, json={'note': 'Не дубль'})
+    assert status == 200 and body['request']['reopen_count'] == 1
+    status, body = api.post('/requests/%d/transfer' % rid, user=EXEC_ONE, json={'destination_id': w.no_chat})
+    assert status == 200 and body['request']['destination_title'] == 'Модерация' and body['left'] is True
+    # Список: исполнитель — «мои», город и тип; аналитика и уведомления.
+    status, listing = api.get('/requests?counts=1&city=Алматы&type_id=%d' % refund['id'], user=HEAD)
+    assert status == 200 and [row['id'] for row in listing['items']] == [rid] and listing['cities'] == ['Алматы']
+    status, analytics = api.get('/analytics', user=HEAD)
+    assert status == 200 and analytics['total']['received'] == 1
+    assert api.get('/analytics', user=ANNA)[0] == 403
+    status, notify = api.put('/notify', user=EXEC_ONE, json={'kinds': ['overdue', 'bogus']})
+    # Исполнитель Один — руководитель L2: просрочка ему доступна, выдуманный вид отброшен.
+    assert status == 200 and notify['kinds'] == ['overdue'] and notify['has_telegram'] is True
