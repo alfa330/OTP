@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {
   BOARD_COLUMN_QUERY,
   boardQueryParams,
+  irrelevantColumnServed,
   normalizeBoardChunk,
   scopeQueryParams, resolveScopeTarget } from '../src/components/tasks/boardQuery.js';
 
@@ -33,6 +34,24 @@ test('бэклог исключён из всех колонок, кроме с�
   });
 });
 
+test('неактуальные — только в своей колонке, из остальных отсечены явно', () => {
+  ['todo', 'backlog', 'progress', 'returned', 'review', 'done'].forEach((column) => {
+    assert.equal(columnParams(column).irrelevant, 'exclude', column);
+  });
+  // «Неактуальные» — не статус и не бэклог: с любым статусом, из бэклога тоже.
+  assert.equal(columnParams('irrelevant').irrelevant, 'only');
+  assert.equal(columnParams('irrelevant').status, undefined);
+  assert.equal(columnParams('irrelevant').backlog, undefined);
+});
+
+test('колонку «Неактуальные» заполняет только сервер, который её знает', () => {
+  // Сайт выезжает раньше сервера: старый сервер параметр пропустит и отдаст всё подряд.
+  assert.equal(irrelevantColumnServed({ irrelevant_filter: 'only', tasks: [{ id: 1 }] }), true);
+  assert.equal(irrelevantColumnServed({ tasks: [{ id: 1 }], total: 40 }), false);
+  assert.equal(irrelevantColumnServed({ irrelevant_filter: 'exclude' }), false);
+  assert.equal(irrelevantColumnServed(null), false);
+});
+
 test('вкладка «Бэклог» просит только бэклог, даже без колонки', () => {
   const params = boardQueryParams({ scope: 'my', mode: 'backlog', limit: 20, offset: 0 });
   assert.equal(params.backlog, 'only');
@@ -42,7 +61,7 @@ test('вкладка «Бэклог» просит только бэклог, д
 test('доска сотрудника уходит в person_id, свои доски — в mine', () => {
   assert.deepEqual(
     boardQueryParams({ scope: 'person:57', mode: 'board', column: 'todo', limit: 20, offset: 0 }),
-    { limit: 20, offset: 0, status: 'assigned', backlog: 'exclude', person_id: 57, person_scope: 'any' }
+    { limit: 20, offset: 0, status: 'assigned', backlog: 'exclude', irrelevant: 'exclude', person_id: 57, person_scope: 'any' }
   );
   assert.equal(boardQueryParams({ scope: 'my', mode: 'board', limit: 20, offset: 0 }).mine, 'any');
   assert.equal(boardQueryParams({ scope: 'assigned', mode: 'board', limit: 20, offset: 0 }).mine, 'assignee');

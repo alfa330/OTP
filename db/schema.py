@@ -4001,6 +4001,34 @@ class SchemaMixin:
                 CREATE INDEX IF NOT EXISTS idx_task_due_changes_task
                 ON task_due_changes(task_id, changed_at);
             """)
+            # «Неактуальные» (владелец 17.12.2026: «колонку неактуальные, чтобы суперадмины
+            # могли их туда переносить с комментарием»). Признак поверх статуса, как бэклог,
+            # а не новый статус: CHECK статусов и цикл задачи не трогаем, а вернувшаяся
+            # задача встаёт ровно туда, где была. На задаче — текущая отметка (кто, когда,
+            # почему), в журнале — каждый перенос и возврат для «Истории» карточки.
+            cursor.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS irrelevant_at TIMESTAMP;")
+            cursor.execute(
+                "ALTER TABLE tasks ADD COLUMN IF NOT EXISTS irrelevant_by INTEGER REFERENCES users(id) ON DELETE SET NULL;"
+            )
+            cursor.execute("ALTER TABLE tasks ADD COLUMN IF NOT EXISTS irrelevant_comment TEXT;")
+            cursor.execute("""
+                CREATE INDEX IF NOT EXISTS idx_tasks_irrelevant
+                ON tasks(irrelevant_at DESC, id DESC) WHERE irrelevant_at IS NOT NULL;
+            """)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS task_irrelevance_changes (
+                    id SERIAL PRIMARY KEY,
+                    task_id INTEGER NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                    is_irrelevant BOOLEAN NOT NULL,
+                    comment TEXT,
+                    changed_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+                    changed_at TIMESTAMP NOT NULL DEFAULT (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Almaty')
+                );
+            """)
+            cursor.execute("""
+                CREATE INDEX IF NOT EXISTS idx_task_irrelevance_changes_task
+                ON task_irrelevance_changes(task_id, changed_at);
+            """)
             # Аналитика задач (IC-8) читает историю статусов пачкой задач по времени.
             cursor.execute("""
                 CREATE INDEX IF NOT EXISTS idx_task_status_history_task_time

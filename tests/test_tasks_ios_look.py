@@ -335,7 +335,13 @@ class BoardTests(unittest.TestCase):
         """«Серые полоски — в длину самих задач» (владелец, 16.11): колонки не
         тянутся за самой длинной; пока карточку несут — тянутся, чтобы бросить можно
         было и ниже последней карточки."""
-        self.assertIn("<div className={`flex min-w-max gap-3 ${dragged ? 'items-stretch' : 'items-start'}`}>", BOARD)
+        self.assertIn("<div className={`flex gap-3 ${dragged ? 'items-stretch' : 'items-start'}`}>", BOARD)
+
+    def test_columns_narrow_only_when_they_do_not_fit(self):
+        """268 px, пока колонки помещаются; шестая («Неактуальные» у суперадмина, 17.12.2026)
+        сужает все до 232 px, а не уходит за край окна."""
+        self.assertIn("flex w-[268px] min-w-[232px] shrink flex-col rounded-[18px]", BOARD)
+        self.assertNotIn("flex w-[268px] shrink-0 flex-col rounded-[18px]", BOARD)
 
 
 if __name__ == '__main__':

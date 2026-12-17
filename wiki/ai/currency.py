@@ -333,6 +333,11 @@ def chunk_currency(chunk, on_date=None):
         # действующими» и комиссию с номерами. Строку с прошедшим сроком карточка
         # помечает сама (park_cards._dated).
         return {'stale': False, 'kind': None, 'deadline': None, 'note': '', 'partial': False}
+    if chunk.get('source_kind') == 'promotion':
+        # Запись справочника акций (wiki/promotions.py): действует ли она, решают
+        # поля сроков, и прошедшую сюда не приносят. Дата в «Важно» («на этой
+        # неделе розыгрыш перенесён с 16.12.2026») — не срок акции.
+        return {'stale': False, 'kind': None, 'deadline': None, 'note': '', 'partial': False}
     marker = None
     if chunk.get('historical'):
         marker = 'помечена архивной'

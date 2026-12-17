@@ -423,7 +423,10 @@ class TaskLevelStorageTests(unittest.TestCase):
         self.assertEqual(columns[columns.index('sla.level_note') + 1], 'project.board_type')
         self.assertIn('"board_type": row[{}]'.format(columns.index('project.board_type')), listing)
         self.assertIn('"owner_user_id": row[{}]'.format(columns.index('project.owner_user_id')), listing)
-        self.assertEqual(columns[-1], 'project.owner_user_id', 'новые поля — в конце, прежние номера не сдвигаются')
+        # За доской — отметка «Неактуальна» (17.12.2026), она и замыкает список.
+        self.assertEqual(columns[columns.index('project.owner_user_id') + 1:],
+                         ['t.irrelevant_at', 't.irrelevant_by', 'irrelevant_user.name', 't.irrelevant_comment'],
+                         'новые поля — в конце, прежние номера не сдвигаются')
 
     def test_sla_follows_every_status_path(self):
         # SLA заявки (ТЗ §4) живёт в той же транзакции, что задача: создание, смена статуса,

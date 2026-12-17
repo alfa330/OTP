@@ -244,3 +244,19 @@ test('просмотренный запрос уходит из счётчика
   const touched = { ...seen, updated_at: '2026-07-31T11:00:00' };
   assert.equal(countUnseenActionNeeds(collectTaskActionNeeds([touched], ME, NOW)), 1);
 });
+
+test('неактуальная задача ничьих действий не ждёт — ни исполнителя, ни поручителя', () => {
+  const irrelevant = { at: '2026-07-31T10:00:00', by: { id: 1, name: 'Суперадмин' }, comment: 'Дубль' };
+  // До переноса каждая из них ждёт кого-то: не начата, просрочена, возвращена, сдана.
+  const cases = [
+    [task({}), ME],
+    [task({ due_at: PAST, status: 'in_progress' }), ME],
+    [task({ status: 'returned' }), ME],
+    [task({ status: 'completed' }), 42],
+    [task({ status: 'accepted' }), ME],
+  ];
+  cases.forEach(([live, viewer]) => {
+    assert.notEqual(taskActionNeed(live, viewer, NOW), null, JSON.stringify(live));
+    assert.equal(taskActionNeed({ ...live, irrelevant }, viewer, NOW), null, JSON.stringify(live));
+  });
+});

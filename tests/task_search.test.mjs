@@ -35,17 +35,18 @@ test('ищем от слова в две буквы или от номера —
   }
 });
 
-test('запрос — охват доски, строка и страница, без сводки', () => {
+test('запрос — охват доски, строка и страница, без сводки; неактуальные тоже находятся', () => {
   const scope = scopeQueryParams('my', '5', 'all');
   assert.deepEqual(searchRequestParams(scope, '  отчёт  '), {
-    project_id: '5', mine: 'any', q: 'отчёт', limit: BOARD_SEARCH_PAGE, offset: 0, summary: 0,
+    project_id: '5', mine: 'any', q: 'отчёт', irrelevant: 'include', limit: BOARD_SEARCH_PAGE, offset: 0, summary: 0,
   });
   // Доска сотрудника и раздел доски — тем же охватом, что у колонок и выгрузки.
   assert.deepEqual(searchRequestParams(scopeQueryParams('person:42', '3', '7'), 'акт', 30, 30), {
-    project_id: '3', section_id: '7', person_id: 42, person_scope: 'any', q: 'акт', limit: 30, offset: 30, summary: 0,
+    project_id: '3', section_id: '7', person_id: 42, person_scope: 'any', q: 'акт', irrelevant: 'include',
+    limit: 30, offset: 30, summary: 0,
   });
   assert.deepEqual(searchRequestParams(scopeQueryParams('all', 'all', 'all'), 'hr-12'), {
-    q: 'hr-12', limit: BOARD_SEARCH_PAGE, offset: 0, summary: 0,
+    q: 'hr-12', irrelevant: 'include', limit: BOARD_SEARCH_PAGE, offset: 0, summary: 0,
   });
 });
 

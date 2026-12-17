@@ -42,7 +42,19 @@ TASK_FIRED_MOVE_ERRORS = {
     'INVALID_COLUMN': ("Неизвестная колонка доски", 400),
     'ONLY_SUPER_ADMIN_MOVES': ("Карточки уволенных переносит только суперадмин", 403),
     'NO_FIRED_EMPLOYEE': ("В задаче нет уволенных — её двигают по обычным правилам", 409),
+    'TASK_IRRELEVANT': ("Задача в «Неактуальных» — сначала верните её", 409),
 }
+
+# «Неактуальные» (владелец 17.12.2026): переносит и возвращает только суперадмин.
+TASK_IRRELEVANT_ERRORS = {
+    'TASK_NOT_FOUND': ("Task not found", 404),
+    'ONLY_SUPER_ADMIN_IRRELEVANT': ("В «Неактуальные» переносит только суперадмин", 403),
+    'IRRELEVANT_COMMENT_REQUIRED': ("Напишите, почему задача неактуальна", 400),
+    'IRRELEVANT_COMMENT_TOO_LONG': ("Комментарий длиннее 2000 символов", 400),
+}
+
+# Неактуальную задачу по циклу и по доске не двигают (db/tasks.py).
+TASK_IRRELEVANT_MESSAGE = "Задача в «Неактуальных» — сначала суперадмин возвращает её"
 
 TASK_ALLOWED_PRIORITIES = {'normal', 'urgent', 'critical'}
 
@@ -312,9 +324,13 @@ TASK_EXPORT_COLUMNS = {
     'summary':     ('Итог', 60),
     'brief':       ('Бриф', 48),
     'description': ('Описание', 60),
+    # Лист «Неактуальные» (17.12.2026): когда, кто и почему снял задачу с доски.
+    'irrelevant_at':      ('Неактуальна с', 17),
+    'irrelevant_by':      ('Перенёс', 26),
+    'irrelevant_comment': ('Почему неактуальна', 60),
 }
 
-TASK_EXPORT_DATE_KEYS = frozenset({'created', 'planned', 'due', 'started', 'completed'})
+TASK_EXPORT_DATE_KEYS = frozenset({'created', 'planned', 'due', 'started', 'completed', 'irrelevant_at'})
 
 TASK_EXPORT_HOUR_KEYS = frozenset({'estimate', 'spent'})
 
@@ -330,6 +346,8 @@ TASK_EXPORT_CLOSED_STATUSES = frozenset({'completed', 'accepted'})
 
 def _task_export_column_of(task):
     """В какой лист ложится задача. Повторяет BOARD_COLUMN_QUERY во фронте."""
+    if task.get('irrelevant_at'):
+        return 'irrelevant'
     if task.get('is_backlog'):
         return 'backlog'
     status = (task.get('status') or '').strip().lower()
@@ -1011,6 +1029,9 @@ def build_tasks_blueprint(
          _TASK_EXPORT_BASE + ('due', 'estimate', 'started', 'spent', 'completed', 'summary', 'brief', 'description')),
         ('done',     'Готово',
          _TASK_EXPORT_BASE + ('due', 'estimate', 'started', 'spent', 'completed', 'summary', 'brief', 'description')),
+        ('irrelevant', 'Неактуальные',
+         _TASK_EXPORT_BASE + ('irrelevant_at', 'irrelevant_by', 'irrelevant_comment', 'due', 'spent',
+                              'summary', 'brief', 'description')),
     )
 
     def _task_export_value(key, task):
@@ -1042,6 +1063,12 @@ def build_tasks_blueprint(
             return task_production.describe_text(task.get('production_brief'))
         if key == 'description':
             return task.get('description') or ''
+        if key == 'irrelevant_at':
+            return task.get('irrelevant_at')
+        if key == 'irrelevant_by':
+            return task.get('irrelevant_by_name') or ''
+        if key == 'irrelevant_comment':
+            return task.get('irrelevant_comment') or ''
         return task.get(TASK_EXPORT_FIELD_BY_DATE_KEY[key])
 
     def _task_export_fill_sheet(sheet, columns, tasks, now):
@@ -1073,6 +1100,7 @@ def build_tasks_blueprint(
                 due_at
                 and due_at < now
                 and (task.get('status') or '') not in TASK_EXPORT_CLOSED_STATUSES
+                and not task.get('irrelevant_at')
             )
             for col, key in enumerate(columns, start=1):
                 cell = sheet.cell(row=idx, column=col, value=values[key][idx - 2])
@@ -1764,6 +1792,8 @@ def build_tasks_blueprint(
                 only_my = only_my_raw in {'1', 'true', 'yes', 'y', 'on'}
                 person_scope = (request.args.get('person_scope') or '').strip().lower() or None
                 backlog_filter = (request.args.get('backlog') or '').strip().lower() or None
+                # «Неактуальные» (17.12.2026): only | exclude | include; без параметра — exclude.
+                irrelevant_filter = (request.args.get('irrelevant') or '').strip().lower() or None
                 mine_filter = (request.args.get('mine') or '').strip().lower() or None
                 task_id_filter = (request.args.get('task_id') or '').strip() or None
                 # Набор задач по id — список за числом «Аналитики» (IC-8): «12,40,41».
@@ -1830,7 +1860,8 @@ def build_tasks_blueprint(
                         project_id=project_filter,
                         task_key=task_key_filter,
                         section_id=section_filter,
-                        task_ids=task_ids_filter
+                        task_ids=task_ids_filter,
+                        irrelevant=irrelevant_filter
                     )
                 except ValueError as e:
                     error_code = str(e)
@@ -1850,6 +1881,8 @@ def build_tasks_blueprint(
                         return jsonify({"error": "Invalid person_scope filter"}), 400
                     if error_code == 'INVALID_TASK_BACKLOG_FILTER':
                         return jsonify({"error": "Invalid backlog filter (use only|exclude)"}), 400
+                    if error_code == 'INVALID_TASK_IRRELEVANT_FILTER':
+                        return jsonify({"error": "Invalid irrelevant filter (use only|exclude|include)"}), 400
                     if error_code == 'INVALID_TASK_MINE_FILTER':
                         return jsonify({"error": "Invalid mine filter (use any|assignee|creator)"}), 400
                     if error_code == 'INVALID_TASK_ID_FILTER':
@@ -1949,6 +1982,9 @@ def build_tasks_blueprint(
                     # Поиск с опечатками: запрос, найденный только в исправленной
                     # раскладке («jnxtn» → «отчет»), — экран так и подпишет.
                     "search": payload.get("search"),
+                    # Срез неактуальных, которым на деле отобрана выдача (17.12.2026): по нему
+                    # доска узнаёт сервер, знающий «Неактуальные» (boardQuery.irrelevantColumnServed).
+                    "irrelevant_filter": payload.get("irrelevant_filter"),
                     "filters": {
                         "status": status_filter,
                         "tag": tag_filter,
@@ -1957,6 +1993,7 @@ def build_tasks_blueprint(
                         "person_id": person_id,
                         "person_scope": person_scope,
                         "backlog": backlog_filter,
+                        "irrelevant": irrelevant_filter,
                         "mine": mine_filter,
                         "sort": sort_order,
                         "department_id": department_filter,
@@ -2586,6 +2623,7 @@ def build_tasks_blueprint(
 
             error_map = {
                 'TASK_NOT_FOUND': ("Task not found", 404),
+                'TASK_IRRELEVANT': (TASK_IRRELEVANT_MESSAGE, 409),
                 'NOTHING_TO_UPDATE': ("No fields to update", 400),
                 'INVALID_ESTIMATE': ("Invalid estimate_minutes", 400),
                 'INVALID_PLANNED_START': ("Invalid planned_start_at", 400),
@@ -2979,6 +3017,8 @@ def build_tasks_blueprint(
                 code = str(value_error)
                 if code == 'TASK_NOT_FOUND':
                     return jsonify({"error": "Task not found"}), 404
+                if code == 'TASK_IRRELEVANT':
+                    return jsonify({"error": TASK_IRRELEVANT_MESSAGE, "code": code}), 409
                 if code in ('INVALID_ACTION', 'INVALID_TRANSITION'):
                     return jsonify({"error": "Invalid task status transition"}), 400
                 if code == 'CHECKLIST_INCOMPLETE':
@@ -3314,6 +3354,48 @@ def build_tasks_blueprint(
             }), 200
         except Exception as e:
             logging.error(f"Error in move_fired_employee_task: {e}", exc_info=True)
+            return jsonify({"error": "Internal server error"}), 500
+
+    @bp.route('/tasks/<int:task_id>/irrelevant', methods=['POST', 'DELETE', 'OPTIONS'])
+    @require_api_key
+    def set_task_irrelevant(task_id):
+        """«Неактуальные» — только суперадмин (владелец, 17.12.2026).
+
+        POST {"comment": "..."} — перенести в «Неактуальные», комментарий обязателен;
+        DELETE {"comment": "..."} — вернуть туда, где задача была, комментарий по желанию.
+        Шаг пишется в «Историю» карточки, Telegram не уходит — см. db.set_task_irrelevant.
+        """
+        try:
+            requester_id, requester, guard_response, guard_status = _task_route_guard()
+            if guard_response is not None:
+                return guard_response, guard_status
+
+            data = request.get_json(silent=True)
+            if not isinstance(data, dict):
+                data = {}
+            make_irrelevant = request.method == 'POST'
+            try:
+                result = db.set_task_irrelevant(
+                    task_id=task_id,
+                    requester_id=requester_id,
+                    requester_role=getattr(g, 'effective_task_role', requester[3]),
+                    irrelevant=make_irrelevant,
+                    comment=data.get('comment'),
+                )
+            except (ValueError, PermissionError) as irrelevant_error:
+                message, code = TASK_IRRELEVANT_ERRORS.get(
+                    str(irrelevant_error),
+                    (str(irrelevant_error), 403 if isinstance(irrelevant_error, PermissionError) else 400)
+                )
+                return jsonify({"error": message}), code
+
+            if make_irrelevant:
+                message = "Задача перенесена в «Неактуальные»" if result.get('updated') else "Задача уже в «Неактуальных»"
+            else:
+                message = "Задача снова актуальна" if result.get('updated') else "Задача и так актуальна"
+            return jsonify({"status": "success", "message": message, "task": result}), 200
+        except Exception as e:
+            logging.error(f"Error in set_task_irrelevant: {e}", exc_info=True)
             return jsonify({"error": "Internal server error"}), 500
 
     return bp

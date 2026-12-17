@@ -162,3 +162,10 @@ test('разводка: смена уровня и вопрос заявител
   assert.ok(bell.includes("it_tickets: { label: 'IT‑заявки', icon: LifeBuoy,"), 'одно слово — подпись не переносится');
   assert.match(bell, /const CLEARABLE = \[[^\]]*'it_tickets'[^\]]*\];/);
 });
+
+test('у неактуальной заявки таймера нет — на карточке обычный срок', () => {
+  const live = { status: 'in_progress', it_sla: { ...highSla } };
+  assert.equal(slaShowsTimer(live), true);
+  assert.equal(slaShowsTimer({ ...live, irrelevant: { comment: 'Дубль заявки' } }), false);
+  assert.equal(slaChip({ ...live, irrelevant: { comment: 'Дубль заявки' } }, at(3, 10, 30)), null);
+});

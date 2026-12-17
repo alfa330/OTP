@@ -38,6 +38,13 @@ from ..text import query_variants, sql_fold
 # которые в нём есть. Редкое слово весит много, «как» и «водитель» почти ничего.
 # ts_rank_cd остаётся, но малым слагаемым: он приносит плотность и близость,
 # которых у IDF нет. Полное совпадение всех слов запроса даёт множитель.
+#
+# AS MATERIALIZED у разбора вопроса (qq, lexemes) и весов слов (weight) — не
+# украшение. Без него Postgres подставляет подзапрос внутрь соединения и разбирает
+# вопрос заново для КАЖДОГО куска-кандидата: to_tsvector и to_tsquery — самое
+# дорогое в этом запросе. Замер 17.12.2026 на проде, 44 вопроса Syntony, 76
+# статей: медиана 1 146 мс, p95 4 512 — против 54 и 174 мс, выдача и счёт
+# совпали до последнего знака. JIT ни при чём, на проде он выключен.
 _SEARCH_CHUNKS_SQL = """
 WITH variants AS (
     SELECT DISTINCT translate(v, 'әӘғҒқҚңҢөӨұҰүҮһҺіІёЁ', 'аАгГкКнНоОуУуУхХиИеЕ') AS txt
@@ -52,13 +59,13 @@ q AS (
            ) AS loose_txt
       FROM variants v
 ),
-qq AS (
+qq AS MATERIALIZED (
     SELECT txt, tsq,
            CASE WHEN loose_txt IS NULL OR loose_txt = '' THEN NULL
                 ELSE to_tsquery('russian', loose_txt) END AS tsq_loose
       FROM q
 ),
-lexemes AS (
+lexemes AS MATERIALIZED (
     SELECT DISTINCT lex
       FROM variants v,
            unnest(tsvector_to_array(to_tsvector('russian', translate(v.txt, 'әӘғҒқҚңҢөӨұҰүҮһҺіІёЁ', 'аАгГкКнНоОуУуУхХиИеЕ')))) AS lex
@@ -67,7 +74,7 @@ scope AS (
     SELECT count(*)::float AS n
       FROM wiki_ai_chunks WHERE article_id = ANY(%(article_ids)s)
 ),
-weight AS (
+weight AS MATERIALIZED (
     -- Частота считается ПО ПЕРИМЕТРУ, а не по всему корпусу: слово, редкое для
     -- портала, но частое в доступных человеку статьях, различающим не является.
     SELECT l.lex,
@@ -409,6 +416,36 @@ def search_dense(cursor, *, article_ids, query_vector, limit=20,
     return [dict(zip(columns, row)) for row in cursor.fetchall()]
 
 
+_SIMILARITY_SQL = """
+SELECT c.id, 1 - (e.embedding <=> %(qvec)s::vector) AS similarity
+  FROM wiki_ai_chunks c
+  JOIN wiki_ai_embeddings e
+    ON e.text_hash = c.text_hash
+   AND e.embed_provider = %(provider)s
+   AND e.embed_model = %(model)s
+   AND e.embed_dim = %(dim)s
+ WHERE c.id = ANY(%(chunk_ids)s)
+"""
+
+
+def similarities(cursor, *, chunk_ids, query_vector):
+    """{id куска: близость к вопросу} — для кусков, найденных без вектора.
+
+    Ручка знаний для партнёра (knowledge_api/search.py) ставит куски в один ряд по
+    ОДНОЙ оценке, а у найденного только словами близости нет: плотная ветка его не
+    принесла. Здесь она досчитывается. Куска без вектора в ответе нет."""
+    ids = sorted({int(value) for value in (chunk_ids or ())})
+    if not ids or not query_vector:
+        return {}
+
+    from .embed import _as_vector, provider_contract
+
+    params = dict(provider_contract())
+    params.update({'qvec': _as_vector(query_vector), 'chunk_ids': ids})
+    cursor.execute(_SIMILARITY_SQL, params)
+    return {int(row[0]): float(row[1]) for row in cursor.fetchall() if row[1] is not None}
+
+
 def search_fuzzy(cursor, *, article_ids, query, limit=FUZZY_LIMIT,
                  threshold=FUZZY_THRESHOLD, min_word=FUZZY_MIN_WORD):
     """Куски, похожие на редкое слово вопроса, которого вика не знает.
@@ -568,7 +605,7 @@ def fuse(lexical, dense, fuzzy=(), *, limit=8, per_article=3, titles=()):
 
 
 def search_hybrid(cursor, *, article_ids, query, query_vector=None,
-                  limit=8, per_article=3, candidates=24):
+                  limit=8, per_article=3, candidates=24, min_similarity=DENSE_FLOOR):
     """Гибрид: лексика + вектор + триграммы, слияние, ограничение на статью.
 
     query_vector=None — вектор посчитать не удалось (нет ключа, провайдер лежит,
@@ -582,13 +619,17 @@ def search_hybrid(cursor, *, article_ids, query, query_vector=None,
     Четвёртая (search_titles) — статья, чьё название целиком названо в вопросе:
     название в куски не входит, и без неё такая статья терялась (шапка у
     TITLE_MAX_DOCS).
+
+    min_similarity — порог плотной ветки. По умолчанию общий (DENSE_FLOOR); ниже
+    его ставит тот, кто отбирает дальше сам (knowledge_api/search.py).
     """
     lexical = search_chunks(cursor, article_ids=article_ids, query=query,
                             limit=candidates, per_article=per_article)
     dense = []
     if query_vector:
         dense = search_dense(cursor, article_ids=article_ids,
-                             query_vector=query_vector, limit=candidates)
+                             query_vector=query_vector, limit=candidates,
+                             min_similarity=min_similarity)
     fuzzy = search_fuzzy(cursor, article_ids=article_ids, query=query)
     titles = search_titles(cursor, article_ids=article_ids, query=query,
                            query_vector=query_vector)
@@ -601,7 +642,14 @@ def search_hybrid(cursor, *, article_ids, query, query_vector=None,
     # помечался как «поиск без векторов», и админ решил бы, что эмбеддинги
     # сломаны. Пустая плотная выдача — нормальный результат, отсутствие вектора —
     # нет.
+    #
+    # word_scores — словесный счёт КАЖДОГО куска лексической ветки. В слиянии верх
+    # занимает плотная, и у куска, найденного обеими, счёт слов пропадает (fuse
+    # берёт первую строку). Помощнику он там не нужен, а ручка партнёра ставит
+    # куски в один ряд по общей оценке, и без него вклад слов был бы нулём.
     return {'rows': rows,
+            'word_scores': {row['chunk_id']: float(row['score']) for row in lexical
+                            if row.get('score') is not None},
             'branches': {'lexical': len(lexical), 'dense': len(dense),
                          'fuzzy': len(fuzzy), 'title': len(titles)},
             'degraded': query_vector is None}

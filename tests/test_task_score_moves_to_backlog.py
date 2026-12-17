@@ -124,7 +124,7 @@ def _task(**overrides):
         'estimate_minutes': None, 'planned_start_at': None, 'due_at': None,
         'deadline_duration_minutes': None, 'subject': 'Проверка', 'reminder_minutes_before': None,
         'requested_by_id': None, 'priority_score': None, 'is_regulation': False,
-        'regulation_parent_id': None,
+        'regulation_parent_id': None, 'irrelevant_at': None,
     }
     task.update(overrides)
     return task

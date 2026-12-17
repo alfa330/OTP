@@ -62430,12 +62430,20 @@ async def run_partner_keys_retention_async():
 
 
 def _knowledge_catalog_watch():
-    """Список статей ручки знаний (knowledge_api/catalog.py): ключам, подписанным на
-    articles.changed, — весь список вебхуком, если он изменился с прошлой отправки.
-    Партнёр не опрашивает список по расписанию (Syntony, 09.12.2026)."""
+    """Списки ручки знаний — статьи (knowledge_api/catalog.py) и акции
+    (knowledge_api/promotions.py): подписанным ключам — весь список вебхуком, если он
+    изменился с прошлой отправки. Партнёр не опрашивает их по расписанию (Syntony,
+    09.12.2026). Сбой одного списка не держит другой."""
     from knowledge_api import catalog as knowledge_catalog
+    from knowledge_api import promotions as knowledge_promotions
 
-    return knowledge_catalog.watch(db, portal_url=TASK_WEB_APP_BASE_URL)
+    queued = 0
+    for source in (knowledge_catalog, knowledge_promotions):
+        try:
+            queued += source.watch(db, portal_url=TASK_WEB_APP_BASE_URL)
+        except Exception:
+            logging.exception("knowledge_api: список %s не сверен", source.__name__)
+    return queued
 
 
 async def run_knowledge_catalog_watch_async():

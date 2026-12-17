@@ -185,16 +185,23 @@ class WorkspaceFrontendTests(unittest.TestCase):
         start = self.columns_src.index("export const BOARD_COLUMNS = [")
         block = self.columns_src[start:self.columns_src.index("];", start)]
         ids = re.findall(r"id: '([a-z]+)'", block)
-        self.assertEqual(ids, ["todo", "backlog", "progress", "returned", "review", "done"])
-        # Временная колонка ровно одна — возврат на доработку.
-        self.assertEqual(block.count("transient: true"), 1)
-        self.assertIn("{ id: 'returned', title: 'Возвращено на доработку'", block)
+        self.assertEqual(ids, ["todo", "backlog", "progress", "returned", "review", "done", "irrelevant"])
+        # Временных колонок две — возврат на доработку и «Неактуальные» (17.12.2026).
+        self.assertEqual(block.count("transient: true"), 2)
+        self.assertRegex(block, r"\{ id: 'returned',\s+title: 'Возвращено на доработку'")
+        self.assertRegex(block, r"\{ id: 'irrelevant',\s+title: 'Неактуальные'")
         # Доска берёт модель из модуля, а не держит свою копию.
         self.assertIn("from './boardColumns';", self.src)
         self.assertNotIn("export const BOARD_COLUMNS = [", self.src)
 
     def test_column_mapping_matches_status_model(self):
-        start = self.columns_src.index("export const columnOfTask = (task) => {")
+        # Колонка по статусу — lifecycleColumnOfTask; columnOfTask ставит поверх неё
+        # отметку «Неактуальна» (17.12.2026).
+        self.assertIn(
+            "export const columnOfTask = (task) => (isTaskIrrelevant(task) ? 'irrelevant' : lifecycleColumnOfTask(task));",
+            self.columns_src,
+        )
+        start = self.columns_src.index("export const lifecycleColumnOfTask = (task) => {")
         block = self.columns_src[start:self.columns_src.index("};", start)]
         self.assertIn("if (task?.is_backlog) return 'backlog';", block)
         self.assertIn("case 'in_progress':\n      return 'progress';", block)
@@ -658,12 +665,12 @@ class TaskComposerTests(unittest.TestCase):
         self.assertIn("import useOverlayDismiss from '../common/useOverlayDismiss';", self.src)
 
         # Ни одна подложка раздела не закрывается голым onClick: за каждой
-        # из пяти — набранный человеком текст.
+        # из шести — набранный человеком текст.
         overlay = 'className="tv-modal-overlay otp-modal-root otp-modal-dim"'
-        self.assertEqual(self.src.count(overlay), 5)
+        self.assertEqual(self.src.count(overlay), 6)
         for props in (
             "createOverlayProps", "editOverlayProps", "deleteOverlayProps",
-            "completeOverlayProps", "statusOverlayProps",
+            "completeOverlayProps", "statusOverlayProps", "irrelevantOverlayProps",
         ):
             self.assertIn(f"{props} = useOverlayDismiss(", self.src)
             self.assertIn(f"{overlay} {{...{props}}}", self.src)
@@ -706,7 +713,7 @@ class TaskComposerTests(unittest.TestCase):
         # Форма в каждом из пяти окон стоит сразу за шапкой, то есть прямым
         # потомком полотна, — иначе правило `> form` её не заденет.
         forms = self.src.count("<form onSubmit=")
-        self.assertEqual(forms, 5)
+        self.assertEqual(forms, 6)
         self.assertEqual(len(re.findall(
             r"<ModalCloseButton [^\n]*/>\n\s*</div>\n\s*<form onSubmit=", self.src)), forms)
 
@@ -1454,9 +1461,10 @@ class BoardPaginationTests(unittest.TestCase):
         query_src = _read(BOARD_QUERY_PATH)
         start = query_src.index("export const BOARD_COLUMN_QUERY = {")
         block = query_src[start:query_src.index("export const BOARD_CHUNK_SIZES", start)]
-        self.assertIn("progress: { status: 'in_progress', backlog: 'exclude' }", block)
-        self.assertIn("returned: { status: 'returned', backlog: 'exclude' }", block)
-        self.assertIn("backlog:  { backlog: 'only' }", block)
+        self.assertRegex(block, r"progress: +\{ status: 'in_progress', backlog: 'exclude', irrelevant: 'exclude' \}")
+        self.assertRegex(block, r"returned: +\{ status: 'returned', backlog: 'exclude', irrelevant: 'exclude' \}")
+        self.assertRegex(block, r"backlog: +\{ backlog: 'only', irrelevant: 'exclude' \}")
+        self.assertRegex(block, r"irrelevant: \{ irrelevant: 'only' \}")
 
         src = _read(WORKSPACE_PATH)
         self.assertIn("hidden: Math.max(0, total - loaded)", src)
@@ -1808,8 +1816,8 @@ class BoardPeopleAndBacklogActionTests(unittest.TestCase):
         start = src.index("  const moveTaskToBacklog = useCallback(async (task) => {")
         block = src[start:src.index("  const openBacklogCreate = useCallback(", start)]
         self.assertIn("updateBoardItems([{ task_id: taskId, is_backlog: true }])", block)
-        # В виджете закреплённой задачи планирование не показываем.
-        self.assertIn("!['edit', 'delete', 'to_backlog'].includes(btn.action)", src)
+        # В виджете закреплённой задачи планирование (и «Неактуальные», 17.12.2026) не показываем.
+        self.assertIn("!['edit', 'delete', 'to_backlog', 'irrelevant', 'relevant'].includes(btn.action)", src)
 
 
 class SkillTests(unittest.TestCase):
@@ -2356,7 +2364,7 @@ class PriorityScoreTests(unittest.TestCase):
         self.assertIn("canScore={normalizeRole(currentUserRole) === 'super_admin'}", self.view)
         self.assertIn(
             "const canScore        = typeof onSetPriorityScore === 'function' && normalizeRole(currentUserRole) === 'super_admin'\n"
-            "    && !task?.viewer_is_observer;",
+            "    && !task?.viewer_is_observer && !task?.irrelevant;",
             self.view,
         )
         self.assertIn("onSetPriorityScore={setTaskPriorityScore}", self.view)
@@ -2450,9 +2458,11 @@ class PriorityScoreTests(unittest.TestCase):
         self.assertIn("return Array.isArray(res?.data?.items) ? res.data.items : [];", self.view)
 
     def test_new_column_cards_carry_score_for_super_admins(self):
-        # Чужую личную задачу (IC-8) суперадмин только смотрит — балла на ней нет.
+        # Чужую личную задачу (IC-8) суперадмин только смотрит — балла на ней нет; у
+        # неактуальной (17.12.2026) — тоже.
         self.assertIn(
-            "{canScore && typeof onSetScore === 'function' && awaitsPriorityScore(task) && !task?.viewer_is_observer && (",
+            "{canScore && typeof onSetScore === 'function' && awaitsPriorityScore(task) && !task?.viewer_is_observer\n"
+            "        && !isTaskIrrelevant(task) && (",
             self.board,
         )
         self.assertIn('titleSuffix=" — задача уйдёт в бэклог"', self.board)

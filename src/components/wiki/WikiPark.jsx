@@ -6,6 +6,8 @@ import {
 import { iosCard, iosGroupLabel, iosBtnSecondary, IosBadge } from '../ui/ios';
 import { absoluteFileUrl } from './fileUrls';
 import ParkLogoImage from './ParkLogoImage';
+import { Reward } from './WikiPromotions';
+import { periodPhrase } from './promotionForm';
 
 /* Страница таксопарка — открывается из рельса витрины.
  *
@@ -18,21 +20,6 @@ import ParkLogoImage from './ParkLogoImage';
  */
 
 const errText = (e, fallback) => e?.response?.data?.error || e?.message || fallback;
-
-const fmtDate = (iso) => (iso
-    ? new Date(iso).toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit', year: '2-digit' })
-    : null);
-
-/* Срок акции читается одной строкой: «с 01.09.26 по 30.09.26», «до 30.09.26»,
-   «с 01.09.26». Пустые границы у акций обычное дело — бессрочные идут без дат. */
-const promoPeriod = (promo) => {
-    const from = fmtDate(promo.starts_at);
-    const to = fmtDate(promo.ends_at);
-    if (from && to) return `с ${from} по ${to}`;
-    if (to) return `до ${to}`;
-    if (from) return `с ${from}`;
-    return null;
-};
 
 /* Номер набирают, а не читают: ссылка tel: с рабочего ноутбука бесполезна, а с
    телефона это один тап вместо переписывания. */
@@ -254,10 +241,14 @@ export default function WikiPark({ base, headers, slug, onBack, onOpenParks,
                                     <div key={promo.id} className="px-4 py-3">
                                         <div className="flex flex-wrap items-center gap-2">
                                             <span className="text-[14px] font-medium text-slate-900">{promo.title}</span>
-                                            {promoPeriod(promo) && (
-                                                <IosBadge tone="amber">{promoPeriod(promo)}</IosBadge>
+                                            <Reward promo={promo} />
+                                            {periodPhrase(promo) && (
+                                                <IosBadge tone="slate">{periodPhrase(promo)}</IosBadge>
                                             )}
                                         </div>
+                                        {promo.condition && (
+                                            <p className="mt-0.5 text-[13px] leading-relaxed text-slate-600">{promo.condition}</p>
+                                        )}
                                         {promo.description && (
                                             <p className="mt-0.5 text-[12.5px] leading-relaxed text-slate-500">
                                                 {promo.description}

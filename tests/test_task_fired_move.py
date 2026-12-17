@@ -157,7 +157,7 @@ class FrontWiringTest(unittest.TestCase):
         self.assertIn("if (decision.type === 'move') {\n      applyMove(task, decision.column);", WORKSPACE)
         # Правка и запрос — по колонке броска (sendBoardMove проверен в board_columns.test.mjs).
         self.assertIn('task, BOARD_COLUMN_STATE[column], () => sendBoardMove(onMoveTask, task, column)', WORKSPACE)
-        self.assertIn("type === 'board' || type === 'status' || type === 'move'", WORKSPACE)
+        self.assertIn("['board', 'status', 'move', 'irrelevant', 'restore'].includes(type)", WORKSPACE)
         # Подсветка колонок и бросок решаются одним правилом с правом суперадмина.
         self.assertIn('resolve: (toColumn) => resolveBoardDrop(task, toColumn, dropContext)', WORKSPACE)
         self.assertIn('const decision = resolveBoardDrop(task, toColumn, dropContext);', WORKSPACE)

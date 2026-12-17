@@ -12,11 +12,17 @@
 построению, черновики, строгие статьи и статьи с рубильником ai_opt_out не
 попадают. Второго вычислителя для партнёра не заводится намеренно — на таком
 раздвоении исходная вика уже ломалась (шапка wiki/perimeter.py).
+
+Из этого периметра для партнёра вычитаются статьи с паролями и списками людей
+(private.py): оператору они открыты, наружу не уходят. Вычитание стоит здесь, а
+не в поиске, — одно на все двери: поиск, список статей и текст статьи.
 """
 
 from wiki import access as wiki_access
 from wiki import perimeter as wiki_perimeter
 from wiki import queries as wiki_queries
+
+from . import private
 
 # Нет такого пользователя: авторство, гостевые выдачи и личные правила
 # сравниваются с ним и не совпадают никогда.
@@ -54,5 +60,9 @@ def spaces(cursor, ctx):
 
 
 def scope(cursor, ctx, space_id):
-    """Периметр партнёра в одном пространстве: {article_ids, section_ids, hash, read_count}."""
-    return wiki_perimeter.assistant_perimeter(cursor, ctx, space_id)
+    """Периметр партнёра в одном пространстве: {article_ids, section_ids, hash, read_count}
+    и private — сколько статей не отдано из-за паролей и списков людей."""
+    found = wiki_perimeter.assistant_perimeter(cursor, ctx, space_id)
+    closed = private.closed_articles(cursor, found['article_ids'])
+    return dict(found, article_ids=[value for value in sorted(found['article_ids'])
+                                    if int(value) not in closed], private=len(closed))

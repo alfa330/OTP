@@ -52,7 +52,9 @@ BASE_DDL = f'''
         is_backlog boolean NOT NULL DEFAULT FALSE,
         project_id integer,
         project_number integer,
-        created_at timestamp NOT NULL
+        created_at timestamp NOT NULL,
+        -- «Неактуальные» (17.12.2026) после входа в бота не присылаются.
+        irrelevant_at timestamp
     );
     CREATE TABLE task_assignees (task_id integer NOT NULL, user_id integer NOT NULL,
                                  position integer NOT NULL DEFAULT 0, PRIMARY KEY (task_id, user_id));

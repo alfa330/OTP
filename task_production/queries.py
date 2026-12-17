@@ -152,7 +152,8 @@ def _version_for_cover(task):
 
 def board(cursor, *, scope_all, user_id):
     """Задачи продакшна, которые ещё не приняты. Бэклог не показываем: задача из
-    очереди планирования исполнителя не тревожит, как и в «Задачах»."""
+    очереди планирования исполнителя не тревожит, как и в «Задачах». Неактуальные
+    (сняты суперадмином с доски «Задач», 17.12.2026) — тоже."""
     where, params = _scope(scope_all, user_id)
     cursor.execute("""
         SELECT {columns}
@@ -160,6 +161,7 @@ def board(cursor, *, scope_all, user_id):
           LEFT JOIN users uc ON uc.id = t.created_by
           LEFT JOIN users ur ON ur.id = t.requested_by_id
          WHERE t.tag = %s AND t.status = ANY(%s) AND NOT COALESCE(t.is_backlog, FALSE)
+           AND t.irrelevant_at IS NULL
            AND {where}
          ORDER BY t.due_at NULLS LAST, t.created_at DESC
          LIMIT 500

@@ -95,6 +95,9 @@ export const reviewAuthorityId = (task) =>
 export const taskActionNeed = (task, userId, now = Date.now()) => {
   const personId = Number(userId || 0);
   if (!personId || !task) return null;
+  // Неактуальная (суперадмин снял её с доски, 17.12.2026) ничьих действий не ждёт —
+  // то же правило у сервера (get_task_action_needs_summary, колокол).
+  if (task?.irrelevant) return null;
 
   const status = String(task?.status || '').toLowerCase();
   const isAssignee = isTaskAssignee(task, personId);

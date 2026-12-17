@@ -1621,6 +1621,7 @@ class TasksMixin:
                  WHERE ta.user_id = %s
                    AND t.status IN ('assigned', 'returned')
                    AND t.is_backlog = FALSE
+                   AND t.irrelevant_at IS NULL
                    AND t.created_by IS DISTINCT FROM ta.user_id
                  ORDER BY t.due_at ASC NULLS LAST, t.created_at DESC, t.id DESC
                  LIMIT %s
@@ -1722,6 +1723,7 @@ class TasksMixin:
                     WHERE t.due_at IS NOT NULL
                       AND t.reminder_minutes_before IS NOT NULL
                       AND t.is_backlog = FALSE
+                      AND t.irrelevant_at IS NULL
                       AND t.status NOT IN ('completed', 'accepted')
                       AND t.due_at > %s
                       AND t.due_at - (t.reminder_minutes_before * INTERVAL '1 minute') <= %s
@@ -3255,7 +3257,7 @@ class TasksMixin:
                     t.is_backlog, t.backlog_rank, t.estimate_minutes, t.planned_start_at,
                     t.due_at, t.deadline_duration_minutes, t.subject,
                     t.reminder_minutes_before, t.requested_by_id, t.priority_score,
-                    t.is_regulation, t.regulation_parent_id
+                    t.is_regulation, t.regulation_parent_id, t.irrelevant_at
                 FROM tasks t
                 WHERE t.id = %s
                 -- Под замком строки, как у смены статуса: строка ниже переписывается
@@ -3284,6 +3286,10 @@ class TasksMixin:
             # Шаблон регламента: в бэклоге он на паузе — materialize_due_regulation_tasks
             # берёт только шаблоны вне бэклога.
             is_regulation_template = bool(row[15]) and row[16] is None
+            # Неактуальная задача стоит в своей колонке: бэклог, очередь и балл (он
+            # переводит между «Новой» и бэклогом) её не двигают. Сроки и оценку — можно.
+            if row[17] is not None and (has_is_backlog or has_backlog_rank or has_priority_score):
+                raise ValueError("TASK_IRRELEVANT")
             assignee_scope = self._task_assignee_scope_tx(cursor, task_id)
             assignee_ids = [person_id for person_id, _role, _supervisor in assignee_scope]
 
@@ -3746,6 +3752,8 @@ class TasksMixin:
                 WHERE t.is_regulation = TRUE
                   AND t.regulation_parent_id IS NULL
                   AND t.is_backlog = FALSE
+                  -- Неактуальный шаблон (17.12.2026) — на паузе, как шаблон в бэклоге.
+                  AND t.irrelevant_at IS NULL
                   AND t.recurrence_type IS NOT NULL
                   AND t.recurrence_next_at IS NOT NULL
                   AND t.recurrence_next_at <= %s
@@ -3897,7 +3905,7 @@ class TasksMixin:
           fresh    — мне поручили, к работе ещё не приступил;
           accepted — мою работу приняли (единственное «к сведению», а не «сделай»).
         Категории взаимоисключающие: одна задача считается один раз.
-        Бэклог не трогаем — это очередь планирования, а не работа.
+        Бэклог не трогаем — это очередь планирования, а не работа. Неактуальные — тоже.
         Просмотренные уведомления (task_action_reads) в счётчик не идут — иначе
         число растёт и перестаёт что-либо значить.
         """
@@ -3962,6 +3970,8 @@ class TasksMixin:
                     )::INT
                 FROM tasks t
                 LEFT JOIN task_action_reads r ON r.task_id = t.id AND r.user_id = %s
+                -- Неактуальные (17.12.2026) не ждут ничьих действий: их сняли с доски.
+                WHERE t.irrelevant_at IS NULL
             """.format(assignee_exists=self._TASK_ASSIGNEE_EXISTS_SQL), (
                 # У предиката участия ДВА плейсхолдера — id повторяется.
                 requester_id, requester_id, now,
@@ -4197,7 +4207,8 @@ class TasksMixin:
             project_id=None,
             task_key=None,
             section_id=None,
-            task_ids=None
+            task_ids=None,
+            irrelevant=None
     ):
         requester_id = int(requester_id)
         role = normalize_role_value(requester_role)
@@ -4227,6 +4238,18 @@ class TasksMixin:
             raise ValueError("INVALID_TASK_PERSON_SCOPE_FILTER")
         if backlog_norm and backlog_norm not in {'only', 'exclude'}:
             raise ValueError("INVALID_TASK_BACKLOG_FILTER")
+        # «Неактуальные» (17.12.2026): only — колонка доски, include — поиск и прямые
+        # ссылки, exclude — всё остальное. Без параметра неактуальные из выдачи уходят:
+        # «Мои задачи», закреплённая задача и старые клиенты их больше не видят. Задачу,
+        # которую просят по номеру или ключу (ссылка, карточка из колокола), отдаём всегда.
+        irrelevant_norm = (irrelevant or '').strip().lower() or None
+        if irrelevant_norm and irrelevant_norm not in {'only', 'exclude', 'include'}:
+            raise ValueError("INVALID_TASK_IRRELEVANT_FILTER")
+        direct_lookup = any(
+            value is not None and str(value).strip() != '' for value in (task_id, task_ids, task_key)
+        )
+        if irrelevant_norm is None:
+            irrelevant_norm = 'include' if direct_lookup else 'exclude'
 
         # Запрос без limit не должен уметь вытянуть всю базу — своя страховка на слое БД,
         # даже если кто-то дёрнет API напрямую.
@@ -4250,7 +4273,8 @@ class TasksMixin:
             "backlog": 0,
             "accepted": 0,
             "overdue": 0,
-            "delegated": 0
+            "delegated": 0,
+            "irrelevant": 0
         }
 
         scope = self._task_scope_filters(
@@ -4337,6 +4361,11 @@ class TasksMixin:
         elif backlog_norm == 'exclude':
             filtered_conditions.append("t.is_backlog = FALSE")
 
+        if irrelevant_norm == 'only':
+            filtered_conditions.append("t.irrelevant_at IS NOT NULL")
+        elif irrelevant_norm == 'exclude':
+            filtered_conditions.append("t.irrelevant_at IS NULL")
+
         if person_id_norm is not None:
             # «Входящие/исходящие» по человеку: исполнителем считается любой из
             # состава, поэтому «он исполняет» — это участие, а не равенство.
@@ -4374,15 +4403,18 @@ class TasksMixin:
                 )
                 summary_params.extend(base_params)
                 cursor.execute(f"""
+                    -- Неактуальные (17.12.2026) не идут ни в одну цифру сводки: их сняли
+                    -- с доски, они не «в работе» и не «просрочены». Своя цифра — irrelevant.
                     SELECT
-                        COUNT(*)::INT AS total_count,
-                        COUNT(*) FILTER (WHERE t.status = 'in_progress')::INT AS in_progress_count,
-                        COUNT(*) FILTER (WHERE t.status IN ('completed', 'accepted'))::INT AS completed_count,
-                        COUNT(*) FILTER (WHERE t.status = 'returned')::INT AS returned_count,
-                        COUNT(*) FILTER (WHERE t.is_backlog)::INT AS backlog_count,
-                        COUNT(*) FILTER (WHERE t.status = 'accepted')::INT AS accepted_count,
+                        COUNT(*) FILTER (WHERE t.irrelevant_at IS NULL)::INT AS total_count,
+                        COUNT(*) FILTER (WHERE t.irrelevant_at IS NULL AND t.status = 'in_progress')::INT AS in_progress_count,
+                        COUNT(*) FILTER (WHERE t.irrelevant_at IS NULL AND t.status IN ('completed', 'accepted'))::INT AS completed_count,
+                        COUNT(*) FILTER (WHERE t.irrelevant_at IS NULL AND t.status = 'returned')::INT AS returned_count,
+                        COUNT(*) FILTER (WHERE t.irrelevant_at IS NULL AND t.is_backlog)::INT AS backlog_count,
+                        COUNT(*) FILTER (WHERE t.irrelevant_at IS NULL AND t.status = 'accepted')::INT AS accepted_count,
                         COUNT(*) FILTER (
-                            WHERE t.due_at IS NOT NULL
+                            WHERE t.irrelevant_at IS NULL
+                              AND t.due_at IS NOT NULL
                               AND t.due_at < %s
                               AND t.status NOT IN ('completed', 'accepted')
                         )::INT AS overdue_count,
@@ -4390,16 +4422,18 @@ class TasksMixin:
                             -- «Поручено другим»: я поставил, и среди исполнителей
                             -- есть кто-то кроме меня. Задача «я + коллега» сюда
                             -- попадает — коллеге я её всё-таки поручил.
-                            WHERE t.created_by = %s
+                            WHERE t.irrelevant_at IS NULL
+                              AND t.created_by = %s
                               AND EXISTS (
                                   SELECT 1 FROM task_assignees ta_d
                                   WHERE ta_d.task_id = t.id AND ta_d.user_id <> %s
                               )
-                        )::INT AS delegated_count
+                        )::INT AS delegated_count,
+                        COUNT(*) FILTER (WHERE t.irrelevant_at IS NOT NULL)::INT AS irrelevant_count
                     FROM tasks t
                     {base_where_sql}
                 """, tuple(summary_params))
-                summary_row = cursor.fetchone() or (0, 0, 0, 0, 0, 0, 0, 0)
+                summary_row = cursor.fetchone() or (0, 0, 0, 0, 0, 0, 0, 0, 0)
                 summary = {
                     "total": int(summary_row[0] or 0),
                     "in_progress": int(summary_row[1] or 0),
@@ -4408,7 +4442,8 @@ class TasksMixin:
                     "backlog": int(summary_row[4] or 0),
                     "accepted": int(summary_row[5] or 0),
                     "overdue": int(summary_row[6] or 0),
-                    "delegated": int(summary_row[7] or 0)
+                    "delegated": int(summary_row[7] or 0),
+                    "irrelevant": int(summary_row[8] or 0)
                 }
 
             # Поиск: «сколько нашлось» и порядок решает ранжирование, а не COUNT
@@ -4495,12 +4530,14 @@ class TasksMixin:
                     sla.taken_at, sla.restored_at, sla.resolved_at, sla.paused_at, sla.pause_reason,
                     sla.pause_comment, sla.paused_minutes,
                     sla.level_from, sla.level_changed_at, sla.level_note,
-                    project.board_type, project.owner_user_id
+                    project.board_type, project.owner_user_id,
+                    t.irrelevant_at, t.irrelevant_by, irrelevant_user.name, t.irrelevant_comment
                 FROM tasks t
                 LEFT JOIN users assignee ON assignee.id = t.assigned_to
                 LEFT JOIN users creator ON creator.id = t.created_by
                 LEFT JOIN users completed_user ON completed_user.id = t.completed_by
                 LEFT JOIN users origin_user ON origin_user.id = t.requested_by_id
+                LEFT JOIN users irrelevant_user ON irrelevant_user.id = t.irrelevant_by
                 LEFT JOIN task_projects project ON project.id = t.project_id
                 LEFT JOIN task_project_sections section ON section.id = t.section_id
                 LEFT JOIN it_ticket_sla sla ON sla.task_id = t.id
@@ -4537,6 +4574,7 @@ class TasksMixin:
             watcher_rows = []
             flow_info = {}
             due_change_rows = []
+            irrelevance_rows = []
             subordinate_only_ids = set()
             if task_rows:
                 task_ids = [row[0] for row in task_rows]
@@ -4595,6 +4633,18 @@ class TasksMixin:
                      ORDER BY c.changed_at ASC, c.id ASC
                 """, (task_ids,))
                 due_change_rows = cursor.fetchall()
+
+                # Переносы в «Неактуальные» и возвраты (17.12.2026) — той же лентой
+                # «Истории»: кто, когда и с каким комментарием.
+                cursor.execute("""
+                    SELECT c.id, c.task_id, c.is_irrelevant, c.comment, c.changed_at,
+                           c.changed_by, u.name
+                      FROM task_irrelevance_changes c
+                      LEFT JOIN users u ON u.id = c.changed_by
+                     WHERE c.task_id = ANY(%s)
+                     ORDER BY c.changed_at ASC, c.id ASC
+                """, (task_ids,))
+                irrelevance_rows = cursor.fetchall()
 
                 # Задачу сотрудника на чужой доске (IC-8, 14.12.2026) админ раздела только
                 # смотрит, хотя в остальном видимом действует по роли (_task_actor_tx):
@@ -4657,11 +4707,12 @@ class TasksMixin:
                 "changed_by": row[5],
                 "changed_by_name": row[6]
             })
-        # Переносы срока — той же лентой, по времени среди статусов (IC-8, 14.12.2026).
-        if due_change_rows:
+        # Переносы срока — той же лентой, по времени среди статусов (IC-8, 14.12.2026),
+        # и туда же переносы в «Неактуальные» и возвраты из них (17.12.2026).
+        if due_change_rows or irrelevance_rows:
             history_at = {}
             for row in history_rows:
-                history_at[('status', row[0])] = row[4]
+                history_at[row[0]] = row[4]
             for row in due_change_rows:
                 history_map[row[1]].append({
                     "id": f"due-{row[0]}",
@@ -4673,11 +4724,22 @@ class TasksMixin:
                     "changed_by": row[6],
                     "changed_by_name": row[7]
                 })
-                history_at[('due', f"due-{row[0]}")] = row[5]
+                history_at[f"due-{row[0]}"] = row[5]
+            for row in irrelevance_rows:
+                history_map[row[1]].append({
+                    "id": f"irrelevant-{row[0]}",
+                    "status_code": 'irrelevant' if row[2] else 'relevant',
+                    "comment": row[3],
+                    "changed_at": self._task_dt_to_iso(row[4]),
+                    "changed_by": row[5],
+                    "changed_by_name": row[6]
+                })
+                history_at[f"irrelevant-{row[0]}"] = row[4]
 
+            # Ключи разные по виду: у статусов id — число, у остальных — строка с
+            # приставкой. Сортировка устойчивая: в одну секунду порядок записи остаётся.
             def _history_moment(item):
-                kind = 'due' if item['status_code'] == 'due_changed' else 'status'
-                return history_at.get((kind, item['id'])) or datetime.min
+                return history_at.get(item['id']) or datetime.min
 
             for items in history_map.values():
                 items.sort(key=_history_moment)
@@ -4884,14 +4946,19 @@ class TasksMixin:
                 "section": {"id": row[48], "name": row[49]} if row[48] else None,
                 "watchers": watcher_map.get(task_id, []),
                 # Задача этапа «Процесса»: {run_id, step_id, name, title, stage, stages}; иначе None.
-                "flow": flow_info.get(task_id)
+                "flow": flow_info.get(task_id),
+                # «Неактуальна» (17.12.2026): кто, когда и почему снял её с доски; иначе None.
+                "irrelevant": self._task_irrelevant_payload(row[72], row[73], row[74], row[75]),
             })
 
         payload = {
             "tasks": result,
             "total_all": int(summary.get("total", 0)),
             "total_filtered": int(total_filtered),
-            "summary": summary
+            "summary": summary,
+            # Каким срезом отобраны неактуальные: по нему доска узнаёт новый сервер —
+            # старый параметр молча пропустил бы и отдал в колонку все задачи подряд.
+            "irrelevant_filter": irrelevant_norm,
         }
         if search_hits is not None:
             # Что подсветить в строке и к какой ступени она относится: точное,
@@ -5030,10 +5097,12 @@ class TasksMixin:
                     COALESCE(origin_user.name, t.requested_by_name, creator.name),
                     t.production_brief,
                     project.code, t.project_number,
-                    t.priority_score
+                    t.priority_score,
+                    t.irrelevant_at, irrelevant_user.name, t.irrelevant_comment
                 FROM tasks t
                 LEFT JOIN users creator ON creator.id = t.created_by
                 LEFT JOIN users origin_user ON origin_user.id = t.requested_by_id
+                LEFT JOIN users irrelevant_user ON irrelevant_user.id = t.irrelevant_by
                 LEFT JOIN task_projects project ON project.id = t.project_id
                 LEFT JOIN LATERAL (
                     SELECT SUM(r.spent_minutes)::INT AS total
@@ -5078,6 +5147,10 @@ class TasksMixin:
             # Ключ задачи проекта (HR-125) — в колонку «№» вместо глобального id.
             "key": task_projects.format_task_key(row[19], row[20]),
             "priority_score": row[21],
+            # Лист «Неактуальные» (17.12.2026): когда, кто и почему.
+            "irrelevant_at": row[22],
+            "irrelevant_by_name": row[23],
+            "irrelevant_comment": row[24],
         } for row in rows]
 
     def update_task_status(self, task_id, requester_id, requester_role, action, comment=None, completion_summary=None,
@@ -5098,7 +5171,7 @@ class TasksMixin:
             # числу сдач раздел «Продакшн» нумерует версии материалов (задача #316).
             cursor.execute("""
                 SELECT
-                    t.id, t.created_by, t.assigned_to, t.status, t.requested_by_id
+                    t.id, t.created_by, t.assigned_to, t.status, t.requested_by_id, t.irrelevant_at
                 FROM tasks t
                 WHERE t.id = %s
                 FOR UPDATE
@@ -5106,6 +5179,9 @@ class TasksMixin:
             row = cursor.fetchone()
             if not row:
                 raise ValueError("TASK_NOT_FOUND")
+            # Неактуальную задачу по циклу не двигают: сначала суперадмин возвращает её.
+            if row[5] is not None:
+                raise ValueError("TASK_IRRELEVANT")
 
             created_by = row[1]
             assigned_to = row[2]
@@ -5377,7 +5453,8 @@ class TasksMixin:
             # Под замком строки, как смена статуса: перенос и сдача в одну и ту же
             # секунду иначе записали бы оба шага поверх друг друга.
             cursor.execute("""
-                SELECT t.status, t.is_backlog, t.backlog_rank, t.created_by, t.requested_by_id, t.due_at
+                SELECT t.status, t.is_backlog, t.backlog_rank, t.created_by, t.requested_by_id, t.due_at,
+                       t.irrelevant_at
                 FROM tasks t
                 WHERE t.id = %s
                 FOR UPDATE
@@ -5388,6 +5465,8 @@ class TasksMixin:
             current_status = row[0]
             current_backlog = bool(row[1])
             current_rank = row[2]
+            if row[6] is not None:
+                raise ValueError("TASK_IRRELEVANT")
             # Кто принимает итог — как _task_review_authority: поручитель, иначе постановщик.
             authority_id = row[4] if row[4] is not None else row[3]
             due_at = row[5]
@@ -5499,6 +5578,115 @@ class TasksMixin:
                 "updated": True,
                 "updated_at": self._task_dt_to_iso(updated_row[0] if updated_row else None),
                 "history_id": history_id,
+            }
+
+    # «Неактуальные» (владелец 17.12.2026: «колонку неактуальные, чтобы суперадмины
+    # могли их туда переносить с комментарием»). Комментарий обязателен: без него через
+    # месяц никто не вспомнит, почему задачу сняли. Потолок — как у текста уточнения.
+    TASK_IRRELEVANT_COMMENT_MAX = 2000
+
+    def _task_irrelevant_payload(self, irrelevant_at, by_id, by_name, comment):
+        """Отметка «неактуальна» для выдачи: кто, когда и почему; None — задача актуальна."""
+        if irrelevant_at is None:
+            return None
+        return {
+            "at": self._task_dt_to_iso(irrelevant_at),
+            "by": {"id": by_id, "name": by_name} if by_id else None,
+            "comment": comment or '',
+        }
+
+    def set_task_irrelevant(self, task_id, requester_id, requester_role, irrelevant, comment=None):
+        """Суперадмин переносит задачу в «Неактуальные» (irrelevant=True) или возвращает.
+
+        Это признак поверх статуса, как бэклог: статус, исполнители и отчёты остаются
+        как были, поэтому вернувшаяся задача встаёт ровно в ту колонку, откуда ушла.
+        Пока задача неактуальна, её не двигают по циклу (update_task_status и доска
+        отказывают), о ней не напоминают и её нет в «Ждут вас», колоколе и счётчиках.
+        Перенос — с обязательным комментарием, возврат — с необязательным; оба пишутся
+        в журнал task_irrelevance_changes и видны в «Истории» карточки. updated_at не
+        трогаем: иначе возврат снова зажёг бы в колоколе уже просмотренные причины.
+        Telegram не шлём — владелец просил только колонку с комментарием.
+        """
+        task_id = int(task_id)
+        requester_id = int(requester_id)
+        role = normalize_role_value(requester_role)
+        make_irrelevant = bool(irrelevant)
+        comment_norm = str(comment or '').strip()
+        if not role_has_min(role, 'super_admin'):
+            raise PermissionError("ONLY_SUPER_ADMIN_IRRELEVANT")
+        if make_irrelevant and not comment_norm:
+            raise ValueError("IRRELEVANT_COMMENT_REQUIRED")
+        if len(comment_norm) > self.TASK_IRRELEVANT_COMMENT_MAX:
+            raise ValueError("IRRELEVANT_COMMENT_TOO_LONG")
+
+        with self._get_cursor() as cursor:
+            # Под замком строки, как смена статуса: перенос и «Принять в работу» в одну
+            # секунду иначе прошли бы оба.
+            cursor.execute("""
+                SELECT t.status, t.is_backlog, t.irrelevant_at
+                FROM tasks t
+                WHERE t.id = %s
+                FOR UPDATE
+            """, (task_id,))
+            row = cursor.fetchone()
+            if not row:
+                raise ValueError("TASK_NOT_FOUND")
+            status, is_backlog, irrelevant_at = row[0], bool(row[1]), row[2]
+            already = (irrelevant_at is not None) == make_irrelevant
+            if already:
+                cursor.execute("""
+                    SELECT t.irrelevant_at, t.irrelevant_by, u.name, t.irrelevant_comment
+                    FROM tasks t
+                    LEFT JOIN users u ON u.id = t.irrelevant_by
+                    WHERE t.id = %s
+                """, (task_id,))
+                current = cursor.fetchone() or (None, None, None, None)
+                return {
+                    "task_id": task_id,
+                    "status": status,
+                    "is_backlog": is_backlog,
+                    "irrelevant": self._task_irrelevant_payload(*current),
+                    "updated": False,
+                }
+
+            if make_irrelevant:
+                cursor.execute("""
+                    UPDATE tasks
+                    SET irrelevant_at = (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Almaty'),
+                        irrelevant_by = %s,
+                        irrelevant_comment = %s
+                    WHERE id = %s
+                    RETURNING irrelevant_at
+                """, (requester_id, comment_norm, task_id))
+            else:
+                cursor.execute("""
+                    UPDATE tasks
+                    SET irrelevant_at = NULL,
+                        irrelevant_by = NULL,
+                        irrelevant_comment = NULL
+                    WHERE id = %s
+                    RETURNING irrelevant_at
+                """, (task_id,))
+            updated_row = cursor.fetchone()
+            cursor.execute("""
+                INSERT INTO task_irrelevance_changes (task_id, is_irrelevant, comment, changed_by)
+                VALUES (%s, %s, %s, %s)
+            """, (task_id, make_irrelevant, comment_norm or None, requester_id))
+
+            irrelevant_payload = None
+            if make_irrelevant:
+                cursor.execute("SELECT name FROM users WHERE id = %s", (requester_id,))
+                name_row = cursor.fetchone()
+                irrelevant_payload = self._task_irrelevant_payload(
+                    updated_row[0] if updated_row else None, requester_id,
+                    name_row[0] if name_row else None, comment_norm,
+                )
+            return {
+                "task_id": task_id,
+                "status": status,
+                "is_backlog": is_backlog,
+                "irrelevant": irrelevant_payload,
+                "updated": True,
             }
 
     def update_task_checklist_item(self, task_id, checklist_item_id, requester_id, requester_role, is_done,

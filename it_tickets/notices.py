@@ -284,6 +284,7 @@ def watch_tx(cursor, now):
         SELECT s.task_id, {columns}, t.status, t.assigned_to, COALESCE(t.requested_by_id, t.created_by)
           FROM it_ticket_sla s JOIN tasks t ON t.id = s.task_id
          WHERE t.status IN ('assigned', 'in_progress', 'returned') AND s.resolved_at IS NULL
+           AND t.irrelevant_at IS NULL
          ORDER BY s.task_id
     """)
     rows = cursor.fetchall()
@@ -347,8 +348,10 @@ _STAGE_OPEN_SQL = """
 """
 # Живая ли строка (n — it_ticket_notices, t — tasks, s — it_ticket_sla, параметр now). Одно правило
 # у колокола и у очереди Telegram: что погасло в колоколе, то и не отправляется.
+# Неактуальная заявка (раздел «Задачи», 17.12.2026) гасит свои строки: её сняли с доски.
 RELEVANT_SQL = f"""
     (t.status IN ('assigned', 'in_progress', 'returned')
+     AND t.irrelevant_at IS NULL
      AND CASE n.kind
          WHEN 'new' THEN t.status = 'assigned'
          WHEN 'warn' THEN n.ref_at > %(now)s AND COALESCE({_STAGE_OPEN_SQL}, FALSE)

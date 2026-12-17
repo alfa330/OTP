@@ -124,7 +124,10 @@ export function formatSlaMoment(date, now = new Date()) {
 
 const OPEN_STATUSES = new Set(['assigned', 'in_progress', 'returned']);
 /** Таймер вместо обычного срока — у открытой заявки с SLA. */
-export const slaShowsTimer = (task) => Boolean(task?.it_sla?.level) && OPEN_STATUSES.has(task?.status);
+/* Неактуальная заявка (снята с доски, 17.12.2026) таймер не показывает: напоминания о
+   сроках по ней тоже не идут (it_tickets/notices.py). */
+export const slaShowsTimer = (task) => Boolean(task?.it_sla?.level) && OPEN_STATUSES.has(task?.status)
+  && !task?.irrelevant;
 
 /** Метка таймера на карточке доски: { text, tone, title } или null. */
 export function slaChip(task, now = new Date()) {

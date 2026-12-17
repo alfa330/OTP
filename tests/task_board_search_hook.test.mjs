@@ -140,7 +140,7 @@ test('один запрос на строку: пока человек печа�
   assert.equal(host.state.isActive, true);
   await settle();
   assert.equal(api.calls.length, 1);
-  assert.deepEqual(api.calls[0].params, { mine: 'any', q: 'табель', limit: 30, offset: 0, summary: 0 });
+  assert.deepEqual(api.calls[0].params, { mine: 'any', q: 'табель', irrelevant: 'include', limit: 30, offset: 0, summary: 0 });
   assert.equal(host.state.isPending, true);
   api.calls[0].resolve(api.page('табель', 0, 3, 3));
   await flush();
@@ -256,7 +256,7 @@ test('другая доска или проект — поиск заново с
   await settle();
   host.rerender({ scopeKey: 'all|5|all', scopeParams: { project_id: '5' } });
   assert.equal(api.calls[0].aborted, true);
-  assert.deepEqual(api.calls[1].params, { project_id: '5', q: 'акт', limit: 30, offset: 0, summary: 0 });
+  assert.deepEqual(api.calls[1].params, { project_id: '5', q: 'акт', irrelevant: 'include', limit: 30, offset: 0, summary: 0 });
   host.state.setText('');
   await flush();
   assert.equal(api.calls[1].aborted, true);

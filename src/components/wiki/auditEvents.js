@@ -233,6 +233,11 @@ const FIELD_TITLE = {
     pass_required: 'обязательность теста', quiz: 'тест', photos: 'фотографии',
     schedule: 'запуск', read_limit_seconds: 'время на чтение',
     quiz_limit_seconds: 'время на тест',
+    /* Поля акции (wiki/promotions.py) — теми словами, что стоят в её форме. */
+    condition: 'условие', reward_amount: 'сумма', reward_text: 'награда', how_to_join: 'как подключиться',
+    parks_mode: 'парки', parks: 'парки', cities: 'города', profiles: 'кто участвует',
+    combinable_group: 'группа', driver_text_ru: 'текст для водителя',
+    driver_text_kk: 'текст на казахском', operator_notes: 'заметка оператору',
 };
 
 const VALUE_TITLE = {
