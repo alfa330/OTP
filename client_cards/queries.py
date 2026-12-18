@@ -2057,9 +2057,18 @@ def mark_overdue(cursor, request_id, *, accept, resolve, now):
 
 # ─── Аналитика запросов (IC-370, п. 9) ───────────────────────────────────────
 
+# Отдел запроса без отдела-получателя — по ветке причины, второй уровень пути: «Запрос в другие отделы → L2 (ООЗ)
+# → …» (владелец, 18.12.2026: «отдел по ветке причины» — у Тез КЦ отделов-получателей нет, и вся «Аналитика
+# по отделам» стояла одной строкой «Без отдела»). То же правило — колонка «Отдел» реестра (rules.registry_topic);
+# путь, срезанный сверху («… → …»), по уровням не разложить.
+_BRANCH_DEPARTMENT = ("(CASE WHEN r.topic_title LIKE '…%%' OR POSITION(' → ' IN r.topic_title) = 0 THEN NULL"
+                      " ELSE NULLIF(BTRIM(split_part(r.topic_title, ' → ', 2)), '') END)")
+
 _ANALYTICS_GROUPS = {
-    # Отдел — по нынешнему названию, а запрос без отдела — своей строкой.
-    'destination': ("r.destination_id", "COALESCE(MAX(dst.title), MAX(r.destination_title), 'Без отдела')"),
+    # Отдел — по нынешнему названию, без отдела-получателя — по ветке причины, а без причины — своей строкой.
+    'destination': ("CASE WHEN r.destination_id IS NOT NULL THEN r.destination_id::text"
+                    " ELSE 'branch:' || " + _BRANCH_DEPARTMENT + " END",
+                    "COALESCE(MAX(dst.title), MAX(r.destination_title), MAX(" + _BRANCH_DEPARTMENT + "), 'Без отдела')"),
     'type': ("r.type_id", "COALESCE(MAX(r.type_title), 'Без типа')"),
     'assignee': ("r.assignee_id", "COALESCE(MAX(r.assignee_name), 'Не приняты')"),
 }
@@ -2112,9 +2121,18 @@ def requests_analytics(cursor, department_ids, *, date_from, date_to, now, queue
     result = {'total': pack(cursor.fetchone())}
     for group, (key, title) in _ANALYTICS_GROUPS.items():
         cursor.execute("SELECT " + key + ", " + title + ", " + measures + base
-                       + " GROUP BY " + key + " ORDER BY COUNT(*) DESC, 2", params)
-        result[group] = [dict(pack(row[2:]), id=row[0], title=row[1]) for row in cursor.fetchall()]
+                       + " GROUP BY 1 ORDER BY COUNT(*) DESC, 2", params)
+        result[group] = [dict(pack(row[2:]), id=_group_id(row[0]), title=row[1]) for row in cursor.fetchall()]
     return result
+
+
+def _group_id(value):
+    """Ключ строки разреза: id отдела, типа или исполнителя числом; отдел по ветке причины — строкой
+    «branch:…»; None — «Без отдела» / «Без типа» / «Не приняты»."""
+    if value is None or isinstance(value, int):
+        return value
+    text = str(value)
+    return int(text) if text.isdigit() else text
 
 
 # ─── Алерты о росте обращений ────────────────────────────────────────────────

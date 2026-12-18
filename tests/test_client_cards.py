@@ -1406,18 +1406,28 @@ def test_direction_from_address_and_outgoing_mark_in_group():
 
 # ─── Отчёты 18.12.2026: реестр запросов, тематика по городам, ошибки в категориях ─
 
-def test_registry_category_and_topic_come_from_the_reason_path():
-    """Владелец, 18.12.2026, отчёт для главы ООЗ: «категория, тематика» — уровень над выбранной причиной и
-    она сама; тип запроса, если отдел его завёл, — категория, как в строке списка «Запросы»."""
-    path = 'Запрос → L2 (ООЗ) → Финансовые запросы → Разморозка баланса'
-    assert rules.registry_topic(rules.split_topic_path(path)) == ('Финансовые запросы', 'Разморозка баланса')
-    assert rules.registry_topic(['Запрос (требует решения)', 'L2 (ООЗ)', 'Снятие блокировки']) == ('L2 (ООЗ)', 'Снятие блокировки')
-    assert rules.registry_topic(['Жалоба']) == ('', 'Жалоба')
-    assert rules.registry_topic(['Запрос', 'Супервайзеру'], 'Возврат средств') == ('Возврат средств', 'Супервайзеру')
-    assert rules.registry_topic([]) == ('', '')
-    # Срезанные сверху уровни (topic_path_text) в категорию не попадают.
+def test_registry_department_category_and_topic_come_from_the_reason_levels():
+    """Владелец, 18.12.2026, отчёт для главы ООЗ: «категория, тематика», затем «отдел по ветке причины… в один
+    столбец Финансовые запросы, рядом в другом столбце подтема». Дерево запросов Тез КЦ: основная причина →
+    отдел → категория → подтема; отдел-получатель и тип запроса, если заведены, — главнее ветки."""
+    path = 'Запрос в другие отделы → L2 (ООЗ) → Финансовые запросы → Вопросы по стоимости заказа'
+    assert rules.registry_topic(rules.split_topic_path(path)) == (
+        'L2 (ООЗ)', 'Финансовые запросы', 'Вопросы по стоимости заказа')
+    # Категория без подтем, отдел без категорий, причина в один уровень — ничего не теряется и не повторяется.
+    assert rules.registry_topic(['Запрос', 'Фин. отдел', 'Возврат комиссии']) == ('Фин. отдел', 'Возврат комиссии', '')
+    assert rules.registry_topic(['Запрос', 'Супервайзеру']) == ('Супервайзеру', '', '')
+    assert rules.registry_topic(['Жалоба']) == ('', '', 'Жалоба')
+    assert rules.registry_topic([]) == ('', '', '')
+    # Отдел-получатель и тип запроса — главнее ветки; уровень, совпавший с типом, в тематику не повторяется.
+    assert rules.registry_topic(['Запрос', 'L2 (ООЗ)', 'Финансовые запросы', 'Разморозка'], 'Финансовые запросы', 'L2') == (
+        'L2', 'Финансовые запросы', 'Разморозка')
+    assert rules.registry_topic(['Запрос', 'Фин. отдел', 'Возврат комиссии'], 'Возвраты') == (
+        'Фин. отдел', 'Возвраты', 'Возврат комиссии')
+    # Путь, срезанный сверху, по уровням не разложить: тематика — последний уровень, категория — над ним.
     assert rules.split_topic_path('… → Финансовые запросы → Перенос денежных средств') == [
         'Финансовые запросы', 'Перенос денежных средств']
+    assert rules.registry_topic(['Финансовые запросы', 'Перенос денежных средств'], truncated=True) == (
+        '', 'Финансовые запросы', 'Перенос денежных средств')
 
 
 def test_registry_row_has_date_and_time_apart():
@@ -1426,14 +1436,29 @@ def test_registry_row_has_date_and_time_apart():
                'created_at': datetime(2026, 12, 18, 13, 26, 41), 'direction': rules.DIRECTION_OUT}
     row = rules.registry_row(request, {'kind': 'driver', 'tez_id': 70001, 'city': 'Алматы'},
                              {rules.STAGE_RESOLVED: 'Решён'})
-    assert (row['kind_label'], row['tez_id'], row['category'], row['topic']) == (
-        'Водитель', 70001, 'Изменение статуса заказа', 'Отмена заказа')
+    assert (row['kind_label'], row['tez_id'], row['department'], row['category'], row['topic']) == (
+        'Водитель', 70001, 'L2 (ООЗ)', 'Изменение статуса заказа', 'Отмена заказа')
     assert (row['stage_label'], row['city'], row['date'].isoformat(), row['time'].isoformat()) == (
         'Решён', 'Алматы', '2026-12-18', '13:26:00')
     assert row['account_url'] == rules.account_url('driver', 70001)
     assert row['direction'] == rules.DIRECTION_OUT
     lonely = rules.registry_row(dict(request, topic_title=None, direction=None, created_at=None))
-    assert (lonely['kind_label'], lonely['tez_id'], lonely['account_url'], lonely['topic']) == ('Без аккаунта', None, None, '')
+    assert (lonely['kind_label'], lonely['tez_id'], lonely['account_url'], lonely['department'], lonely['topic']) == (
+        'Без аккаунта', None, None, '', '')
+    # Закрыт: дата и время отдельно; у закрытого без ответственного — кто закрыл (запросы до 18.12.2026,
+    # закрытые сразу из «Нового»).
+    assert (row['closed_date'], row['closed_time'], row['assignee']) == (None, None, '')
+    closed = rules.registry_row(dict(request, resolved_at=datetime(2026, 12, 18, 13, 40, 5), resolved_by_name='Дина',
+                                     resolution='Отменили заказ'), {'kind': 'driver', 'tez_id': 70001})
+    assert (closed['closed_date'].isoformat(), closed['closed_time'].isoformat(), closed['assignee']) == (
+        '2026-12-18', '13:40:00', 'Дина')
+    assert rules.registry_row(dict(request, assignee_name='Ерлан', resolved_by_name='Дина'))['assignee'] == 'Ерлан'
+    # Открытый — без даты закрытия, даже если когда-то закрывали (resolved_at сбрасывается при возврате).
+    reopened = rules.registry_row(dict(request, stage=rules.STAGE_IN_WORK, resolved_at=datetime(2026, 12, 18, 13, 0)))
+    assert (reopened['closed_date'], reopened['assignee']) == (None, '')
+    # Отдел-получатель — главнее ветки причины; срезанный сверху путь отдела не даёт.
+    assert rules.registry_row(dict(request, destination_title='Финансы'))['department'] == 'Финансы'
+    assert rules.registry_row(dict(request, topic_title='… → Изменение статуса заказа → Отмена заказа'))['department'] == ''
     assert (lonely['date'], lonely['time'], lonely['direction']) == (None, None, rules.DIRECTION_IN)
 
 

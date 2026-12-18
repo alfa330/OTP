@@ -1451,7 +1451,10 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
         _department_id, date_from, date_to, items, truncated = _registry(ctx)
         public = [dict(item, created_at=_iso(item['created_at']),
                        date=item['date'].isoformat() if item['date'] else None,
-                       time=item['time'].strftime('%H:%M') if item['time'] else None) for item in items]
+                       time=item['time'].strftime('%H:%M') if item['time'] else None,
+                       closed_date=item['closed_date'].isoformat() if item['closed_date'] else None,
+                       closed_time=item['closed_time'].strftime('%H:%M') if item['closed_time'] else None)
+                  for item in items]
         return jsonify({'items': public, 'truncated': truncated, 'limit': rules.REGISTRY_LIMIT,
                         'from': date_from.isoformat(), 'to': date_to.isoformat()})
 

@@ -1,17 +1,20 @@
 # -*- coding: utf-8 -*-
 """Выгрузки раздела «Запросы КЦ» в xlsx (владелец, 17–18.12.2026).
 
-- «Реестр запросов» — для главы ООЗ: кто обратился и его ID, категория, тематика, описание
-  оператора, статус и номер, город, дата и время отдельно. Отчётом за период и выгрузкой
-  списка «Запросы» с его фильтрами — одни и те же колонки.
+- «Реестр запросов» — для главы ООЗ: колонки прежней выгрузки списка «Запросы» — номер, кто обратился
+  и его ID, отдел, категория и тематика, описание оператора, статус, ответственный, итог; дата и время
+  обращения и закрытия — отдельными колонками. Отчётом за период и выгрузкой списка «Запросы» с его
+  фильтрами — одни и те же колонки.
 - «Тематика по городам» — для главы Тез КЦ: обращения и запросы, причина × город.
 - «Ошибки в категориях» — что ООЗ исправила за операторами: для тренинга.
 
 Числа лежат числами, дата и время — ячейками даты и времени с форматами 'dd.mm.yyyy' и 'hh:mm'
-(строчными: Quick Look читает 'DD' как день года).
+(строчными: Quick Look читает 'DD' как день года). Номер заказа — текстом, без зелёного уголка «Число
+сохранено как текст» (узел <ignoredErrors> дописывается в готовый файл: openpyxl его не пишет).
 """
 
 from io import BytesIO
+from zipfile import ZIP_DEFLATED, ZipFile
 
 from openpyxl import Workbook
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
@@ -36,11 +39,38 @@ def export_filename(title, department_name='', date_from=None, date_to=None):
     return name + '.xlsx'
 
 
-def _save(workbook):
+def _suppress_number_as_text(stream, sqrefs):
+    """Гасит «Число сохранено как текст» у диапазонов {путь листа: 'A2:A9'} — так же, как
+    _excel_suppress_number_as_text_warning в bot_schedule2 (сюда не импортируется: цикл)."""
+    tags_after = ('<smartTags', '<drawing', '<legacyDrawing', '<picture', '<oleObjects', '<controls',
+                  '<webPublishItems', '<tableParts', '<extLst')
+    source = ZipFile(stream)
+    patched = BytesIO()
+    try:
+        with ZipFile(patched, 'w', ZIP_DEFLATED) as target:
+            for item in source.infolist():
+                data = source.read(item.filename)
+                sqref = sqrefs.get(item.filename)
+                if sqref:
+                    xml = data.decode('utf-8')
+                    if '<ignoredErrors' not in xml:
+                        node = '<ignoredErrors><ignoredError sqref="%s" numberStoredAsText="1"/></ignoredErrors>' % sqref
+                        positions = [pos for pos in (xml.find(tag) for tag in tags_after) if pos != -1]
+                        insert_at = min(positions) if positions else xml.rfind('</worksheet>')
+                        if insert_at != -1:
+                            data = (xml[:insert_at] + node + xml[insert_at:]).encode('utf-8')
+                target.writestr(item, data)
+    finally:
+        source.close()
+    patched.seek(0)
+    return patched
+
+
+def _save(workbook, sqrefs=None):
     stream = BytesIO()
     workbook.save(stream)
     stream.seek(0)
-    return stream
+    return _suppress_number_as_text(stream, sqrefs) if sqrefs else stream
 
 
 def _title(sheet, text, note=''):
@@ -51,15 +81,24 @@ def _title(sheet, text, note=''):
 
 # ─── «Реестр запросов» (для главы ООЗ) ───────────────────────────────────────
 
-# Колонки — в порядке владельца (18.12.2026): «айди вод/пасс, категория, тематика; от опера — описание,
-# статус сделки и номер, город; дата и время обращения отдельно». Направление и источник — признаки
-# запроса, которые в списке «Запросы» стоят пометкой (правило владельца того же дня: «пометка что это
-# исход» — и в выгрузках): звонок входящий или исходящий, запрос из звонка или из чата Тез.
+# Колонки — те же, что в прежней выгрузке списка «Запросы», с правками владельца (18.12.2026): дата и время
+# обращения и закрытия — отдельными колонками («дата и время обращения отдельно», «столбец закрыт нужно
+# разделить на две»); отдел — по ветке причины, когда отдела-получателя нет («отдел по ветке причины»);
+# категория и тематика — разными колонками («в один столбец Финансовые запросы, рядом подтема»;
+# rules.registry_topic). Направление и источник — признаки запроса, которые в списке стоят пометкой.
 REGISTRY_COLUMNS = (
-    ('Водитель / клиент', 17), ('ID', 10), ('Категория', 30), ('Тематика', 36), ('Описание оператора', 60),
-    ('Статус', 20), ('№ запроса', 11), ('Город', 17), ('Дата', 11), ('Время', 8), ('Направление', 13),
-    ('Источник', 12),
+    ('№ запроса', 10), ('Дата обращения', 11), ('Время обращения', 9), ('Кто обратился', 14),
+    ('ID водителя / клиента', 14), ('Имя', 26), ('Телефон', 16), ('Город', 15), ('Отдел', 16), ('Категория', 28),
+    ('Тематика', 34), ('Описание оператора', 56), ('Номер заказа', 14), ('Статус', 20), ('Ответственный', 26),
+    ('Оператор', 26), ('Итог / причина отмены', 40), ('Дата закрытия', 11), ('Время закрытия', 9),
+    ('Источник', 12), ('Направление', 13),
 )
+_REGISTRY_TITLES = [title for title, _width in REGISTRY_COLUMNS]
+_REGISTRY_INDEX = {title: index + 1 for index, title in enumerate(_REGISTRY_TITLES)}
+_REGISTRY_WRAP = {_REGISTRY_INDEX[title] for title in ('Категория', 'Тематика', 'Описание оператора',
+                                                       'Итог / причина отмены')}
+_REGISTRY_DATES = {_REGISTRY_INDEX['Дата обращения'], _REGISTRY_INDEX['Дата закрытия']}
+_REGISTRY_TIMES = {_REGISTRY_INDEX['Время обращения'], _REGISTRY_INDEX['Время закрытия']}
 TIME_FORMAT = 'hh:mm'
 TOP = Alignment(vertical='top')
 # Уровень причины в «Тематике по городам» — отступом в самом тексте (по два широких пробела на уровень):
@@ -67,33 +106,40 @@ TOP = Alignment(vertical='top')
 LEVEL_INDENT = '\u2003\u2003'
 
 
+def registry_values(item):
+    """Строка реестра (rules.registry_row) → значения колонок REGISTRY_COLUMNS по порядку."""
+    return [
+        item.get('id'), item.get('date'), item.get('time'), item.get('kind_label') or '', item.get('tez_id'),
+        item.get('name') or '', item.get('phone') or '', item.get('city') or '', item.get('department') or '',
+        item.get('category') or '', item.get('topic') or '', item.get('body') or '', item.get('order_number') or '',
+        item.get('stage_label') or '', item.get('assignee') or '', item.get('author') or '', item.get('resolution') or '',
+        item.get('closed_date'), item.get('closed_time'),
+        # Запрос из карточки переписки «Чатов Тез» — «WhatsApp», не «Звонок» (card_direction).
+        rules.source_label(item.get('source'), item.get('card_direction')),
+        rules.DIRECTION_LABELS.get(item.get('direction'), rules.DIRECTION_LABELS[rules.DIRECTION_IN]),
+    ]
+
+
 def build_registry_workbook(items, *, department_name='', date_from=None, date_to=None, truncated=False,
                             generated_by='', generated_at=None):
     """Реестр запросов: заголовок в первой строке и фильтры Excel на нём — таблицу сразу сортируют и
-    сводят. ID и номер — числами, дата и время — отдельными ячейками даты и времени."""
+    сводят. № и ID — числами, даты и время — ячейками даты и времени, номер заказа — текстом (ведущие
+    нули), без зелёного уголка «Число сохранено как текст»."""
     workbook = Workbook()
     sheet = workbook.active
     sheet.title = 'Реестр запросов'
-    _header(sheet, 1, [title for title, _width in REGISTRY_COLUMNS])
+    _header(sheet, 1, _REGISTRY_TITLES)
     _widths(sheet, [width for _title, width in REGISTRY_COLUMNS])
-    sheet.freeze_panes = 'A2'
+    sheet.freeze_panes = 'B2'
     row_index = 1
     for item in items:
         row_index += 1
-        values = [
-            item.get('kind_label') or '', item.get('tez_id'), item.get('category') or '', item.get('topic') or '',
-            item.get('body') or '', item.get('stage_label') or '', item.get('id'), item.get('city') or '',
-            item.get('date'), item.get('time'),
-            rules.DIRECTION_LABELS.get(item.get('direction'), rules.DIRECTION_LABELS[rules.DIRECTION_IN]),
-            # Запрос из карточки переписки «Чатов Тез» — «WhatsApp», не «Звонок» (card_direction).
-            rules.source_label(item.get('source'), item.get('card_direction')),
-        ]
-        for column, value in enumerate(values, start=1):
+        for column, value in enumerate(registry_values(item), start=1):
             cell = sheet.cell(row=row_index, column=column, value=_clean(value))
-            cell.alignment = WRAP_TOP if column in (3, 4, 5) else TOP
-            if column == 9 and value is not None:
+            cell.alignment = WRAP_TOP if column in _REGISTRY_WRAP else TOP
+            if column in _REGISTRY_DATES and value is not None:
                 cell.number_format = DATE_FORMAT
-            elif column == 10 and value is not None:
+            elif column in _REGISTRY_TIMES and value is not None:
                 cell.number_format = TIME_FORMAT
     if row_index > 1:
         sheet.auto_filter.ref = 'A1:%s%d' % (get_column_letter(len(REGISTRY_COLUMNS)), row_index)
@@ -106,7 +152,8 @@ def build_registry_workbook(items, *, department_name='', date_from=None, date_t
         sheet.cell(row=row_index + 3, column=1, value=_clean(
             'Показаны первые %d запросов — выберите период короче, чтобы выгрузить все.' % rules.REGISTRY_LIMIT
         )).font = NOTE_FONT
-    return _save(workbook)
+    order = get_column_letter(_REGISTRY_INDEX['Номер заказа'])
+    return _save(workbook, {'xl/worksheets/sheet1.xml': '%s2:%s%d' % (order, order, row_index)} if row_index > 1 else None)
 
 
 # ─── «Тематика по городам» (для главы Тез КЦ) ────────────────────────────────

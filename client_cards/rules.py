@@ -510,18 +510,26 @@ def split_topic_path(text):
     return [part.strip() for part in str(text or '').split(PATH_SEPARATOR) if part.strip() and part.strip() != '…']
 
 
-def registry_topic(titles, type_title=None):
-    """Категория и тематика запроса — колонки реестра (владелец, 18.12.2026, отчёт для главы ООЗ:
-    «айди вод/пасс, категория, тематика»). (категория, тематика).
+def registry_topic(titles, type_title=None, destination_title=None, truncated=False):
+    """Отдел, категория и тематика запроса — колонки реестра (владелец, 18.12.2026, отчёт для главы ООЗ:
+    «айди вод/пасс, категория, тематика»; затем: «отдел по ветке причины… в один столбец Финансовые
+    запросы, рядом в другом столбце подтема Вопросы по стоимости заказа»). (отдел, категория, тематика).
 
-    titles — уровни причины от основной: «Запрос → L2 (ООЗ) → Финансовые запросы → Разморозка
-    баланса». Тематика — сама выбранная причина, последний уровень; категория — уровень над ней
-    («Финансовые запросы»), а если отдел завёл тип запроса — тип, как в строке списка «Запросы».
-    У причины в один уровень категории нет."""
+    titles — уровни причины от основной. Дерево запросов Тез КЦ: основная причина → отдел → категория →
+    подтема: «Запрос в другие отделы → L2 (ООЗ) → Финансовые запросы → Вопросы по стоимости заказа».
+    Отдел — отдел-получатель запроса, а без него — второй уровень; категория — третий уровень, а если
+    отдел завёл тип запроса — тип; тематика — подтема (четвёртый уровень и глубже). Причина в один
+    уровень — сама тематика. Путь, срезанный сверху (truncated, topic_path_text), по уровням не
+    разложить: тематика — последний уровень, категория — уровень над ним."""
     parts = [str(title).strip() for title in titles or () if str(title or '').strip()]
-    if not parts:
-        return (type_title or '', '')
-    return (type_title or (parts[-2] if len(parts) > 1 else ''), parts[-1])
+    if truncated or len(parts) < 2:
+        return (destination_title or '', type_title or (parts[-2] if len(parts) > 1 else ''), parts[-1] if parts else '')
+    department = destination_title or parts[1]
+    rest = parts[2:]
+    if type_title:
+        # Тип — категория отдела; уровни ниже отдела, кроме совпадающего с типом, — тематика.
+        return department, type_title, PATH_SEPARATOR.join(part for part in rest if part != type_title)
+    return department, (rest[0] if rest else ''), PATH_SEPARATOR.join(rest[1:])
 
 
 # Отчёты вкладки «Отчёт» (владелец, 17–18.12.2026): «Обращения»; «Тематика по городам» и «Ошибки в
@@ -545,20 +553,26 @@ NO_ACCOUNT_KIND_LABEL = 'Без аккаунта'
 
 def registry_row(request, account=None, labels=None, admin_url=None):
     """Строка «Реестра запросов» (владелец, 18.12.2026, для главы ООЗ) — в его порядке колонок:
-    кто обратился и его ID в Тез, категория и тематика (registry_topic по причине запроса),
+    кто обратился и его ID в Тез, отдел, категория и тематика (registry_topic по причине запроса),
+    имя, телефон, номер заказа, ответственный, оператор, итог, когда закрыт — дата и время отдельно,
     описание оператора, статус и номер запроса, город, дата и время создания — отдельно.
     Направление звонка — пометкой «Исход» (18.12.2026), источник — «Звонок» или «Чат Тез»."""
     account = account or {}
     kind = account.get('kind')
-    category, topic = registry_topic(split_topic_path(request.get('topic_title')), request.get('type_title'))
+    title = str(request.get('topic_title') or '').strip()
+    department, category, topic = registry_topic(split_topic_path(title), request.get('type_title'),
+                                                 request.get('destination_title'), truncated=title.startswith('…'))
     created = request.get('created_at')
     tez_id = account.get('tez_id')
+    closed = request.get('stage') in REQUEST_STAGES_CLOSED
+    closed_at = request.get('resolved_at') if closed else None
     return {
         'id': int(request['id']),
         'kind': kind,
         'kind_label': KIND_LABELS.get(kind) or NO_ACCOUNT_KIND_LABEL,
         'tez_id': int(tez_id) if tez_id is not None else None,
         'account_url': account_url(kind, tez_id, admin_url or DEFAULT_ADMIN_URL) if kind and tez_id else None,
+        'department': department,
         'category': category,
         'topic': topic,
         'body': request.get('body') or '',
@@ -568,6 +582,16 @@ def registry_row(request, account=None, labels=None, admin_url=None):
         'created_at': created,
         'date': created.date() if created else None,
         'time': created.time().replace(second=0, microsecond=0) if created else None,
+        'name': account.get('full_name') or '',
+        'phone': format_phone(request.get('phone')) or (request.get('phone') or ''),
+        'order_number': request.get('order_number') or '',
+        # Ответственный; у закрытого без него — кто закрыл (до 18.12.2026 закрытый сразу из «Нового» оставался
+        # без ответственного, см. ClientCardsService._stage_fields).
+        'assignee': request.get('assignee_name') or (request.get('resolved_by_name') if closed else '') or '',
+        'author': request.get('created_by_name') or '',
+        'resolution': request.get('resolution') or '',
+        'closed_date': closed_at.date() if closed_at else None,
+        'closed_time': closed_at.time().replace(second=0, microsecond=0) if closed_at else None,
         'direction': request.get('direction') or DIRECTION_IN,
         'source': request.get('source') or SOURCE_CARD,
         # Вид карточки запроса: из переписки «Чатов Тез» — источник «WhatsApp» (source_label).

@@ -1393,7 +1393,8 @@ class ClientCardsService:
 
         Меняют те, кто ведёт запрос (access.can_move_request). Решён и Отменён — только с
         итогом или причиной (п. 5 ТЗ): их видит автор. «Новый» возвращает запрос в очередь
-        отдела без ответственного; «В работе» без ответственного делает им того, кто перенёс.
+        отдела без ответственного; любая другая стадия без ответственного делает им того, кто перенёс
+        или закрыл.
         «Требуется информация» в отделе с паузой срока останавливает срок решения, выход из
         неё сдвигает срок на длину паузы (п. 7). Возврат закрытого — «возврат в работу» в
         аналитике (п. 9). Перенос остаётся строкой в переписке; закрытие уходит короткой
@@ -1489,7 +1490,10 @@ class ClientCardsService:
                               resolve_overdue_at=None, resolve_due_at=rules.due_at(now, resolve_min))
         if stage == rules.STAGE_NEW:
             fields.update(assignee_id=None, assignee_name=None, assigned_at=None)
-        elif not closing and not request.get('assignee_id'):
+        elif not request.get('assignee_id'):
+            # Запрос без ответственного берёт тот, кто его перенёс или закрыл: он его и разобрал. Раньше
+            # закрытый сразу из «Нового» (минуя «Принять в работу») оставался без ответственного — владелец,
+            # 18.12.2026: «почему-то по первому и по 7 запросу не имеется исполнителей».
             fields.update(assignee_id=ctx['user_id'], assignee_name=ctx['name'], assigned_at=now,
                           accepted_at=request.get('accepted_at') or now)
         return fields

@@ -2755,21 +2755,37 @@ def test_api_topics_by_city_and_requests_export(api):
     status, response = api.get('/requests/export', user=BOARDER)
     assert status == 200 and response.mimetype == XLSX
     sheet = load_workbook(BytesIO(response.get_data()))['Реестр запросов']
-    assert [cell.value for cell in sheet[1]] == [title for title, _width in exports.REGISTRY_COLUMNS]
-    assert sheet.max_row >= 4 and (sheet['C2'].value, sheet['D2'].value) == ('Заказы', 'Не приходят заказы')
-    assert (sheet['I2'].number_format, sheet['J2'].number_format) == ('dd.mm.yyyy', 'hh:mm')
+    header = [cell.value for cell in sheet[1]]
+    assert header == [title for title, _width in exports.REGISTRY_COLUMNS]
+    column = {title: index + 1 for index, title in enumerate(header)}
+    # Дерево отдела в два уровня («Заказы → Не приходят заказы»): второй уровень — отдел, как у Тез КЦ
+    # («Запрос в другие отделы → L2 (ООЗ) → …»); категории и подтемы ниже него нет.
+    assert sheet.max_row >= 4 and [sheet.cell(row=2, column=column[title]).value
+                                   for title in ('Отдел', 'Категория', 'Тематика')] == ['Не приходят заказы', None, None]
+    assert (sheet.cell(row=2, column=column['Дата обращения']).number_format,
+            sheet.cell(row=2, column=column['Время обращения']).number_format) == ('dd.mm.yyyy', 'hh:mm')
     assert api.get('/requests/export')[0] == 403
 
 
 def test_api_requests_registry_for_the_ooz_head(api):
     """«Реестр запросов» (владелец, 18.12.2026, для главы ООЗ): строка на запрос — кто обратился и его ID,
-    категория, тематика, описание, статус и номер, город, дата и время отдельно. Ведущему доску (глава ООЗ)
-    вкладка «Отчёт» — с одним реестром, руководителю — все отчёты, оператору — ни отчёта, ни реестра."""
+    отдел, категория, тематика, описание, статус и номер, город, дата и время отдельно. Отдел без
+    отдела-получателя — по ветке причины («отдел по ветке причины»): дерево Тез КЦ — основная причина → отдел →
+    категория → подтема. Ведущему доску (глава ООЗ) вкладка «Отчёт» — с одним реестром, руководителю — все
+    отчёты, оператору — ни отчёта, ни реестра."""
     w = api.w
     anna = w.ctx(ANNA)
-    card_id = _ready_card(w, anna, key='registry-1')
-    w.svc.save_card(anna, card_id, {'city': 'Шымкент'})
-    status, created = api.post('/requests', json={'card_id': card_id, 'body': 'Заказы не приходят с утра'})
+    with w.db._get_cursor() as cursor:
+        root = queries.create_category(cursor, TEZ, title='Запрос в другие отделы', parent_id=None, by=HEAD, now=w.clock())
+        l2 = queries.create_category(cursor, TEZ, title='L2 (ООЗ)', parent_id=root, by=HEAD, now=w.clock())
+        money = queries.create_category(cursor, TEZ, title='Финансовые запросы', parent_id=l2, by=HEAD, now=w.clock())
+        price = queries.create_category(cursor, TEZ, title='Вопросы по стоимости заказа', parent_id=money, by=HEAD,
+                                        now=w.clock())
+    card_id = w.svc.open_call(anna, phone=PHONE, direction='in', call_key='registry-1')['card']['id']
+    w.svc.call_event(anna, card_id, 'answered')
+    w.svc.attach_link(anna, card_id, 'https://tez-admin.tezapp.org/#/show-driver?detail=driver%3A12345&view=overview')
+    w.svc.save_card(anna, card_id, {'topics': [{'category_id': root, 'subcategory_id': price}], 'city': 'Шымкент'})
+    status, created = api.post('/requests', json={'card_id': card_id, 'body': 'Заказ дороже, чем показало приложение'})
     request_id = created['request']['id']
     assert api.get('', user=BOARDER)[1]['report_views'] == ['registry']
     assert api.get('', user=HEAD)[1]['report_views'] == ['cards', 'cities', 'registry', 'corrections']
@@ -2778,8 +2794,8 @@ def test_api_requests_registry_for_the_ooz_head(api):
     status, body = api.get('/report/requests?from=%s&to=%s' % (today, today), user=BOARDER)
     assert status == 200 and body['truncated'] is False and body['limit'] == rules.REGISTRY_LIMIT
     row = next(item for item in body['items'] if item['id'] == request_id)
-    assert (row['kind_label'], row['category'], row['topic'], row['body']) == (
-        'Водитель', 'Заказы', 'Не приходят заказы', 'Заказы не приходят с утра')
+    assert (row['kind_label'], row['department'], row['category'], row['topic'], row['body']) == (
+        'Водитель', 'L2 (ООЗ)', 'Финансовые запросы', 'Вопросы по стоимости заказа', 'Заказ дороже, чем показало приложение')
     assert (row['city'], row['stage'], row['direction']) == ('Шымкент', rules.STAGE_NEW, rules.DIRECTION_IN)
     assert (row['date'], row['time']) == (today, w.clock().strftime('%H:%M'))
     # Исходящие — фильтром: этот запрос по входящему звонку.
@@ -2791,13 +2807,37 @@ def test_api_requests_registry_for_the_ooz_head(api):
     assert 'Реестр запросов' in unquote(response.headers['Content-Disposition'])
     sheet = load_workbook(BytesIO(response.get_data()))['Реестр запросов']
     header = [cell.value for cell in sheet[1]]
-    assert header == ['Водитель / клиент', 'ID', 'Категория', 'Тематика', 'Описание оператора', 'Статус', '№ запроса',
-                      'Город', 'Дата', 'Время', 'Направление', 'Источник']
-    line = next(row for row in sheet.iter_rows(min_row=2, values_only=True) if row[6] == request_id)
-    assert line[2:6] == ('Заказы', 'Не приходят заказы', 'Заказы не приходят с утра', rules.REQUEST_STAGE_LABELS[rules.STAGE_NEW])
-    assert line[8].date() == w.clock().date() and line[9].strftime('%H:%M') == w.clock().strftime('%H:%M')
-    assert line[10:] == ('Входящий', 'Звонок')
-    assert sheet.auto_filter.ref.startswith('A1:L')
+    # Колонки прежней выгрузки списка с правками владельца: дата и время обращения и закрытия — отдельно,
+    # отдел по ветке причины, категория и тематика — раздельно.
+    assert header == ['№ запроса', 'Дата обращения', 'Время обращения', 'Кто обратился', 'ID водителя / клиента',
+                      'Имя', 'Телефон', 'Город', 'Отдел', 'Категория', 'Тематика', 'Описание оператора', 'Номер заказа',
+                      'Статус', 'Ответственный', 'Оператор', 'Итог / причина отмены', 'Дата закрытия', 'Время закрытия',
+                      'Источник', 'Направление']
+    line = dict(zip(header, next(row for row in sheet.iter_rows(min_row=2, values_only=True) if row[0] == request_id)))
+    assert [line[title] for title in ('Отдел', 'Категория', 'Тематика', 'Описание оператора', 'Статус', 'Город')] == [
+        'L2 (ООЗ)', 'Финансовые запросы', 'Вопросы по стоимости заказа', 'Заказ дороже, чем показало приложение',
+        rules.REQUEST_STAGE_LABELS[rules.STAGE_NEW], 'Шымкент']
+    assert line['Дата обращения'].date() == w.clock().date()
+    assert line['Время обращения'].strftime('%H:%M') == w.clock().strftime('%H:%M')
+    assert (line['Дата закрытия'], line['Время закрытия'], line['Ответственный']) == (None, None, None)
+    assert (line['Источник'], line['Направление']) == ('Звонок', 'Входящий')
+    assert sheet.auto_filter.ref.startswith('A1:U')
+    # Закрыли сразу из «Нового», минуя «Принять в работу», — ответственный тот, кто закрыл (владелец, 18.12.2026:
+    # «почему-то по первому и по 7 запросу не имеется исполнителей»); дата и время закрытия — отдельно.
+    w.clock.tick(minutes=7)
+    status, closed = api.post('/requests/%d/stage' % request_id, user=BOARDER,
+                              json={'stage': rules.STAGE_RESOLVED, 'resolution': 'Пересчитали заказ'})
+    assert status == 200 and closed['request']['assignee_name'] == 'Ведущий Доски'
+    status, response = api.get('/report/requests/export?from=%s&to=%s' % (today, today), user=BOARDER)
+    sheet = load_workbook(BytesIO(response.get_data()))['Реестр запросов']
+    line = dict(zip(header, next(row for row in sheet.iter_rows(min_row=2, values_only=True) if row[0] == request_id)))
+    assert (line['Ответственный'], line['Итог / причина отмены']) == ('Ведущий Доски', 'Пересчитали заказ')
+    assert line['Дата закрытия'].date() == w.clock().date()
+    assert line['Время закрытия'].strftime('%H:%M') == w.clock().strftime('%H:%M')
+    # «Аналитика → По отделам»: запрос без отдела-получателя — в строке отдела по ветке причины, а не «Без отдела».
+    status, analytics = api.get('/analytics', user=HEAD)
+    assert status == 200 and [(item['id'], item['title'], item['received']) for item in analytics['destination']] == [
+        ('branch:L2 (ООЗ)', 'L2 (ООЗ)', 1)]
 
 
 def test_api_notify_sound_and_category_editors(api, monkeypatch):
@@ -3337,8 +3377,10 @@ def test_api_outgoing_direction_is_separate(api):
     assert status == 200 and 'исходящие' in unquote(response.headers['Content-Disposition'])
     status, response = api.get('/requests/export', user=BOARDER)
     sheet = load_workbook(BytesIO(response.get_data()))['Реестр запросов']
-    assert (sheet['G1'].value, sheet['K1'].value, sheet['L1'].value) == ('№ запроса', 'Направление', 'Источник')
-    calls = {sheet.cell(row=row, column=7).value: sheet.cell(row=row, column=11).value for row in (2, 3)}
+    column = {cell.value: index + 1 for index, cell in enumerate(sheet[1])}
+    assert {'№ запроса', 'Направление', 'Источник'} <= set(column)
+    calls = {sheet.cell(row=row, column=column['№ запроса']).value: sheet.cell(row=row, column=column['Направление']).value
+             for row in (2, 3)}
     assert calls == {in_request['id']: 'Входящий', out_request['id']: 'Исходящий'}
 
 # ─── Обращение по переписке («Чаты Тез») ─────────────────────────────────────

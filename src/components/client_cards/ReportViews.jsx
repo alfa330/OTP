@@ -8,8 +8,8 @@
  * Шапка, первая колонка и строка «Всего» закреплены — город и тема не теряются при прокрутке.
  *
  * «Реестр запросов» — для главы ООЗ: строка на запрос в колонках владельца — водитель или клиент
- * и его ID, категория, тематика, описание оператора, статус и номер, город, дата и время
- * отдельно. Исходящий звонок и запрос из чата Тез помечены, как в списке «Запросы». Строка открывает
+ * и его ID, отдел (без отдела-получателя — по ветке причины), категория, тематика, описание
+ * оператора, статус и номер, город, дата и время отдельно. Исходящий звонок и запрос из чата Тез помечены, как в списке «Запросы». Строка открывает
  * сам запрос; та же таблица — в Excel.
  *
  * «Ошибки в категориях» — для главы Тез КЦ, тренинг операторов: каждое исправление причины от
@@ -245,7 +245,7 @@ export function CitiesReport({ api, params, toast }) {
 // ─── «Реестр запросов» ───────────────────────────────────────────────────────
 
 const REGISTRY_PAGE = 50;
-const REGISTRY_COLUMNS = 'grid-cols-[148px_minmax(150px,0.8fr)_minmax(170px,1fr)_minmax(240px,1.7fr)_minmax(184px,0.75fr)_64px_minmax(110px,0.55fr)_92px_56px]';
+const REGISTRY_COLUMNS = 'grid-cols-[148px_minmax(104px,0.5fr)_minmax(150px,0.8fr)_minmax(170px,1fr)_minmax(240px,1.7fr)_minmax(184px,0.75fr)_64px_minmax(110px,0.55fr)_92px_56px]';
 
 const Stage = ({ item }) => {
     const tone = STAGE_TONES[item.stage];
@@ -279,8 +279,9 @@ export const RegistryRow = ({ item, onOpen = null }) => (
             </span>
             <span className="block text-[12px] text-slate-500">{item.kind_label}</span>
         </span>
+        <span role="cell" className="line-clamp-2 min-w-0 break-words text-slate-600">{item.department || '—'}</span>
         <span role="cell" className="line-clamp-2 min-w-0 break-words text-slate-600">{item.category || '—'}</span>
-        <span role="cell" className="line-clamp-2 min-w-0 break-words font-medium text-slate-900">{item.topic || 'Причина не указана'}</span>
+        <span role="cell" className="line-clamp-2 min-w-0 break-words font-medium text-slate-900">{item.topic || (item.category ? '—' : 'Причина не указана')}</span>
         <span role="cell" title={item.body} className="line-clamp-2 min-w-0 break-words text-slate-600">{item.body || '—'}</span>
         <span role="cell" className="min-w-0"><Stage item={item} /></span>
         <span role="cell" className="text-right tabular-nums text-slate-700">№{item.id}</span>
@@ -316,9 +317,10 @@ export function RegistryReport({ api, params, toast, onOpenRequest = null }) {
                 )}
             </div>
             <div className={`${iosCard} thin-scroll overflow-x-auto`}>
-                <div className="min-w-[1240px]" role="table" aria-label="Реестр запросов">
+                <div className="min-w-[1360px]" role="table" aria-label="Реестр запросов">
                     <div role="row" className={`grid ${REGISTRY_COLUMNS} items-center gap-3 border-b border-slate-100 px-4 py-2.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400`}>
                         <span role="columnheader" className="whitespace-nowrap">Водитель / клиент</span>
+                        <span role="columnheader">Отдел</span>
                         <span role="columnheader">Категория</span>
                         <span role="columnheader">Тематика</span>
                         <span role="columnheader">Описание оператора</span>

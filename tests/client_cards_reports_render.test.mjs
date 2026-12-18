@@ -83,17 +83,17 @@ test('тематика по городам: за период пусто — п�
   assert.doesNotMatch(html, /<table/);
 });
 
-test('строка реестра: ID в Тез ссылкой, категория и тематика, статус и номер, дата и время отдельно', () => {
+test('строка реестра: ID в Тез ссылкой, отдел, категория и тематика, статус и номер, дата и время отдельно', () => {
   const item = {
     id: 93, kind: 'driver', kind_label: 'Водитель', tez_id: 70001,
     account_url: 'https://tez-admin.tezapp.org/#/show-driver?detail=driver%3A70001&view=overview',
-    category: 'Финансовые запросы', topic: 'Разморозка баланса', body: 'Баланс заморожен после проверки.',
+    department: 'L2 (ООЗ)', category: 'Финансовые запросы', topic: 'Разморозка баланса', body: 'Баланс заморожен после проверки.',
     stage: 'resolved', stage_label: 'Решён', city: 'Алматы', date: '2026-12-18', time: '13:26',
     direction: 'out', source: 'tez_chat',
   };
   const html = render(RegistryRow, { item, onOpen: () => {} });
   const words = text(html);
-  for (const part of ['70001', 'Водитель', 'Финансовые запросы', 'Разморозка баланса', 'Баланс заморожен после проверки.',
+  for (const part of ['70001', 'Водитель', 'L2 (ООЗ)', 'Финансовые запросы', 'Разморозка баланса', 'Баланс заморожен после проверки.',
     'Решён', '№93', 'Алматы', '18.12.2026', '13:26', 'Исход']) {
     assert.ok(words.includes(part), part);
   }
@@ -103,5 +103,8 @@ test('строка реестра: ID в Тез ссылкой, категори
   const lonely = render(RegistryRow, { item: { ...item, kind: null, kind_label: 'Без аккаунта', tez_id: null, account_url: null,
     direction: 'in', source: 'card' }, onOpen: () => {} });
   assert.ok(text(lonely).includes('Без аккаунта') && !text(lonely).includes('Исход'));
+  // Категория без подтемы — прочерк в тематике, а не «Причина не указана».
+  const flat = render(RegistryRow, { item: { ...item, topic: '', category: 'Возврат комиссии', department: 'Фин. отдел' } });
+  assert.ok(text(flat).includes('Фин. отдел') && text(flat).includes('Возврат комиссии') && !text(flat).includes('Причина не указана'));
   assert.match(lonely, /role="row" tabindex="0"/);
 });
