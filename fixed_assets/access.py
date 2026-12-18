@@ -40,11 +40,13 @@ ANALYTICS_DEPARTMENT_CODE = 'analytik'
 
 TAB_ORDER = ('my', 'registry', 'requests', 'dismissal', 'history', 'settings')
 
-# Пилот: пока флаг стоит, раздел открыт только суперадминам — и пункт меню (флаг профиля,
-# queries.section_open_for), и каждая ручка; увольнение при этом раздел не держит
-# (bot_schedule2: _fixed_assets_dismissal_block). Снимает его владелец, когда раздел
-# проверен; на стенде флаг снят переменной FIXED_ASSETS_PILOT=off.
-PILOT_SUPER_ADMIN_ONLY = True
+# Пилот: пока флаг стоит, раздел открыт только кругу пилота (in_pilot_circle: суперадмины и
+# бухгалтерия) — и пункт меню (флаг профиля, queries.section_open_for), и каждая ручка;
+# увольнение при этом раздел не держит (bot_schedule2: _fixed_assets_dismissal_block): HR
+# раздела ещё не видит. Бухгалтерия вошла в круг 18.12.2026 (владелец: «раздел основные
+# средства надо открыть всей бухгалтерии»). Снимает флаг владелец, когда раздел открывают
+# всем ролям; на стенде он снят переменной FIXED_ASSETS_PILOT=off.
+PILOT = True
 
 LEVEL_FULL = 'full'       # всё: стоимость, история, акты
 LEVEL_SCOPED = 'scoped'   # ОС своего отдела (руководитель): карточка, история, акты; без стоимости
@@ -111,12 +113,18 @@ def sees_registry(ctx):
     return sees_all(ctx) or is_it(ctx)
 
 
+def in_pilot_circle(ctx):
+    """Кому раздел открыт, пока идёт пилот: суперадминам и всей бухгалтерии — отдел, его глава
+    и «Участники» с ролью бухгалтерии."""
+    return is_super(ctx) or is_accounting(ctx)
+
+
 def can_open(ctx):
     """Пускать ли в раздел. Проверяется на каждой ручке: спрятанный пункт меню — не доступ."""
     if not ctx:
         return False
-    if PILOT_SUPER_ADMIN_ONLY:
-        return is_super(ctx)
+    if PILOT:
+        return in_pilot_circle(ctx)
     return bool(sees_registry(ctx) or is_head(ctx) or ctx.get('has_assets') or ctx.get('involved'))
 
 

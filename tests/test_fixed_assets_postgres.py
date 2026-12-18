@@ -139,7 +139,7 @@ class _Client:
 @pytest.fixture(autouse=True)
 def section_open(monkeypatch):
     """Здесь проверяются правила раздела для всех ролей; пилот — отдельным тестом ниже."""
-    monkeypatch.setattr(access, 'PILOT_SUPER_ADMIN_ONLY', False)
+    monkeypatch.setattr(access, 'PILOT', False)
 
 
 @pytest.fixture
@@ -1179,12 +1179,25 @@ def test_named_members_are_added_by_super_admin(api):
     assert api.as_(OUTSIDER).get('/context').status_code == 403
 
 
-def test_pilot_keeps_the_section_for_super_admins(api, db, monkeypatch):
+def test_pilot_keeps_the_section_for_super_admins_and_accounting(api, db, monkeypatch):
     new_asset(api)
-    monkeypatch.setattr(access, 'PILOT_SUPER_ADMIN_ONLY', True)
+    # Владелец 18.12.2026: «раздел основные средства надо открыть всей бухгалтерии».
+    monkeypatch.setattr(access, 'PILOT', True)
     assert api.as_(SUPER).get('/assets').status_code == 200
-    for user in (CHIEF, HR, IT, HOLDER):
+    for user in (CHIEF, ACCOUNTANT):                       # глава отдела и рядовой бухгалтер
+        assert api.as_(user).get('/assets').status_code == 200
+    assert 'settings' in api.as_(ACCOUNTANT).get('/context').get_json()['capabilities']['tabs']
+    intake(api, user=ACCOUNTANT)                           # бухгалтерия в пилоте ведёт учёт целиком
+    for user in (HR_HEAD, HR, IT_HEAD, IT, ANALYTICS_HEAD, SALES_HEAD, HOLDER, OUTSIDER):
         assert api.as_(user).get('/context').status_code == 403
+    # «Участник» раздела с ролью бухгалтерии — тоже бухгалтерия; с другой ролью — ещё нет.
+    assert api.as_(SUPER).post('/settings/members', {'user_id': OUTSIDER, 'role': 'it'}).status_code == 201
+    assert api.as_(OUTSIDER).get('/context').status_code == 403
+    assert api.as_(SUPER).post('/settings/members', {'user_id': OUTSIDER, 'role': 'accounting'}).status_code == 201
+    assert api.as_(OUTSIDER).get('/context').status_code == 200
     with db._get_cursor() as cursor:
         assert queries.section_open_for(cursor, SUPER) is True
-        assert queries.section_open_for(cursor, CHIEF) is False
+        assert queries.section_open_for(cursor, CHIEF) is True
+        assert queries.section_open_for(cursor, ACCOUNTANT) is True
+        assert queries.section_open_for(cursor, HR) is False
+        assert queries.section_open_for(cursor, HOLDER) is False
