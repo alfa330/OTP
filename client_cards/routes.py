@@ -818,13 +818,17 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
     def _list_filters():
         """Фильтры списка «Запросы» из адреса. Неизвестное значение — фильтра нет."""
         date_from, date_to = _day(request.args.get('from')), _day(request.args.get('to'))
+        time_from, time_to = rules.parse_clock(request.args.get('from_time')), rules.parse_clock(request.args.get('to_time'))
         if date_from and date_to and date_to < date_from:
             date_from, date_to = date_to, date_from
+            time_from, time_to = time_to, time_from
+        # 18.12.2026: день и точное время — «с 09:00 18 дек по 13:00 18 дек» (rules.request_period).
+        start, end = rules.request_period(date_from, date_to, time_from, time_to)
         kind = request.args.get('kind')
         destination = request.args.get('destination_id')
         return {
-            'date_from': datetime.combine(date_from, datetime.min.time()) if date_from else None,
-            'date_to': datetime.combine(date_to, datetime.min.time()) + timedelta(days=1) if date_to else None,
+            'date_from': start,
+            'date_to': end,
             'created_by': _int(request.args.get('author_id')),
             'kind': kind if kind in rules.KINDS + (rules.KIND_NONE,) else None,
             'destination': (rules.DESTINATION_NONE if destination == rules.DESTINATION_NONE

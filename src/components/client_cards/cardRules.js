@@ -722,13 +722,14 @@ export const REQUEST_SORTS = [
 ];
 
 /* Фильтры списка. kind — вид аккаунта обратившегося, destinationId — Telegram-группа
-   (DESTINATION_NONE — запрос только в портале), from/to — день создания включительно. */
+   (DESTINATION_NONE — запрос только в портале), from/to — день создания включительно, fromTime/toTime —
+   точное время у границ периода, 'ЧЧ:ММ' (18.12.2026: «выбрать день и точное время, от этого до этого»). */
 export const DESTINATION_NONE = 'none';
 // Исполнитель: «me» — мои, «none» — ещё не приняты (client_cards/rules.py: ASSIGNEE_NONE).
 export const ASSIGNEE_ME = 'me';
 export const ASSIGNEE_NONE = 'none';
 export const EMPTY_REQUEST_FILTERS = Object.freeze({
-    from: '', to: '', authorId: '', categoryId: '', kind: '', destinationId: '',
+    from: '', to: '', fromTime: '', toTime: '', authorId: '', categoryId: '', kind: '', destinationId: '',
     typeId: '', assignee: '', city: '', overdue: false, source: '', direction: '',
 });
 export const KIND_FILTERS = [
@@ -770,6 +771,35 @@ export const sourceLine = (request) => {
     return { label: request.source_label || 'Чат Тез', title: chat.title || '', url, author: chat.author || '' };
 };
 
+const CLOCK_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+const MONTHS_SHORT = ['янв', 'фев', 'мар', 'апр', 'май', 'июн', 'июл', 'авг', 'сен', 'окт', 'ноя', 'дек'];
+const shortDay = (iso, withYear) => {
+    const [y, m, d] = String(iso).split('-').map(Number);
+    return `${d} ${MONTHS_SHORT[m - 1]}${withYear ? ` ${y}` : ''}`;
+};
+
+/** Подпись периода с временем для чипа списка: «18 дек 2026, 09:00–13:00», «15 дек, 09:00 — 18 дек 2026, 13:00».
+ *  Без времени — null: чип подписывает период как раньше (rangeLabel календаря). */
+export const periodTimeLabel = ({ from = '', to = '', fromTime = '', toTime = '' } = {}) => {
+    const start = from && CLOCK_RE.test(fromTime || '') ? fromTime : '';
+    const end = to && CLOCK_RE.test(toTime || '') ? toTime : '';
+    if (!start && !end) return null;
+    if (from && to && from === to) {
+        const day = shortDay(from, true);
+        if (start && end) return `${day}, ${start}–${end}`;
+        return start ? `${day}, с ${start}` : `${day}, до ${end}`;
+    }
+    const sameYear = from && to && from.slice(0, 4) === to.slice(0, 4);
+    const left = from ? `${shortDay(from, !to || !sameYear)}${start ? `, ${start}` : ''}` : '';
+    const right = to ? `${shortDay(to, true)}${end ? `, ${end}` : ''}` : '';
+    if (left && right) return `${left} — ${right}`;
+    return left ? `с ${left}` : `по ${right}`;
+};
+
+/** Время «по» раньше времени «с» того же дня — так выбрать нельзя (поле «По» краснеет). */
+export const periodTimeInverted = ({ from = '', to = '', fromTime = '', toTime = '' } = {}) => Boolean(
+    from && to && from === to && CLOCK_RE.test(fromTime || '') && CLOCK_RE.test(toTime || '') && toTime < fromTime);
+
 /** Параметры запроса списка: только заданное, пустое серверу не уходит. */
 export const requestListParams = ({ departmentId = null, stage = STAGE_ALL, search = '', sort = '', filters = null } = {}) => {
     const params = { ...stageParams(stage) };
@@ -779,6 +809,9 @@ export const requestListParams = ({ departmentId = null, stage = STAGE_ALL, sear
     const picked = { ...EMPTY_REQUEST_FILTERS, ...(filters || {}) };
     if (picked.from) params.from = picked.from;
     if (picked.to) params.to = picked.to;
+    // Время — только у заданного дня: «с 09:00» без дня серверу ни о чём не говорит.
+    if (picked.from && CLOCK_RE.test(picked.fromTime || '')) params.from_time = picked.fromTime;
+    if (picked.to && CLOCK_RE.test(picked.toTime || '')) params.to_time = picked.toTime;
     if (picked.authorId) params.author_id = picked.authorId;
     if (picked.categoryId) params.category_id = picked.categoryId;
     if (picked.kind) params.kind = picked.kind;

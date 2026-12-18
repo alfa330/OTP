@@ -2365,6 +2365,17 @@ def test_api_requests_list(api):
     assert ids('?from=2026-11-12') == [request_id, second_id]
     assert ids('?from=2026-11-13') == [] and ids('?to=2026-11-11') == []
     assert ids('?from=2026-11-12&to=2026-11-11') == [request_id, second_id]
+    # 18.12.2026: день и точное время у границ периода — «с ЧЧ:ММ», «по ЧЧ:ММ» (минута «по» входит).
+    created = {item['id']: item['created_at'] for item in api.get('/requests', user=BOARDER)[1]['items']}
+    day, first_at, second_at = created[request_id][:10], created[request_id][11:16], created[second_id][11:16]
+    assert first_at < second_at
+    assert ids('?from=%s&to=%s&from_time=%s&to_time=%s' % (day, day, first_at, first_at)) == [request_id]
+    assert ids('?from=%s&to=%s&from_time=%s' % (day, day, second_at)) == [second_id]
+    assert ids('?from=%s&to=%s&to_time=%s' % (day, day, first_at)) == [request_id]
+    # Перепутанное время того же дня — края местами; время без дня и кривое время — не фильтр.
+    assert sorted(ids('?from=%s&to=%s&from_time=%s&to_time=%s' % (day, day, second_at, first_at))) == sorted([request_id, second_id])
+    assert ids('?from_time=23:59&to_time=00:00') == [request_id, second_id]
+    assert ids('?from=%s&from_time=25:00' % day) == [request_id, second_id]
     assert ids('?author_id=%d' % ANNA) == [request_id, second_id] and ids('?author_id=%d' % BORIS) == []
     assert ids('?kind=driver') == [request_id, second_id] and ids('?kind=client') == []
     assert ids('?kind=none') == []

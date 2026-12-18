@@ -11,7 +11,7 @@
 
 import math
 import re
-from datetime import datetime, timedelta
+from datetime import datetime, time as clock_time, timedelta
 from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
@@ -809,6 +809,36 @@ REQUEST_STATUS_LABELS = {
     REQUEST_OPEN: 'Ждёт ответа', REQUEST_ANSWERED: 'Есть ответ',
     REQUEST_RESOLVED: 'Решён', REQUEST_CANCELLED: 'Отменён',
 }
+
+# Период списка «Запросы» с точным временем (владелец, 18.12.2026: «нужно сделать чтобы можно было выбрать
+# день и точное время, от этого до этого»). Время — у границ периода, в наивном времени Алматы, как и всё в
+# таблицах раздела: «с 09:00» — с этого часа первого дня, «по 13:00» — до 13:00 последнего, минута 13:00 входит.
+_CLOCK_RE = re.compile(r'^([01]?\d|2[0-3]):([0-5]\d)$')
+
+
+def parse_clock(value):
+    """'ЧЧ:ММ' → время суток; всё прочее (пусто, «25:00», «9.30») — None, фильтра по времени нет."""
+    match = _CLOCK_RE.match(str(value or '').strip())
+    return clock_time(int(match.group(1)), int(match.group(2))) if match else None
+
+
+def request_period(date_from, date_to, time_from=None, time_to=None):
+    """Границы периода списка: (начало, конец) — начало входит, конец нет; None — края нет.
+
+    Дни включительно; время — у границ (см. выше). Без дня время не действует: «с 09:00» неизвестно какого
+    дня. Перепутанные края (по 09:00 раньше, чем с 13:00 того же дня) меняются местами — минуты те же.
+    """
+    start = datetime.combine(date_from, time_from or clock_time.min) if date_from else None
+    if not date_to:
+        end = None
+    elif time_to:
+        end = datetime.combine(date_to, time_to) + timedelta(minutes=1)
+    else:
+        end = datetime.combine(date_to, clock_time.min) + timedelta(days=1)
+    if start and end and end <= start:
+        start, end = end - timedelta(minutes=1), start + timedelta(minutes=1)
+    return start, end
+
 
 # Стадии доски «Запросы» — колонки слева направо. Владелец, 19.11.2026: «такую канбан-доску
 # вместо раздела запросов, заголовки можно такие же» — доска отдела обработки запросов в

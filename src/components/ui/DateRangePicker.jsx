@@ -86,7 +86,7 @@ const VIEW_BODY_HEIGHT = 258;   // строка дней недели (32) + ш�
 
 export function IosDateRangeCalendar({ from, to, max, min, onChange, presets = null, footer = null,
                                       single = false, initialMonth = null, roomy = false, views = null,
-                                      spanLimit = null, startHint = '' }) {
+                                      spanLimit = null, startHint = '', presetColumns = 0 }) {
     const today = isoDate(new Date());
     const [draft, setDraft] = useState({ from, to });   // выбор внутри календаря
     const [step, setStep] = useState(0);                // 0 — ждём начало, 1 — конец
@@ -201,8 +201,9 @@ export function IosDateRangeCalendar({ from, to, max, min, onChange, presets = n
             { label: 'Сегодня', range: () => ({ from: today, to: today }) },
             { label: 'Весь период', range: () => ({ from: '', to: '' }) },
         ]);
-    // Четыре быстрых периода в одну строку не встают — сеткой 2 × 2.
-    const presetGrid = Boolean(viewList) && footerPresets.length > 3;
+    // Четыре быстрых периода в одну строку не встают — сеткой 2 × 2. presetColumns — своя сетка вызывающего
+    // («Запросы КЦ», 18.12.2026: шесть периодов в строку ломали «Прошлый месяц» на две строки).
+    const presetGrid = (Boolean(viewList) && footerPresets.length > 3) || presetColumns > 0;
     const hint = mode === 'months' ? 'Выберите месяц'
         : mode === 'years' ? 'Выберите год'
             : step === 0 ? (startHint || 'Выберите начало периода')
@@ -268,7 +269,8 @@ export function IosDateRangeCalendar({ from, to, max, min, onChange, presets = n
                     <div className="grid grid-cols-7 gap-y-0.5">{cells}</div>
                 </>
             )}
-            <div className={`mt-2.5 border-t border-slate-100 pt-2.5 ${presetGrid ? 'grid grid-cols-2 gap-2' : 'flex items-center gap-2'}`}>
+            <div className={`mt-2.5 border-t border-slate-100 pt-2.5 ${presetGrid ? 'grid grid-cols-2 gap-2' : 'flex items-center gap-2'}`}
+                 style={presetColumns > 0 ? { gridTemplateColumns: `repeat(${presetColumns}, minmax(0, 1fr))`, gap: 6 } : undefined}>
                 {footerPresets.map((p) => {
                     /* Совпавший с выбором быстрый период подсвечен мягким голубым с
                        галочкой — по нему видно, что выбрано («Неделя», а не
@@ -276,7 +278,7 @@ export function IosDateRangeCalendar({ from, to, max, min, onChange, presets = n
                     const active = Boolean(viewList) && presetMatches(p, draft.from, draft.to);
                     return (
                         <button key={p.label} type="button" onClick={() => setPreset(p.range())} aria-pressed={viewList ? active : undefined}
-                                className={`${presetGrid ? '' : 'flex-1 '}inline-flex items-center justify-center gap-1 rounded-lg py-1.5 text-[12px] font-semibold transition ${
+                                className={`${presetGrid ? '' : 'flex-1 '}${presetColumns > 0 ? 'whitespace-nowrap ' : ''}inline-flex items-center justify-center gap-1 rounded-lg py-1.5 text-[12px] font-semibold transition ${
                                     active ? 'bg-blue-50 text-blue-700 ring-1 ring-inset ring-blue-200'
                                         : 'bg-slate-100 text-slate-600 hover:bg-slate-200/80'}${
                                     roomy ? ' 2xl:py-2 2xl:text-[13.5px]' : ''}`}>

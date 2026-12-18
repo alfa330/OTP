@@ -39,9 +39,9 @@ import {
 } from 'lucide-react';
 
 import CustomSelect from '../ui/CustomSelect';
-import IosDateRangePicker from '../ui/DateRangePicker';
 import { IosSegmented, IosMenuPopover, iosBtnSecondary, iosCard } from '../ui/ios';
 import { periodPresets } from './JournalTab';
+import RequestPeriodPicker from './RequestPeriodPicker';
 import { Thread } from './RequestsPanel';
 import { SwapView } from './motion';
 import {
@@ -617,8 +617,11 @@ export default function RequestsList({
                     {full && (
                         <div className="grid grid-cols-2 gap-2 sm:flex sm:shrink-0 sm:items-center">
                             <div className="min-w-0 [&>div>button]:w-full sm:[&>div>button]:w-auto">
-                                <IosDateRangePicker from={filters.from} to={filters.to} max={almatyToday()} presets={periodOptions()}
-                                                    onChange={({ from, to }) => setFilters((prev) => ({ ...prev, from: from || '', to: to || '' }))} />
+                                {/* День и точное время, «от этого до этого» (18.12.2026) — RequestPeriodPicker. */}
+                                <RequestPeriodPicker value={{ from: filters.from, to: filters.to, fromTime: filters.fromTime, toTime: filters.toTime }}
+                                                     max={almatyToday()} presets={periodOptions()}
+                                                     onChange={({ from, to, fromTime, toTime }) => setFilters((prev) => ({
+                                                         ...prev, from: from || '', to: to || '', fromTime: fromTime || '', toTime: toTime || '' }))} />
                             </div>
                             {/* Входящие и исходящие звонки (18.12.2026) — фильтром, без деления раздела. */}
                             {directions && (

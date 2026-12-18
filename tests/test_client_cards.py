@@ -1748,3 +1748,33 @@ def test_corrections_details_top_error_and_who_made_it():
     assert who[('А → Б', 'А → В')] == [{'operator_id': 1, 'name': 'Анна', 'count': 2},
                                        {'operator_id': 2, 'name': 'Борис', 'count': 1}]
     assert rules.corrections_details([]) == ({}, {})
+
+
+# ─── Период списка «Запросы» с точным временем (18.12.2026) ─────────────────────
+
+@pytest.mark.parametrize('raw, value', [
+    ('09:00', (9, 0)), ('9:05', (9, 5)), ('23:59', (23, 59)), ('00:00', (0, 0)),
+    ('', None), (None, None), ('24:00', None), ('12:60', None), ('9.30', None), ('0930', None), ('abc', None),
+])
+def test_parse_clock_takes_only_hh_mm(raw, value):
+    parsed = rules.parse_clock(raw)
+    assert (None if parsed is None else (parsed.hour, parsed.minute)) == value
+
+
+def test_request_period_days_and_exact_time():
+    day = datetime(2026, 12, 18).date()
+    prev = datetime(2026, 12, 15).date()
+    # Только дни: с полуночи первого по полночь после последнего.
+    assert rules.request_period(prev, day) == (datetime(2026, 12, 15), datetime(2026, 12, 19))
+    # Один день с 09:00 по 13:00: минута 13:00 входит.
+    assert rules.request_period(day, day, rules.parse_clock('09:00'), rules.parse_clock('13:00')) == (
+        datetime(2026, 12, 18, 9, 0), datetime(2026, 12, 18, 13, 1))
+    # Время только у одной границы: другая — весь день.
+    assert rules.request_period(prev, day, rules.parse_clock('18:30')) == (datetime(2026, 12, 15, 18, 30), datetime(2026, 12, 19))
+    assert rules.request_period(prev, day, None, rules.parse_clock('08:00')) == (datetime(2026, 12, 15), datetime(2026, 12, 18, 8, 1))
+    # Без дня время не действует.
+    assert rules.request_period(None, None, rules.parse_clock('09:00'), rules.parse_clock('13:00')) == (None, None)
+    assert rules.request_period(day, None, rules.parse_clock('09:00')) == (datetime(2026, 12, 18, 9, 0), None)
+    # Перепутанное время того же дня — края меняются местами, минуты те же.
+    assert rules.request_period(day, day, rules.parse_clock('13:00'), rules.parse_clock('09:00')) == (
+        datetime(2026, 12, 18, 9, 0), datetime(2026, 12, 18, 13, 1))
