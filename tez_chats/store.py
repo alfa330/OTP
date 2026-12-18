@@ -126,6 +126,16 @@ def webhook_secret(cursor, create=False):
     return cursor.fetchone()[0]
 
 
+def rotate_webhook_secret(cursor):
+    """Новый секрет пути вебхука (переподключение со сменой секрета): прежний сразу недействителен."""
+    value = secrets.token_urlsafe(24)
+    cursor.execute(f"""
+        INSERT INTO {STATE_TABLE} (name, value, updated_at) VALUES (%s, %s, now())
+        ON CONFLICT (name) DO UPDATE SET value = EXCLUDED.value, updated_at = now()
+    """, (MARK_WEBHOOK_SECRET, value))
+    return value
+
+
 def employee_names(cursor):
     """id сотрудника ChatApp → имя для подписи над пузырём: ФИО из users, если сотрудник привязан
     к нашему человеку, иначе имя из кабинета ChatApp."""

@@ -328,6 +328,38 @@ class WebhookTests(unittest.TestCase):
         self.assertEqual(db.stored, [])
 
 
+class WebhookSecretTests(unittest.TestCase):
+    """Секрет пути вебхука: под с устаревшим кэшем после смены секрета не отвечает ChatApp 404 целую минуту."""
+
+    def test_a_missed_secret_is_reread_but_not_more_often_than_every_five_seconds(self):
+        from tez_chats import routes, store
+
+        now = [100.0]
+        current = {'value': 'old-secret'}
+        reads = []
+
+        class Db:
+            @contextmanager
+            def _get_cursor(self):
+                yield object()
+
+        def read(_cursor, create=False):
+            reads.append(current['value'])
+            return current['value']
+
+        cache = routes._SecretCache(clock=lambda: now[0])
+        with patch.object(store, 'webhook_secret', read):
+            self.assertTrue(cache.matches(Db(), 'old-secret'))
+            current['value'] = 'new-secret'          # секрет сменили на другом поде
+            self.assertFalse(cache.matches(Db(), 'new-secret'), 'кэш свежий — базу не дёргаем')
+            self.assertEqual(len(reads), 1)
+            now[0] += routes.SECRET_REFRESH_ON_MISS_SECONDS
+            self.assertTrue(cache.matches(Db(), 'new-secret'), 'не совпал и кэш старше 5 с — перечитали')
+            self.assertFalse(cache.matches(Db(), 'old-secret'), 'прежний секрет больше не действует')
+            self.assertFalse(cache.matches(Db(), ''))
+        self.assertEqual(reads, ['old-secret', 'new-secret'])
+
+
 class AttributionTests(unittest.TestCase):
     def test_icore_reply_becomes_the_operators_manual_reply(self):
         class Cursor(FakeCursor):

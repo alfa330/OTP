@@ -445,6 +445,9 @@ def test_webhook_secret_is_created_once(pg):
         assert store.webhook_secret(cur) is None
         first = store.webhook_secret(cur, create=True)
         assert len(first) >= 24 and store.webhook_secret(cur, create=True) == first
+        # Смена секрета (переподключение с rotate): новый, и действует уже он.
+        second = store.rotate_webhook_secret(cur)
+        assert second != first and len(second) >= 24 and store.webhook_secret(cur) == second
 
 
 # ─── ночной сбор ChatApp ─────────────────────────────────────────────────────

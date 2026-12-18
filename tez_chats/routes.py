@@ -6,7 +6,8 @@
                                          Wazzup). Пустой POST — проверка адреса при подключении: 200.
     GET  /api/tez_chats/webhook          состояние: подключён ли вебхук, когда было последнее событие,
                                          сторож и загрузка истории (супер-админ, глава и СВ Тез КЦ)
-    POST /api/tez_chats/webhook          подключить вебхук ChatApp на этот сервер (только супер-админ)
+    POST /api/tez_chats/webhook          подключить вебхук ChatApp на этот сервер (только супер-админ);
+                                         {"rotate": true} — с новым секретом пути (прежний сразу недействителен)
 
 Подключение — только руками и только супер-админом: адрес вебхука у приложения ChatApp один на
 линию, и dev-сервер с теми же доступами, подключившись сам, увёл бы события у прода.
@@ -29,6 +30,9 @@ logger = logging.getLogger(__name__)
 
 WEBHOOK_EVENTS = ('message', 'messageStatus', 'messageDestroy')
 SECRET_TTL_SECONDS = 60
+# Не совпал секрет — перечитать его из базы, но не чаще этого: после смены секрета (или первого
+# подключения) другой под иначе минуту отвечал бы ChatApp 404 — и на пробный POST подключения, и на события.
+SECRET_REFRESH_ON_MISS_SECONDS = 5
 
 
 class _SecretCache:
@@ -50,6 +54,21 @@ class _SecretCache:
     def reset(self):
         with self.lock:
             self.value, self.at = None, None
+
+    def matches(self, db, token):
+        """Совпадает ли секрет пути. Не совпал, а прочитан давно (секрет могли сменить на другом поде) —
+        перечитать один раз; чаще SECRET_REFRESH_ON_MISS_SECONDS базу на чужие адреса не дёргаем."""
+        token = str(token or '')
+        value = self.get(db)
+        if value and hmac.compare_digest(token, value):
+            return True
+        with self.lock:
+            fresh = self.at is not None and self.clock() - self.at < SECRET_REFRESH_ON_MISS_SECONDS
+        if fresh:
+            return False
+        self.reset()
+        value = self.get(db)
+        return bool(value) and hmac.compare_digest(token, value)
 
 
 _secret = _SecretCache()
@@ -84,11 +103,11 @@ def build_tez_chats_blueprint(*, db, require_api_key, preflight, viewer_guard, s
     @bp.route('/api/chatapp/webhook/<token>', methods=['POST'])
     def chatapp_webhook(token):
         try:
-            secret = _secret.get(db)
+            known = _secret.matches(db, token)
         except Exception:  # noqa: BLE001
             logger.warning('Чаты Тез: секрет вебхука не прочитан', exc_info=True)
             return jsonify({"error": "unavailable"}), 503
-        if not secret or not hmac.compare_digest(str(token or ''), secret):
+        if not known:
             return jsonify({"error": "not found"}), 404
         raw = request.get_data(cache=True)
         if not raw or not raw.strip():
@@ -142,8 +161,11 @@ def build_tez_chats_blueprint(*, db, require_api_key, preflight, viewer_guard, s
     def _connect():
         if not sync.is_configured():
             return jsonify({"error": "Нет доступов ChatApp (CHATAPP_EMAIL, CHATAPP_PASSWORD, CHATAPP_APP_ID)"}), 409
+        rotate = bool((request.get_json(silent=True) or {}).get('rotate')) if request.is_json else False
         with db._get_cursor() as cursor:
-            secret = store.webhook_secret(cursor, create=True)
+            # rotate — новый секрет пути: прежний адрес сразу перестаёт принимать события (переподключение
+            # после того, как адрес мог попасть в чужие руки).
+            secret = store.rotate_webhook_secret(cursor) if rotate else store.webhook_secret(cursor, create=True)
         _secret.reset()
         url = f"{public_origin().rstrip('/')}/api/chatapp/webhook/{secret}"
         src = sync.source(db)
@@ -165,7 +187,7 @@ def build_tez_chats_blueprint(*, db, require_api_key, preflight, viewer_guard, s
                 # Адрес — без секрета: экран показывает, куда смотрит вебхук, а не ключ.
                 store.set_mark(cursor, store.MARK_WEBHOOK_URL, f"{public_origin().rstrip('/')}/api/chatapp/webhook/…")
         logger.info('Чаты Тез: вебхук ChatApp подключён на линиях %s, отказ %s', done, len(failed))
-        return jsonify({'connected': done, 'failed': failed, **_state()}), (200 if done else 502)
+        return jsonify({'connected': done, 'failed': failed, 'rotated': rotate, **_state()}), (200 if done else 502)
 
     return bp
 
