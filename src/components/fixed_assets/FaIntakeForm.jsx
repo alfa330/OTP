@@ -1,11 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Loader2, PackagePlus } from 'lucide-react';
+import { Loader2, PackagePlus, Printer } from 'lucide-react';
 import { IosModal, IosToggle, iosBtnPrimary, iosBtnSecondary } from '../ui/ios';
 import { PHOTO_EXTRA, PHOTO_SLOTS, errorFields, errorText, intakeIssues, shortName, todayIso } from './fixedAssetsMeta';
 import {
     ErrorNote, FIELD, FIELD_INVALID, Field, FormDate, FormSelect, GroupTitle, PersonSelect, PhotoSlot,
 } from './fixedAssetsUi';
 import { BarcodeField } from './FaScanner';
+import { FaLabelPanel, LabelActions, useLabel } from './FaLabel';
+import { barcodeOf, forgetPrinted, printedBarcode, rememberPrinted } from './barcodeLabel.js';
 
 /*
  * «Принять в учёт» — единственный вход ОС в систему (ТЗ, процесс 1): бухгалтерия заводит
@@ -13,9 +15,16 @@ import { BarcodeField } from './FaScanner';
  * учёте» в момент сохранения; рядом заводится запрос приёма — он ведёт акт приёма до
  * оригинала. Фото — те же два обязательных снимка, что у любого запроса.
  *
+ * Вместе с номером форма сразу получает с сервера новый штрихкод портала (владелец 18.12.2026), и
+ * наклейку с ним печатают или скачивают прямо отсюда — «Наклейка» открывает её вторым уровнем окна.
+ * Порядок работы: напечатать, наклеить, снять фото «инвентарный номер», сохранить. Есть старая
+ * наклейка — её код снимают в поле штрихкода камерой или USB-сканером, он заменит выданный.
+ *
  * source — запрос «Новое ОС» от IT: форма открыта по нему, и приём этот запрос закроет.
  */
 const MAX_EXTRA = 4;
+const LEVEL_FORWARD = 'motion-safe:animate-push-in';
+const LEVEL_BACK = 'motion-safe:animate-pop-in';
 
 export default function FaIntakeForm({ open, source = null, api, context, people, toast, onClose, onSaved }) {
     const need = source?.request || null;
@@ -29,7 +38,15 @@ export default function FaIntakeForm({ open, source = null, api, context, people
     const [tried, setTried] = useState(false);
     const [error, setError] = useState('');
     const [busy, setBusy] = useState(false);
+    const [mode, setMode] = useState(null);             // 'label' — наклейка вторым уровнем окна
+    const [motion, setMotion] = useState('');
     const bottomRef = useRef(null);
+    const label = useLabel({
+        code: form.barcode, inventoryNumber: form.inventory_number, name: form.name, toast, onUsed: rememberPrinted,
+    });
+    const printable = Boolean(barcodeOf(form.barcode));
+    const openLabel = () => { setMotion(LEVEL_FORWARD); setMode('label'); };
+    const leaveLabel = () => { setMotion(LEVEL_BACK); setMode(null); };
     /* Поле заполнили — его красная рамка и подпись «чего не хватает» уходят сразу. */
     const clearIssues = (keys) => setIssues((prev) => {
         if (!keys.some((key) => prev[key])) return prev;
@@ -39,12 +56,19 @@ export default function FaIntakeForm({ open, source = null, api, context, people
     });
     const set = (patch) => { setForm((prev) => ({ ...prev, ...patch })); clearIssues(Object.keys(patch)); };
 
-    /* Номер подставляется следующим после последнего заведённого. Бухгалтер вправе вписать свой. */
+    /* Номер подставляется следующим после последнего заведённого, штрихкод — новый из ряда портала.
+       Бухгалтер вправе вписать свой номер и снять в поле код старой наклейки. Наклейку уже печатали из
+       формы, а форму не сохранили — сервер вернёт тот же код, пока он свободен (printedBarcode). */
     useEffect(() => {
         let alive = true;
-        api.get('/assets/next-number').then(({ data }) => {
+        const printed = printedBarcode();
+        api.get('/assets/next-number', printed ? { barcode: printed } : undefined).then(({ data }) => {
             if (!alive) return;
-            if (data.suggestion) setForm((prev) => (prev.inventory_number ? prev : { ...prev, inventory_number: data.suggestion }));
+            setForm((prev) => ({
+                ...prev,
+                inventory_number: prev.inventory_number || data.suggestion || '',
+                barcode: prev.barcode || data.barcode || '',
+            }));
         }).catch(() => {});
         return () => { alive = false; };
     }, [api]);
@@ -75,6 +99,8 @@ export default function FaIntakeForm({ open, source = null, api, context, people
         setBusy(true);
         try {
             const response = await api.post('/assets', body, files);
+            // Напечатанный код теперь у карточки (или заменён старой наклейкой) — следующей форме не нужен.
+            forgetPrinted();
             toast('ОС принято в учёт', 'success');
             onSaved(response.data.asset);
         } catch (requestError) {
@@ -87,15 +113,26 @@ export default function FaIntakeForm({ open, source = null, api, context, people
     };
 
     const extras = photos.extra || [];
+    const labelShown = mode === 'label';
     return (
         <IosModal
             open={open}
             onClose={onClose}
-            title="Принять в учёт"
-            subtitle={need ? `По запросу № ${need.id} от ${shortName(need.created_by_name)}` : 'Новое основное средство'}
+            onBack={labelShown ? leaveLabel : null}
+            title={labelShown ? 'Наклейка' : 'Принять в учёт'}
+            subtitle={labelShown
+                ? [form.inventory_number.trim(), label.layout.text].filter(Boolean).join(' · ')
+                : (need ? `По запросу № ${need.id} от ${shortName(need.created_by_name)}` : 'Новое основное средство')}
             maxWidth="max-w-2xl"
-            footer={(
+            sizeKey={labelShown ? 'label' : 'form'}
+            footer={labelShown ? <LabelActions label={label} /> : (
                 <>
+                    {/* Наклейку печатают до сохранения: её снимают на обязательное фото «инвентарный номер». */}
+                    {printable && (
+                        <button type="button" className={`${iosBtnSecondary} mr-auto`} onClick={openLabel} disabled={busy}>
+                            <Printer size={14} /> Наклейка
+                        </button>
+                    )}
                     <button type="button" className={iosBtnSecondary} onClick={onClose} disabled={busy}>Отмена</button>
                     <button type="button" className={iosBtnPrimary} onClick={submit} disabled={busy}>
                         {busy ? <Loader2 size={14} className="animate-spin" /> : <PackagePlus size={14} />} Принять в учёт
@@ -103,7 +140,12 @@ export default function FaIntakeForm({ open, source = null, api, context, people
                 </>
             )}
         >
-            <div className="space-y-5">
+            {labelShown ? (
+                <div key="label" className={motion}>
+                    <FaLabelPanel label={label} />
+                </div>
+            ) : (
+            <div key="form" className={`space-y-5 ${motion}`}>
                 <section className="space-y-3">
                     <Field label="Наименование" required error={issues.name}>
                         <input className={`${FIELD} ${issues.name ? FIELD_INVALID : ''}`} value={form.name} maxLength={300}
@@ -188,6 +230,7 @@ export default function FaIntakeForm({ open, source = null, api, context, people
                     <ErrorNote text={error} />
                 </div>
             </div>
+            )}
         </IosModal>
     );
 }

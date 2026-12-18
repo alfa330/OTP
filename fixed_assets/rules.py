@@ -174,11 +174,14 @@ EVENT_LABELS = {
 
 
 def event_label(kind, payload=None):
-    """Подпись события в истории. Штрихкод подписан по сути правки: привязан, изменён или снят."""
+    """Подпись события в истории. Штрихкод подписан по сути правки: создан порталом, привязан, изменён
+    или снят."""
     if kind == 'barcode_set':
         payload = payload if isinstance(payload, dict) else {}
         if not payload.get('to'):
             return 'Снят штрихкод'
+        if payload.get('generated'):
+            return 'Создан штрихкод'
         if payload.get('from'):
             return 'Изменён штрихкод'
     return EVENT_LABELS.get(kind, kind)
@@ -271,6 +274,52 @@ def scan_code(value):
     """Что прочитал сканер (или вбил человек) — для поиска ОС: без пробелов, не длиннее 120."""
     text = re.sub(r'\s+', '', '' if value is None else str(value))[:120]
     return text or None
+
+
+# Штрихкод, который выдаёт сам портал (форма приёма подставляет его вместе с инвентарным номером, наклейку
+# с ним печатают из формы или карточки). Это EAN-13 внутреннего обращения: префиксы 200–299 GS1 отдаёт под
+# коды, которые живут внутри организации, и их читает любой сканер. Ряд портала — «29»: наклейки, которые
+# бухгалтерия печатала до портала, идут рядом «2000000…» (например, 2000000056784), и новый код не совпадёт
+# с наклейкой, которую ещё не успели привязать. Дальше — номер из последовательности базы
+# (fa_barcode_seq) десятью цифрами и контрольная цифра.
+GENERATED_BARCODE_PREFIX = '29'
+GENERATED_BARCODE_DIGITS = 12 - len(GENERATED_BARCODE_PREFIX)
+GENERATED_BARCODE_MAX = 10 ** GENERATED_BARCODE_DIGITS - 1
+_DIGITS = re.compile(r'^[0-9]+$')
+_EAN_13 = re.compile(r'^[0-9]{13}$')
+
+
+def ean_check_digit(body):
+    """Контрольная цифра EAN/UPC к цифрам без неё: справа налево веса 3, 1, 3, 1…"""
+    digits = str(body or '')
+    if not _DIGITS.match(digits):
+        raise ValueError('EAN: только цифры')
+    total = sum(int(digit) * (3 if index % 2 == 0 else 1) for index, digit in enumerate(reversed(digits)))
+    return str((10 - total % 10) % 10)
+
+
+def is_ean13(code):
+    """13 цифр и верная контрольная — настоящий EAN-13."""
+    text = str(code or '')
+    return bool(_EAN_13.match(text)) and ean_check_digit(text[:12]) == text[12]
+
+
+def generated_barcode(number):
+    """Штрихкод портала по номеру из последовательности: «29», номер десятью цифрами, контрольная."""
+    number = int(number)
+    if number < 1 or number > GENERATED_BARCODE_MAX:
+        raise FaError('Номера штрихкодов портала закончились', code='FA_BARCODE_EXHAUSTED', status=500)
+    body = GENERATED_BARCODE_PREFIX + str(number).zfill(GENERATED_BARCODE_DIGITS)
+    return body + ean_check_digit(body)
+
+
+def generated_number(code):
+    """Номер в ряду портала (обратное generated_barcode) или None, если код не из этого ряда."""
+    text = re.sub(r'\s+', '', '' if code is None else str(code))
+    if not text.startswith(GENERATED_BARCODE_PREFIX) or not is_ean13(text):
+        return None
+    number = int(text[len(GENERATED_BARCODE_PREFIX):12])
+    return number or None
 
 
 def clean_int(value, *, label=None, required=False):

@@ -13,6 +13,8 @@ import {
 import FaActBlock from './FaActBlock';
 import FaTimeline from './FaTimeline';
 import { BarcodeField } from './FaScanner';
+import { FaLabelPanel, LabelActions, useLabel } from './FaLabel';
+import { barcodeOf } from './barcodeLabel.js';
 
 /*
  * Карточка ОС. Сверху — что это: снимок, название, номер и состояние. Остальное разложено по
@@ -22,18 +24,20 @@ import { BarcodeField } from './FaScanner';
  * МОЛ, место и статус здесь не правятся — их меняет только закрытый запрос («нет обхода»).
  * Опечатку в описании бухгалтерия исправляет, пока не закрыт акт приёма, — с причиной и
  * строкой в истории. Штрихкод наклейки бухгалтерия привязывает в любой момент, пока ОС на учёте:
- * наклейки клеят и на ОС, принятые раньше. Сотрудник видит своё ОС без кнопок и ту часть истории,
- * где участвует сам.
+ * наклейки клеят и на ОС, принятые раньше. ОС без наклейки она же даёт новый штрихкод портала
+ * («Создать») и печатает наклейку («Наклейка» — вторым уровнем окна). Сотрудник видит своё ОС без
+ * кнопок и ту часть истории, где участвует сам.
  */
 const LEVEL_FORWARD = 'motion-safe:animate-push-in';
 const LEVEL_BACK = 'motion-safe:animate-pop-in';
+const ROW_LINK = 'shrink-0 rounded-lg text-[14px] font-semibold text-blue-600 hover:underline disabled:opacity-50';
 
 export default function FaAssetCard({ open, assetId, api, context, toast, onClose, onChanged, onOpenRequest, onRequest }) {
     const [data, setData] = useState(null);
     const [error, setError] = useState('');
     const [tab, setTab] = useState('info');
     const [expanded, setExpanded] = useState(null);     // запрос, чей акт раскрыт во вкладке «Акты»
-    const [mode, setMode] = useState(null);             // 'correct' | 'barcode'
+    const [mode, setMode] = useState(null);             // 'correct' | 'barcode' | 'label'
     const [motion, setMotion] = useState('motion-safe:animate-fade-in-soft');
     const [draft, setDraft] = useState({});
     const [issues, setIssues] = useState({});
@@ -53,6 +57,10 @@ export default function FaAssetCard({ open, assetId, api, context, toast, onClos
     const state = assetState(asset);
     const seesCost = Boolean(context.capabilities?.sees_cost);
     const categoryOptions = useMemo(() => (context.categories || []).map((item) => ({ value: item.id, label: item.name })), [context.categories]);
+    const label = useLabel({ code: asset?.barcode || '', inventoryNumber: asset?.inventory_number || '', name: asset?.name || '', toast });
+    // Наклейку печатает тот, кто ведёт штрихкоды (бухгалтерия), и только для кода, который ложится в штрихкод.
+    const canLabel = Boolean(data?.can_set_barcode && barcodeOf(asset?.barcode));
+    const canGenerate = Boolean(data?.can_set_barcode && context.capabilities?.can_generate_barcode && !asset?.barcode);
 
     const tabs = [
         { value: 'info', label: 'Сведения' },
@@ -82,6 +90,29 @@ export default function FaAssetCard({ open, assetId, api, context, toast, onClos
         setMode('barcode');
     };
     const leave = () => { setMotion(LEVEL_BACK); setMode(null); setError(''); };
+    const openLabel = () => {
+        setError('');
+        setMotion(LEVEL_FORWARD);
+        setMode('label');
+    };
+    /* «Создать»: сервер выдаёт ОС новый штрихкод портала и пишет его в историю — и сразу открывается
+       наклейка с ним, печатать. */
+    const createBarcode = async () => {
+        setBusy(true);
+        setError('');
+        try {
+            await api.post(`/assets/${assetId}/barcode`, { generate: true });
+            toast('Штрихкод создан', 'success');
+            await load();
+            onChanged();
+            openLabel();
+        } catch (requestError) {
+            setError(errorText(requestError, 'Штрихкод не создан — попробуйте ещё раз'));
+            if (requestError?.response?.data?.code === 'FA_BARCODE_EXISTS') await load();
+        } finally {
+            setBusy(false);
+        }
+    };
     const set = (key, value) => {
         setDraft((prev) => ({ ...prev, [key]: value }));
         setIssues((prev) => (prev[key] ? { ...prev, [key]: '' } : prev));
@@ -140,7 +171,9 @@ export default function FaAssetCard({ open, assetId, api, context, toast, onClos
 
     const canRequest = data?.can_request || [];
     let footer = null;
-    if (mode === 'correct' || mode === 'barcode') {
+    if (mode === 'label') {
+        footer = <LabelActions label={label} />;
+    } else if (mode === 'correct' || mode === 'barcode') {
         footer = (
             <>
                 <button type="button" className={iosBtnSecondary} onClick={leave} disabled={busy}>Отмена</button>
@@ -190,7 +223,8 @@ export default function FaAssetCard({ open, assetId, api, context, toast, onClos
                 open={open}
                 onClose={onClose}
                 onBack={mode ? leave : null}
-                title={({ correct: 'Исправление карточки', barcode: 'Штрихкод наклейки' })[mode] || 'Основное средство'}
+                title={({ correct: 'Исправление карточки', barcode: 'Штрихкод наклейки', label: 'Наклейка' })[mode] || 'Основное средство'}
+                subtitle={mode === 'label' && asset ? [asset.inventory_number, label.layout.text].filter(Boolean).join(' · ') : undefined}
                 maxWidth="max-w-2xl"
                 footer={footer}
                 sizeKey={asset ? (mode || `view-${shownTab}`) : 'loading'}
@@ -230,9 +264,16 @@ export default function FaAssetCard({ open, assetId, api, context, toast, onClos
                                                 <span className="shrink-0 text-[14px] text-slate-500">Штрихкод</span>
                                                 <span className="flex min-w-0 items-center gap-3">
                                                     {asset.barcode && <span className="truncate text-[14px] tabular-nums text-slate-900">{asset.barcode}</span>}
+                                                    {canLabel && (
+                                                        <button type="button" onClick={openLabel} className={ROW_LINK}>Наклейка</button>
+                                                    )}
+                                                    {canGenerate && (
+                                                        <button type="button" onClick={createBarcode} disabled={busy} className={ROW_LINK}>
+                                                            {busy ? <Loader2 size={14} className="inline animate-spin" /> : 'Создать'}
+                                                        </button>
+                                                    )}
                                                     {data.can_set_barcode && (
-                                                        <button type="button" onClick={startBarcode}
-                                                                className="shrink-0 rounded-lg text-[14px] font-semibold text-blue-600 hover:underline">
+                                                        <button type="button" onClick={startBarcode} disabled={busy} className={ROW_LINK}>
                                                             {asset.barcode ? 'Изменить' : 'Привязать'}
                                                         </button>
                                                     )}
@@ -290,6 +331,12 @@ export default function FaAssetCard({ open, assetId, api, context, toast, onClos
 
                             {shownTab === 'history' && <FaTimeline events={data.events || []} onOpenRequest={onOpenRequest} />}
                             </div>
+                        </div>
+                    )}
+
+                    {asset && mode === 'label' && (
+                        <div key="label" className={motion}>
+                            <FaLabelPanel label={label} />
                         </div>
                     )}
 
