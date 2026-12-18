@@ -3,6 +3,7 @@ import axios from 'axios';
 import { AlertCircle, Clock3, FileText, Languages, Loader2, Paperclip, Reply, Send, Sparkles, Undo2, X } from 'lucide-react';
 import { newClientMessageId, pilotChatKey, pilotDraftStorageKey } from './chatPilot.js';
 import ChatComposerTools from './ChatComposerTools';
+import { templateTrigger } from './chatTemplates';
 import useWabaWindowExpired from './useWabaWindowExpired';
 import ChatMessageText from './ChatMessageText';
 import { UPLOAD_ACCEPT, uploadedAttachment, uploadFileError, uploadSizeLabel } from './chatUploads.js';
@@ -135,6 +136,9 @@ function ChatPilotDraft({ apiBaseUrl, headers, chat, channelTransport, lastInbou
     const assistHint = preview ? 'Одобренный шаблон нельзя изменять. Уберите шаблон, чтобы написать обычное сообщение.' : '';
     const windowExpired = useWabaWindowExpired(channelTransport === 'wapi', lastInboundAt);
     const showWabaHint = windowExpired || (firstContact && channelTransport === 'wapi');
+    // Окно шаблонов из поля: «/», а в «Чатах Тез» ещё и «-» (chatTemplates.templateTrigger).
+    const trigger = !preview && !hasFile ? templateTrigger(text, account) : null;
+    const chatApp = account === 'tez';
 
     const setDraft = (value, nextPreview = '') => {
         textRef.current = value;
@@ -307,7 +311,9 @@ function ChatPilotDraft({ apiBaseUrl, headers, chat, channelTransport, lastInbou
                 <Clock3 size={14} className="mt-0.5 shrink-0" aria-hidden="true" />
                 <div>
                     <p>Обычные сообщения можно отправлять в течение 24 часов после последнего сообщения клиента.</p>
-                    <p>Чтобы написать первым или после 24 часов, выберите одобренный шаблон WABA из Wazzup через <span className="font-semibold text-slate-600">/</span>.</p>
+                    {chatApp
+                        ? <p>Чтобы написать первым или после 24 часов, выберите одобренный шаблон WhatsApp: наберите <span className="font-semibold text-slate-600">-</span> в поле ввода.</p>
+                        : <p>Чтобы написать первым или после 24 часов, выберите одобренный шаблон WABA из Wazzup через <span className="font-semibold text-slate-600">/</span>.</p>}
                 </div>
             </div>}
             {replyTo && <div className="mb-2 flex items-center gap-2 rounded-lg border-l-2 border-blue-400 bg-blue-50 px-3 py-2 text-sm"
@@ -321,7 +327,7 @@ function ChatPilotDraft({ apiBaseUrl, headers, chat, channelTransport, lastInbou
                     onClick={() => onCancelReply?.()} className="rounded p-1 text-slate-500 hover:bg-blue-100 disabled:opacity-40"><X size={17} /></button>
             </div>}
             {preview && <div className="mb-1 flex items-center justify-between text-xs text-slate-500">
-                <span>Одобренный шаблон Wazzup</span>
+                <span>{chatApp ? 'Одобренный шаблон WhatsApp' : 'Одобренный шаблон Wazzup'}</span>
                 <button type="button" onClick={() => updateText('')} className="text-blue-600">Убрать шаблон</button>
             </div>}
             {hasFile && <div className="mb-2 flex items-center gap-2.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2"
@@ -349,7 +355,7 @@ function ChatPilotDraft({ apiBaseUrl, headers, chat, channelTransport, lastInbou
                 </>}
                 <ChatComposerTools apiBaseUrl={apiBaseUrl} headers={headers} channelId={chat.channelId} account={account}
                     composerRef={textareaRef} composerKeyDownRef={composerKeyDownRef}
-                    locked={hasFile} emojiDisabled={Boolean(preview) || hasFile} slash={!preview && !hasFile && /^\/[^\n]*$/.test(text) ? text.slice(1) : null}
+                    locked={hasFile} emojiDisabled={Boolean(preview) || hasFile} slash={trigger ? trigger.search : null} softSlash={trigger?.char === '-'}
                     onChoose={({ text: next, preview: nextPreview }) => {
                         if (attachmentRef.current || uploadRef.current) return;
                         typing.activity(next);

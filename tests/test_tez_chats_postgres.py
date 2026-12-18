@@ -8,16 +8,17 @@
 
     WAZZUP_PILOT_TEST_PORT=55481 python -m pytest tests/test_tez_chats_postgres.py
 """
+import logging
 import os
 import uuid
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
 from tests.test_wazzup_pilot_persistence import _database_class
 from tez.chatapp_client import ChatAppError
-from tez_chats import attribution, store, sync
+from tez_chats import attribution, quick_responses, store, sync
 from wazzup.pilot_schema import init_schema
 
 PORT = os.environ.get('WAZZUP_PILOT_TEST_PORT')
@@ -77,6 +78,9 @@ class FakeChatApp:
         self.messages = {}
         self.fetches = []
         self.fail = set()
+        # Быстрые ответы: разделы, ответы раздела без текста, тексты; quick_fail — id разделов или 'lists'.
+        self.quick_lists, self.quick_items, self.quick_texts = [], {}, {}
+        self.quick_fail, self.quick_reads = set(), []
 
     def resolve_company_id(self, preferred=None):
         return 71322
@@ -111,6 +115,20 @@ class FakeChatApp:
             raise ChatAppError('ChatApp: сбой', code='ServerError', status=500)
         rows = self.messages.get((license_id, str(chat_id)), [])
         return [dict(m) for m in sorted(rows, key=lambda m: m['time']) if m['time'] >= since_ts]
+
+    def list_quick_response_lists(self):
+        if 'lists' in self.quick_fail:
+            raise ChatAppError('ChatApp: сбой', code='ServerError', status=500)
+        return [dict(item) for item in self.quick_lists]
+
+    def list_quick_responses(self, list_id):
+        if list_id in self.quick_fail:
+            raise ChatAppError('ChatApp: сбой', code='ServerError', status=500)
+        return [dict(item) for item in self.quick_items.get(list_id, [])]
+
+    def get_quick_response(self, list_id, response_id):
+        self.quick_reads.append(response_id)
+        return {'id': response_id, 'text': self.quick_texts[response_id]}
 
 
 def inbound(mid, at, text='Здравствуйте', phone=PHONE_A, **extra):
@@ -385,6 +403,8 @@ def test_run_once_takes_a_lease_and_releases_it(pg, monkeypatch):
         store.release_lease(cur, 'other-process')
     summary = sync.run_once(db, src=src, sleep=lambda _s: None)
     assert summary['fetched'] == 2 and summary['backfill'] is True
+    assert summary['quick'] == {'responses': 0, 'changed': 0, 'complete': True}
+    assert 'quick' not in sync.run_once(db, src=src, sleep=lambda _s: None), 'быстрые ответы — раз в 5 минут'
     assert rows(cursor, 'SELECT leased_until FROM tez_chats_state WHERE name = %s', (store.LEASE_NAME,)) == [(None,)]
 
 
@@ -480,3 +500,62 @@ def test_nightly_rows_of_icore_sends_become_operator_replies(pg):
     with db._get_cursor() as cur:
         assert attribution.attribute_icore_sends(cur, again, OWN_APP) == 1
     assert rows(cursor, 'SELECT count(*) FROM chatapp_operator_map') == [(3,)]
+
+
+# ─── быстрые ответы ChatApp ──────────────────────────────────────────────────
+
+def quick_setup(fake):
+    fake.quick_lists = [{'id': 13770, 'name': 'Регистрация'}, {'id': 13772, 'name': 'Пополнение баланса'}]
+    fake.quick_items = {13770: [{'id': 101555, 'name': 'Рег через Tez Driver', 'updatedAt': 100, 'sort': 1},
+                                {'id': 101556, 'name': 'Рег через чат', 'updatedAt': 100, 'sort': 2}],
+                        13772: [{'id': 101557, 'name': 'Способы пополнения', 'updatedAt': 200, 'sort': 1}]}
+    fake.quick_texts = {101555: 'Скачайте **Tez Driver**', 101556: 'Пришлите документы', 101557: 'Kaspi или карта'}
+
+
+def nap(_seconds):
+    return None
+
+
+def test_quick_responses_copy_follows_chatapp(pg):
+    conn, cursor, db, fake, src = pg
+    quick_setup(fake)
+    assert quick_responses.refresh(db, fake, sleep=nap) == {'responses': 3, 'changed': 3, 'complete': True}
+    fake.quick_reads.clear()
+    assert quick_responses.refresh(db, fake, sleep=nap) == {'responses': 3, 'changed': 0, 'complete': True}
+    assert fake.quick_reads == [], 'неизменённые ответы не перечитываются'
+    # В ChatApp поправили текст, удалили ответ и переименовали раздел.
+    fake.quick_texts[101556] = 'Пришлите **документы**'
+    fake.quick_items[13770][1]['updatedAt'] = 150
+    fake.quick_items[13772] = []
+    fake.quick_lists[0]['name'] = 'Регистрация водителей'
+    assert quick_responses.refresh(db, fake, sleep=nap) == {'responses': 2, 'changed': 3, 'complete': True}
+    assert fake.quick_reads == [101556]
+    with db._get_cursor() as cur:
+        items = quick_responses.items(cur)
+    assert [(i['group'], i['title'], i['text']) for i in items] == [
+        ('Регистрация водителей', 'Рег через Tez Driver', 'Скачайте *Tez Driver*'),
+        ('Регистрация водителей', 'Рег через чат', 'Пришлите *документы*')]
+    # Раздел не прочитался — его ответы из копии не уходят.
+    fake.quick_fail.add(13770)
+    assert quick_responses.refresh(db, fake, sleep=nap) == {'responses': 0, 'changed': 0, 'complete': False}
+    assert rows(cursor, 'SELECT count(*) FROM tez_quick_responses') == [(2,)]
+
+
+def test_quick_responses_are_refreshed_once_in_five_minutes(pg, caplog):
+    conn, cursor, db, fake, src = pg
+    quick_setup(fake)
+    start = datetime.now(timezone.utc)
+
+    def at(seconds):
+        with db._get_cursor() as cur:
+            current = store.get_marks(cur)
+        return sync.refresh_quick_responses(db, src, current, start + timedelta(seconds=seconds), sleep=nap)
+
+    assert at(0) == {'responses': 3, 'changed': 3, 'complete': True}
+    assert at(60) is None
+    fake.quick_fail.add('lists')
+    with caplog.at_level(logging.WARNING, logger='tez_chats.sync'):
+        assert at(quick_responses.REFRESH_SECONDS) == {'failed': True}
+    assert 'быстрые ответы ChatApp не обновлены (ChatAppError: ServerError)' in caplog.text
+    assert rows(cursor, 'SELECT count(*) FROM tez_quick_responses') == [(3,)], 'сбой ChatApp копию не трогает'
+    assert at(quick_responses.REFRESH_SECONDS + 60) is None, 'следующая попытка — через тот же срок'

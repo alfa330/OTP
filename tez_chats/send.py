@@ -34,7 +34,7 @@ _CODE = re.compile(r'^@template:\s*ca:(\d{1,40})\s*\{(.*?)\}\s*$', re.S)
 _VARIABLE = re.compile(r'\[\[([^\[\]]+)\]\]')
 _PLACEHOLDER = re.compile(r'\{\{(\d+)\}\}')
 WINDOW_HINT = ('Закрыто 24-часовое окно WhatsApp: водитель не писал больше суток. '
-               'Отправьте одобренный шаблон через «/».')
+               'Отправьте одобренный шаблон WhatsApp: наберите «-» в поле ввода.')
 _WINDOW_MARKERS = ('24', 'window', 'окн', '131047', '470')
 
 
@@ -192,7 +192,7 @@ def validate_template(client, channel_id, text):
         return None
     parsed = parse_template_code(text)
     if not parsed:
-        return 'Некорректный код шаблона WhatsApp. Выберите шаблон заново через «/».'
+        return 'Некорректный код шаблона WhatsApp. Выберите шаблон заново: «-» в поле ввода.'
     template_id, values = parsed
     listing = list_templates(client, channel_id)
     item = next((row for row in listing['items'] if row['id'] == template_id), None)

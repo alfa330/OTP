@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import axios from 'axios';
 import { Slash, Smile, X, Pencil, Trash2 } from 'lucide-react';
-import { prepareTemplate } from './chatTemplates';
+import { prepareTemplate, templateMatches, templateTriggerHint } from './chatTemplates';
 import { loadChatEmojiPicker, scheduleEmojiWarmup, warmChatEmojiPicker } from './chatEmojiLoading';
 
 function WhatsAppMark() {
@@ -11,7 +11,10 @@ function WhatsAppMark() {
     </svg>;
 }
 
-export default function ChatComposerTools({ apiBaseUrl, headers, channelId, locked, emojiDisabled, slash, onChoose, onEmoji, composerRef, composerKeyDownRef, account = 'op' }) {
+/* slash — поиск после знака в начале поля (chatTemplates.templateTrigger), softSlash — этот знак «-»:
+   обычный знак текста, поэтому окно, которому нечего предложить, молчит (не видно, Enter отправляет),
+   а закрытое Escape или кнопкой не всплывает снова, пока «-» не уйдёт из начала поля. */
+export default function ChatComposerTools({ apiBaseUrl, headers, channelId, locked, emojiDisabled, slash, softSlash = false, onChoose, onEmoji, composerRef, composerKeyDownRef, account = 'op' }) {
     const [panel, setPanel] = useState(null);
     const [items, setItems] = useState([]);
     const [warnings, setWarnings] = useState([]);
@@ -33,9 +36,13 @@ export default function ChatComposerTools({ apiBaseUrl, headers, channelId, lock
     const hadSlash = useRef(false);
     const mutationRef = useRef(false);
     const dismissedSlash = useRef(null);
+    // Окно закрыли сами (Escape, кнопка): при «-» оно не всплывает снова, пока «-» не уйдёт из начала поля.
+    const closedByHand = useRef(false);
+    const quietRef = useRef(false);
     const closePanel = (restoreFocus = false) => {
         if (mutationRef.current) return;
         dismissedSlash.current = slash;
+        if (restoreFocus && panel === 'templates' && slash !== null) closedByHand.current = true;
         // Скрытие окна сохраняет набранный шаблон и значения переменных.
         setPanel(null); setDeleting(null);
         if (restoreFocus) (composerRef?.current || templateButtonRef.current)?.focus();
@@ -55,15 +62,17 @@ export default function ChatComposerTools({ apiBaseUrl, headers, channelId, lock
     useEffect(() => {
         if (slash === null) {
             dismissedSlash.current = null;
+            closedByHand.current = false;
             if (hadSlash.current && panel === 'templates') closePanel();
             hadSlash.current = false;
         } else {
             hadSlash.current = true;
-            if (!locked && slash !== dismissedSlash.current) {
+            const dismissed = slash === dismissedSlash.current || (softSlash && closedByHand.current);
+            if (!locked && !dismissed) {
                 setPanel('templates'); setSearch(slash); setActiveKey(null);
             }
         }
-    }, [slash, locked]);
+    }, [slash, locked, softSlash]);
     useEffect(() => {
         if (!panel || typeof document === 'undefined') return undefined;
         const outside = (event) => {
@@ -71,7 +80,7 @@ export default function ChatComposerTools({ apiBaseUrl, headers, channelId, lock
             if (!rootRef.current?.contains(event.target)) closePanel();
         };
         const escape = (event) => {
-            if (event.key !== 'Escape') return;
+            if (event.key !== 'Escape' || quietRef.current) return;
             event.preventDefault(); event.stopPropagation(); closePanel(true);
         };
         document.addEventListener('pointerdown', outside);
@@ -126,8 +135,12 @@ export default function ChatComposerTools({ apiBaseUrl, headers, channelId, lock
         } catch (e) { setError(e.response?.data?.error || 'Не удалось удалить шаблон'); }
         finally { mutationRef.current = false; setBusy(false); }
     };
-    const matchingTemplates = items.filter((item) => String(item.title || '').toLowerCase().includes(search.trim().toLowerCase()));
+    const matchingTemplates = items.filter((item) => templateMatches(item, search));
     const availableTemplates = matchingTemplates.filter((item) => item.supported);
+    // «-» без совпадений: окно не видно и клавиш не перехватывает — это просто сообщение с «-» в начале.
+    const quiet = softSlash && slash !== null && panel === 'templates' && !busy && !matchingTemplates.length
+        && !editing && !selected && !deleting;
+    quietRef.current = quiet;
     const templateKey = (item) => `${item.source}:${item.id}`;
     const activeTemplate = availableTemplates.find((item) => templateKey(item) === activeKey) || availableTemplates[0];
     const currentKey = activeTemplate ? templateKey(activeTemplate) : null;
@@ -138,7 +151,7 @@ export default function ChatComposerTools({ apiBaseUrl, headers, channelId, lock
         else choose(item);
     };
     const navigateTemplates = (event) => {
-        if (panel !== 'templates' || locked || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey
+        if (panel !== 'templates' || locked || quiet || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey
             || event.isComposing || event.nativeEvent?.isComposing || event.keyCode === 229 || event.nativeEvent?.keyCode === 229) return false;
         if (!['ArrowUp', 'ArrowDown', 'Enter', 'Escape'].includes(event.key)) return false;
         if ((editing || selected || deleting) && event.key.startsWith('Arrow')) return false;
@@ -172,11 +185,11 @@ export default function ChatComposerTools({ apiBaseUrl, headers, channelId, lock
     }, [currentKey, panel, search, editing, selected, deleting]);
     return <div ref={rootRef} className="shrink-0">
         <div className="flex gap-0.5">
-            <button ref={templateButtonRef} type="button" disabled={locked || mutationRef.current} aria-label="Шаблоны сообщений" title="Шаблоны сообщений · /" aria-expanded={panel === 'templates'}
+            <button ref={templateButtonRef} type="button" disabled={locked || mutationRef.current} aria-label="Шаблоны сообщений" title={`Шаблоны сообщений · ${templateTriggerHint(account)}`} aria-expanded={panel === 'templates' && !quiet}
                 onClick={() => {
                     if (mutationRef.current) return;
                     if (panel === 'templates') closePanel(true);
-                    else { setPanel('templates'); setSearch(slash || ''); setActiveKey(null); composerRef?.current?.focus(); }
+                    else { closedByHand.current = false; setPanel('templates'); setSearch(slash || ''); setActiveKey(null); composerRef?.current?.focus(); }
                 }}
                 className="inline-flex h-10 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 disabled:opacity-40">
                 <Slash size={18} /></button>
@@ -199,7 +212,7 @@ export default function ChatComposerTools({ apiBaseUrl, headers, channelId, lock
                 ? <button type="button" onClick={() => setEmojiAttempt((value) => value + 1)} className="text-xs text-blue-600">Повторить загрузку эмодзи</button>
                 : <p className="h-[340px] text-xs text-slate-500" role="status">Загрузка эмодзи…</p>}
         </div>}
-        {panel === 'templates' && !locked && <div role="dialog" aria-label="Шаблоны сообщений"
+        {panel === 'templates' && !locked && !quiet && <div role="dialog" aria-label="Шаблоны сообщений"
             onKeyDown={(e) => {
                 if (e.key === 'Escape') { e.stopPropagation(); closePanel(true); }
                 // Template editing/variable fields must not submit the message form.
@@ -219,7 +232,7 @@ export default function ChatComposerTools({ apiBaseUrl, headers, channelId, lock
                         onChange={(e) => setEditing({ ...editing, title: e.target.value })} className="w-full rounded border p-2 text-sm" />
                     <textarea aria-label="Текст шаблона" disabled={busy} value={editing.text} maxLength={4096} rows={6} placeholder="Текст ответа"
                         onChange={(e) => setEditing({ ...editing, text: e.target.value })} className="w-full rounded border p-2 text-sm" />
-                    <p className="text-xs text-slate-500">Общий шаблон iCORE для команды. В Wazzup он не добавляется.</p>
+                    <p className="text-xs text-slate-500">Общий шаблон iCORE для команды. В {account === 'tez' ? 'ChatApp' : 'Wazzup'} он не добавляется.</p>
                     <button type="button" disabled={busy || !editing.title.trim() || !editing.text.trim()} onClick={save}
                         className="mr-3 text-sm font-semibold text-blue-600 disabled:opacity-40">Сохранить</button>
                     <button type="button" disabled={busy} onClick={() => setEditing(null)} className="text-sm">Отмена</button>
@@ -234,8 +247,11 @@ export default function ChatComposerTools({ apiBaseUrl, headers, channelId, lock
                 </div> : <>
                     {busy && <p role="status" className="px-4 py-2 text-sm text-slate-500">Загрузка…</p>}
                     <div ref={templateListRef} className="wazzup-thin-scrollbar relative min-h-0 overflow-y-auto overscroll-contain pb-1">
-                        {matchingTemplates.map((item) =>
-                            <div key={templateKey(item)} className={`group flex items-stretch ${currentKey === templateKey(item) ? 'bg-slate-100' : 'hover:bg-slate-50'}`}>
+                        {matchingTemplates.map((item, index) => <React.Fragment key={templateKey(item)}>
+                            {/* Раздел («Чаты Тез»: шаблоны iCORE, разделы быстрых ответов ChatApp, шаблоны WhatsApp) — над первым его шаблоном. */}
+                            {item.group && item.group !== matchingTemplates[index - 1]?.group
+                                && <div role="presentation" className="truncate px-4 pb-1 pt-3 text-xs font-semibold text-slate-400">{item.group}</div>}
+                            <div className={`group flex items-stretch ${currentKey === templateKey(item) ? 'bg-slate-100' : 'hover:bg-slate-50'}`}>
                                 <button type="button" disabled={busy || !item.supported} title={item.unsupportedReason || item.text}
                                     data-template-key={templateKey(item)} data-template-active={currentKey === templateKey(item)}
                                     aria-current={currentKey === templateKey(item) ? 'true' : undefined}
@@ -252,7 +268,8 @@ export default function ChatComposerTools({ apiBaseUrl, headers, channelId, lock
                                     <button type="button" disabled={busy} aria-label={`Изменить ${item.title}`} onClick={() => setEditing(item)} className="px-2 text-slate-400 hover:text-blue-600"><Pencil size={15} /></button>
                                     <button type="button" disabled={busy} aria-label={`Удалить ${item.title}`} onClick={() => setDeleting(item)} className="pr-3 pl-1 text-slate-400 hover:text-rose-600"><Trash2 size={15} /></button>
                                 </>}
-                            </div>)}
+                            </div>
+                        </React.Fragment>)}
                         {!busy && !items.length && <p className="px-4 py-3 text-sm text-slate-500">Для этого канала шаблонов пока нет.</p>}
                         {!busy && items.length > 0 && !matchingTemplates.length && <p className="px-4 py-3 text-sm text-slate-500">Шаблоны с таким названием не найдены.</p>}
                     </div>

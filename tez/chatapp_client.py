@@ -228,6 +228,27 @@ class ChatAppClient:
                             (messenger.get('info') or {}).get('phone')))
         return out
 
+    # ── быстрые ответы ───────────────────────────────────────────────────────
+    # «Чаты Тез» (18.12.2026): тексты, которыми операторы отвечают в ChatApp («Автоматизация →
+    # Быстрые ответы»). Разделы — v1.quickResponseLists.get.items; ответы раздела —
+    # v1.quickResponses.get.items (id, имя, updatedAt, parentId — без текста); текст — только
+    # у одного ответа, v1.quickResponses.get.item. Копию ведёт tez_chats/quick_responses.py.
+
+    def list_quick_response_lists(self):
+        """Разделы быстрых ответов: [{id, name, sort, permission, access}]."""
+        data = self._get('/v1/quickResponseLists')
+        return [item for item in (data or []) if isinstance(item, dict)] if isinstance(data, list) else []
+
+    def list_quick_responses(self, list_id):
+        """Ответы раздела без текста: [{id, updatedAt, name, sort, parentId, enableAI}]."""
+        data = self._get(f'/v1/quickResponseLists/{int(list_id)}/quickResponses')
+        return [item for item in (data or []) if isinstance(item, dict)] if isinstance(data, list) else []
+
+    def get_quick_response(self, list_id, response_id):
+        """Один ответ с текстом: {id, updatedAt, name, sort, parent, text, keywords, enableAI}."""
+        data = self._get(f'/v1/quickResponseLists/{int(list_id)}/quickResponses/{int(response_id)}')
+        return data if isinstance(data, dict) else {}
+
     # ── шаблоны WhatsApp (WABA) ──────────────────────────────────────────────
     # Автообзвон Тез КЦ (15.10.2026): оператор отправляет водителю шаблон, который разрешил
     # руководитель. По OpenAPI ChatApp (api.chatapp.online/docs/openapi.yaml): список —

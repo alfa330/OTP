@@ -146,7 +146,9 @@ def test_schema_twice_preserves_both_catalogues_and_database_uniqueness(pg):
         templates.init_template_schema(cursor)
         templates.init_template_schema(cursor)
         cursor.execute("SELECT tablename FROM pg_tables WHERE schemaname=current_schema() ORDER BY tablename")
-        assert cursor.fetchall() == [('wazzup_imported_templates',), ('wazzup_quick_templates',)]
+        # Третий каталог окна — копия быстрых ответов ChatApp для «Чатов Тез» (tez_chats/quick_responses.py).
+        assert cursor.fetchall() == [('tez_quick_responses',), ('wazzup_imported_templates',),
+                                     ('wazzup_quick_templates',)]
         cursor.execute("SELECT indexdef FROM pg_indexes WHERE schemaname=current_schema() "
                        "AND tablename='wazzup_imported_templates'")
         definitions = [row[0] for row in cursor.fetchall()]

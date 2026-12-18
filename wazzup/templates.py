@@ -6,6 +6,7 @@ They never enter the WABA code validator and are not polled through private APIs
 """
 import copy
 import hashlib
+import logging
 import re
 import threading
 import time
@@ -78,6 +79,10 @@ def init_template_schema(cursor):
             UNIQUE(account, external_id)
         );
     """)
+    # Копия быстрых ответов ChatApp — шаблоны «Чатов Тез» (tez_chats/quick_responses.py): окно её читает,
+    # поэтому таблица заводится вместе с каталогами окна, даже если сторож ChatApp ещё не запускался.
+    from tez_chats.quick_responses import init_schema as init_tez_quick_responses
+    init_tez_quick_responses(cursor)
 
 
 def _normalize_waba(row):
@@ -246,6 +251,22 @@ def _local_item(row):
                 unsupportedReason=None, buttons=[])
 
 
+TEZ_LOCAL_GROUP = 'Шаблоны iCORE'
+TEZ_WABA_GROUP = 'Шаблоны WhatsApp'
+
+
+def _chatapp_quick_responses(db):
+    """Быстрые ответы ChatApp для окна «Чатов Тез» → (шаблоны, предупреждение или None). Копия читается
+    отдельной транзакцией: её сбой не отнимает у окна остальные шаблоны."""
+    from tez_chats import quick_responses
+    try:
+        with db._get_cursor() as cur:
+            return quick_responses.items(cur), None
+    except Exception:  # noqa: BLE001
+        logging.getLogger(__name__).warning('Чаты Тез: копия быстрых ответов ChatApp не прочитана', exc_info=True)
+        return [], 'Быстрые ответы ChatApp не загрузились. Откройте список ещё раз.'
+
+
 def _imported_item(row):
     """Imported attachments stay visibly unsupported, never truncated to text."""
     item = _local_item(row)
@@ -386,6 +407,15 @@ def register_template_routes(bp, actor, require_api_key, preflight, db,
                                 "WHERE account='op' ORDER BY lower(title),id")
                     imported = [_imported_item(row) for row in cur.fetchall()]
             result = vendor_templates(account, channel_id)
+            if accounts.is_chatapp(account):
+                # «Чаты Тез»: разделами, как в ChatApp, — общие iCORE, быстрые ответы ChatApp, шаблоны WhatsApp.
+                imported, warning = _chatapp_quick_responses(db)
+                if warning:
+                    result['sourceWarnings'] = list(result.get('sourceWarnings') or []) + [warning]
+                for item in local:
+                    item['group'] = TEZ_LOCAL_GROUP
+                for item in result['items']:
+                    item['group'] = TEZ_WABA_GROUP
             result['items'] = local + imported + result['items']
             result['canManage'] = True
             return jsonify(result)
@@ -402,6 +432,8 @@ def register_template_routes(bp, actor, require_api_key, preflight, db,
                         "VALUES(%s,%s,%s,%s,%s,%s) RETURNING id,title,body",
                         (str(uuid.uuid4()), account, *body, user[0], user[0]))
             item = _local_item(cur.fetchone())
+        if accounts.is_chatapp(account):
+            item['group'] = TEZ_LOCAL_GROUP
         return jsonify(item=item), 201
 
     @bp.route('/templates/import', methods=['POST', 'OPTIONS'])
@@ -479,4 +511,7 @@ def register_template_routes(bp, actor, require_api_key, preflight, db,
             row = cur.fetchone()
         if not row:
             return jsonify(error='Шаблон не найден'), 404
-        return jsonify(item=_local_item(row))
+        item = _local_item(row)
+        if accounts.is_chatapp(account):
+            item['group'] = TEZ_LOCAL_GROUP
+        return jsonify(item=item)

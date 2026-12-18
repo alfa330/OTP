@@ -17,6 +17,7 @@ MARK_WEBHOOK_SECRET = 'webhook_secret'    # секрет пути вебхука
 MARK_WEBHOOK_URL = 'webhook_url'          # адрес, который подключён в ChatApp (для экрана настройки)
 MARK_WEBHOOK_AT = 'webhook_last_at'       # когда пришло последнее событие вебхука (ISO)
 MARK_CLEANUP_DAY = 'cleanup_day'          # день последней уборки отметок чатов
+MARK_QUICK_AT = 'quick_responses_at'      # unix-время последнего обновления копии быстрых ответов ChatApp
 LEASE_NAME = 'sync_lease'
 
 
@@ -45,6 +46,8 @@ def init_schema(cursor):
             PRIMARY KEY (channel_id, chat_id)
         )
     """)
+    from . import quick_responses
+    quick_responses.init_schema(cursor)
 
 
 def read_marks(cursor, chat_keys):

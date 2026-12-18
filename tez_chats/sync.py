@@ -20,6 +20,9 @@ wazzup/cleanup).
 Статус доставки меняет сообщение, а не время чата: чаты с нашим исходящим, не дошедшим за последние
 30 минут до «прочитано», сторож перечитывает отдельно — галочки идут и без вебхука.
 
+Тем же прогоном, не чаще раза в 5 минут, сторож обновляет копию быстрых ответов ChatApp для окна
+шаблонов (quick_responses.py).
+
 Сторож — свой поток на процесс; прогон берёт аренду строки в базе (store.take_lease), поэтому из трёх
 фоновых процессов облака ChatApp спрашивает один. Запросы к ChatApp идут при закрытом соединении с
 базой: ожидание чужого сервера не держит пул. Выключатель — TEZ_CHATS_SYNC_ENABLED=false; без
@@ -35,7 +38,7 @@ import time
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from . import ACCOUNT, bridge, store
+from . import ACCOUNT, bridge, quick_responses, store
 
 logger = logging.getLogger(__name__)
 
@@ -416,14 +419,38 @@ def run_once(db, *, environ=None, now=None, src=None, sleep=time.sleep):
         with db._get_cursor() as cursor:
             return store.take_lease(cursor, holder, LEASE_SECONDS)
 
+    now = now or _utcnow()
     try:
-        return _run(db, src, marks, environ=environ, now=now or _utcnow(), sleep=sleep, renew=renew)
+        summary = _run(db, src, marks, environ=environ, now=now, sleep=sleep, renew=renew)
+        quick = refresh_quick_responses(db, src, marks, now, sleep=sleep)
+        return summary if quick is None else dict(summary, quick=quick)
     finally:
         try:
             with db._get_cursor() as cursor:
                 store.release_lease(cursor, holder)
         except Exception:  # noqa: BLE001
             logger.warning('Чаты Тез: аренда сторожа не снята (истечёт сама)', exc_info=True)
+
+
+def refresh_quick_responses(db, src, marks, now, *, sleep=time.sleep):
+    """Копия быстрых ответов ChatApp (quick_responses.py) — не чаще раза в REFRESH_SECONDS. None — ещё
+    рано. Сбой ChatApp копию не трогает; следующая попытка — через тот же срок."""
+    try:
+        last = int(marks.get(store.MARK_QUICK_AT) or 0)
+    except ValueError:
+        last = 0
+    current = int(now.timestamp())
+    if 0 <= current - last < quick_responses.REFRESH_SECONDS:
+        return None
+    try:
+        result = quick_responses.refresh(db, src.client, sleep=sleep)
+    except Exception as error:  # noqa: BLE001 — переписка важнее: прогон сторожа не падает
+        logger.warning('Чаты Тез: быстрые ответы ChatApp не обновлены (%s: %s)', type(error).__name__,
+                       getattr(error, 'code', None) or getattr(error, 'status', None) or '-')
+        result = {'failed': True}
+    with db._get_cursor() as cursor:
+        store.set_mark(cursor, store.MARK_QUICK_AT, current)
+    return result
 
 
 def _run(db, src, marks, *, environ, now, sleep, renew=None, clock=time.monotonic):
@@ -543,6 +570,11 @@ class _Journal:
         self.last_skip = None
 
     def note(self, summary):
+        quick = summary.get('quick') or {}
+        if quick.get('changed'):
+            logger.info('Чаты Тез: быстрые ответы ChatApp обновлены — ответов %s, изменено %s%s',
+                        quick.get('responses'), quick.get('changed'),
+                        '' if quick.get('complete') else ' (не все разделы прочитаны)')
         skipped = summary.get('skipped')
         if skipped:
             if skipped not in ('leased',) and skipped != self.last_skip:

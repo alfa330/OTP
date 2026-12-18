@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { templateMatches, templateTrigger } from '../src/components/wazzup/chatTemplates.js';
 
 const require = createRequire(import.meta.url);
 const React = require('react');
@@ -33,6 +34,13 @@ const find = (tree, predicate) => {
     for (const child of React.Children.toArray(tree.props?.children)) { const match = find(child, predicate); if (match) return match; }
     return null;
 };
+const findAll = (tree, predicate, found = []) => {
+    if (!tree || typeof tree !== 'object') return found;
+    if (predicate(tree)) found.push(tree);
+    for (const child of React.Children.toArray(tree.props?.children)) findAll(child, predicate, found);
+    return found;
+};
+const sections = (tree) => findAll(tree, (node) => node.props?.role === 'presentation').map((node) => node.props.children);
 const label = (tree, value) => find(tree, (node) => node.props?.['aria-label'] === value);
 const button = (tree, value) => find(tree, (node) => node.type === 'button' && React.Children.toArray(node.props.children).includes(value));
 const dialog = (tree) => find(tree, (node) => node.props?.role === 'dialog' && node.props?.['aria-label'] === 'Шаблоны сообщений');
@@ -348,5 +356,124 @@ test('pending deletion cannot be dismissed and releases the panel after failure'
         fail({ response: { data: { error: 'Не удалось удалить шаблон' } } }); await pending;
         assert.ok(find(h.render(), (node) => node.props?.role === 'alert' && node.props.children === 'Не удалось удалить шаблон'));
         h.escape(); assert.equal(dialog(h.render()), null);
+    } finally { h.restore(); }
+});
+
+test('the dash calls templates only in Tez chats, the slash everywhere, never in a multi-line message', () => {
+    assert.deepEqual(templateTrigger('-рег', 'tez'), { char: '-', search: 'рег' });
+    assert.deepEqual(templateTrigger('/рег', 'tez'), { char: '/', search: 'рег' });
+    assert.deepEqual(templateTrigger('/', 'op'), { char: '/', search: '' });
+    assert.equal(templateTrigger('-рег', 'op'), null, '«Верификаторы» keep the slash only');
+    for (const text of ['-рег\nвторая строка', 'рег', '', ' -рег', null]) assert.equal(templateTrigger(text, 'tez'), null);
+});
+
+test('template search takes word beginnings of the section and the title', () => {
+    const card = { title: 'Пополнение через карту', group: 'Пополнение баланса' };
+    const handed = { title: 'Передано на проверку L2', group: 'Цели' };
+    assert.ok(templateMatches(card, 'попол карт'));
+    assert.ok(templateMatches(card, '  БАЛАНС  '));
+    assert.ok(templateMatches(handed, 'цели'));
+    assert.ok(templateMatches(handed, 'l2'));
+    assert.equal(templateMatches(handed, ' да'), false, 'a piece inside a word («Передано») is not a match');
+    assert.equal(templateMatches(card, 'карту kaspi'), false, 'every word of the query must match');
+    assert.ok(templateMatches({ title: 'Ёлка' }, 'елк'));
+    assert.ok(templateMatches({ title: 'turk_offer_10k' }, 'offer'));
+    assert.ok(templateMatches(card, '') && templateMatches(card, '   '), 'an empty query shows everything');
+});
+
+const tezReply = { ...plain, id: 'qr-1', source: 'chatapp', group: 'Регистрация', title: 'Рег через чат', text: 'Пришлите документы' };
+
+test('a dash with nothing to offer stays out of the way: no popup, Enter and arrows reach the composer', async () => {
+    const h = fixture(() => Promise.resolve({ data: { items: [tezReply] } }));
+    try {
+        h.render({ softSlash: true });
+        h.slash(''); await tick();
+        assert.ok(dialog(h.render()), 'a bare dash shows every template');
+        assert.equal(dialog(h.slash(' Здравствуйте, водитель')), null, 'no match — no popup over the chat');
+        for (const key of ['Enter', 'ArrowUp', 'ArrowDown', 'Escape']) {
+            const result = h.key(key);
+            assert.equal(result.handled, false, `${key} belongs to the composer`);
+            assert.equal(result.event.defaultPrevented, false);
+        }
+        h.escape();
+        assert.ok(dialog(h.slash('рег')), 'an Escape meant for something else does not close the hidden picker');
+        const enter = h.key('Enter');
+        assert.equal(enter.handled, true);
+        assert.deepEqual(h.choices, [{ text: tezReply.text, preview: '' }]);
+    } finally { h.restore(); }
+});
+
+test('a dash popup that is loading or offers only unavailable templates still holds Enter', async () => {
+    let finish;
+    const blocked = { ...tezReply, id: 'qr-2', title: 'Рег длинный', supported: false, unsupportedReason: 'Длинный' };
+    const h = fixture(() => new Promise((resolve) => { finish = resolve; }));
+    try {
+        h.render({ softSlash: true });
+        h.slash('рег'); h.render();
+        assert.equal(h.key('Enter').handled, true, 'the list is not here yet');
+        finish({ data: { items: [blocked] } }); await tick();
+        assert.ok(dialog(h.render()));
+        assert.equal(h.key('Enter').handled, true);
+        assert.equal(h.choices.length, 0);
+    } finally { h.restore(); }
+});
+
+test('Escape closes a dash popup until the dash leaves the start of the message', async () => {
+    const h = fixture(() => Promise.resolve({ data: { items: [tezReply] } }));
+    try {
+        h.render({ softSlash: true });
+        h.slash('рег'); await tick();
+        assert.ok(dialog(h.render()));
+        assert.equal(h.key('Escape').handled, true);
+        assert.equal(dialog(h.render()), null);
+        assert.equal(dialog(h.slash('рег ч')), null, 'typing on does not bring it back');
+        assert.equal(h.key('Enter').handled, false, 'Enter sends the message');
+        h.slash(null); h.slash('рег'); await tick();
+        assert.ok(dialog(h.render()), 'a new dash opens it again');
+        h.outside();
+        assert.equal(dialog(h.render()), null);
+        assert.ok(dialog(h.slash('рег ч')), 'a click elsewhere is not a refusal: typing reopens');
+        h.key('Escape');
+        assert.equal(dialog(h.render()), null);
+        assert.ok(dialog(await h.open()), 'the button opens it after Escape too');
+        const typed = h.slash('нет такого');
+        assert.ok(dialog(typed) === null && h.key('Enter').handled === false, 'and typing keeps searching');
+    } finally { h.restore(); }
+});
+
+test('Tez templates are listed under their sections, each section named once, and found by section', async () => {
+    const items = [
+        { ...plain, id: 'own', source: 'icore', group: 'Шаблоны iCORE', title: 'Свой ответ', text: 'Свой текст' },
+        { ...tezReply, id: 'qr-1', title: 'Рег через Tez Driver', text: 'Скачайте приложение' },
+        { ...tezReply, id: 'qr-2' },
+        { ...waba, id: '777', source: 'chatapp', group: 'Шаблоны WhatsApp', title: 'privetstvie', text: 'Здравствуйте' },
+    ];
+    const h = fixture(() => Promise.resolve({ data: { items } }));
+    try {
+        const tree = await h.open();
+        assert.deepEqual(sections(tree), ['Шаблоны iCORE', 'Регистрация', 'Шаблоны WhatsApp']);
+        const found = h.slash('регистр');
+        assert.deepEqual(sections(found), ['Регистрация']);
+        assert.ok(templateOption(found, items[1]) && templateOption(found, items[2]));
+        assert.equal(templateOption(found, items[0]), null);
+        assert.equal(templateOption(found, items[3]), null);
+    } finally { h.restore(); }
+});
+
+test('templates without a section (Верификаторы) get no section titles', async () => {
+    const h = fixture();
+    try {
+        assert.deepEqual(sections(await h.open()), []);
+    } finally { h.restore(); }
+});
+
+test('closing the emoji picker does not silence a later dash', async () => {
+    const h = fixture(() => Promise.resolve({ data: { items: [tezReply] } }));
+    try {
+        h.render({ softSlash: true });
+        label(h.render(), 'Выбрать эмодзи').props.onClick(); h.render();
+        h.escape(); h.render();
+        h.slash('рег'); await tick();
+        assert.ok(dialog(h.render()), 'the dash opens templates after the emoji picker was closed');
     } finally { h.restore(); }
 });
