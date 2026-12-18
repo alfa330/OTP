@@ -534,13 +534,20 @@ def account_phones(cursor, account_id):
 _CARD_COLUMNS = ('id', 'department_id', 'operator_id', 'operator_name', 'phone', 'direction', 'call_key',
                  'status', 'account_id', 'account_kind', 'city', 'comment', 'parent_id', 'wrapup_sec',
                  'created_at', 'answered_at', 'ended_at', 'completed_at', 'operator_sip', 'record_call_id',
-                 'account_status', 'account_status_text', 'account_deleted_at')
+                 'account_status', 'account_status_text', 'account_deleted_at',
+                 # 18.12.2026: обращение из чата Тез через API партнёра — источник, ключ, номер, чат.
+                 'source', 'partner_key_id', 'external_id', 'source_ref')
 _CARD_SELECT = ', '.join('c.' + column for column in _CARD_COLUMNS)
 
 
 def _card(row):
     item = dict(zip(_CARD_COLUMNS, row))
     item['id'] = int(item['id'])
+    ref = item.get('source_ref')
+    if isinstance(ref, str):
+        ref = json.loads(ref or 'null')
+    item['source_ref'] = ref if isinstance(ref, dict) else None
+    item['source'] = item.get('source') or rules.SOURCE_CARD
     return item
 
 

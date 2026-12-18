@@ -734,7 +734,7 @@ class ClientCardsService:
     def create_partner_request(self, ctx, *, department_id, body, destination_id=None, type_id=None,
                                field_values=None, order_number=None, uploads=None, account=None, phone=None,
                                city=None, topic=None, partner_key_id, external_id=None, source_ref=None,
-                               source=rules.SOURCE_TEZ_CHAT):
+                               source=rules.SOURCE_TEZ_CHAT, card_id=None):
         """Запрос из чата Тез через API партнёра (18.12.2026) — без карточки звонка.
 
         Всё, что у запроса из карточки берётся из звонка, здесь присылает партнёр: аккаунт Тез,
@@ -762,8 +762,10 @@ class ClientCardsService:
                     from . import partner_queries
 
                     account_id = partner_queries.upsert_partner_account(cursor, account, by=ctx['user_id'], now=now)
+                # card_id — обращение из того же чата (PUT /contacts партнёра), если запрос к нему привязан:
+                # в журнале запрос стоит под обращением, как запрос карточки звонка.
                 request_id = queries.create_request(
-                    cursor, department_id=int(department_id), card_id=None, destination=destination, body=text,
+                    cursor, department_id=int(department_id), card_id=card_id, destination=destination, body=text,
                     account_id=account_id, phone=phone, topic_title=topic_title, by=ctx['user_id'],
                     by_name=ctx['name'], now=now, request_type=request_type, fields=snapshot, order_number=order,
                     city=city, accept_due_at=rules.due_at(now, accept_min),

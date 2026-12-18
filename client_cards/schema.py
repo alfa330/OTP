@@ -158,6 +158,10 @@ _STATEMENTS = [
         account_status      VARCHAR(64),
         account_status_text VARCHAR(120),
         account_deleted_at  TIMESTAMP,
+        source         VARCHAR(16) NOT NULL DEFAULT 'card',
+        partner_key_id INTEGER,
+        external_id    VARCHAR(128),
+        source_ref     JSONB,
         created_at     TIMESTAMP NOT NULL,
         answered_at    TIMESTAMP,
         ended_at       TIMESTAMP,
@@ -168,6 +172,13 @@ _STATEMENTS = [
     """
     CREATE UNIQUE INDEX IF NOT EXISTS uq_client_cards_call
         ON client_cards (operator_id, call_key) WHERE call_key IS NOT NULL
+    """,
+    # Обращение из чата Тез через API партнёра (18.12.2026): одно на номер обращения у партнёра —
+    # повтор PUT того же external_id правит его, а не заводит второе.
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_client_cards_external
+        ON client_cards (partner_key_id, external_id)
+     WHERE partner_key_id IS NOT NULL AND external_id IS NOT NULL
     """,
     # Журнал и отчёт отдела за период; история водителя; история номера; «мои незаполненные».
     "CREATE INDEX IF NOT EXISTS idx_client_cards_department ON client_cards (department_id, created_at DESC, id DESC)",
@@ -688,6 +699,12 @@ _ADDED_COLUMNS = [
     ('client_card_requests', 'external_id', 'VARCHAR(128)'),
     ('client_card_requests', 'source_ref', 'JSONB'),
     ('client_card_request_messages', 'via', 'VARCHAR(16)'),
+    # Обращение из чата Тез без звонка (карточка-переписка, direction 'chat'): тот же источник,
+    # ключ, номер у партнёра и чат, что у запроса.
+    ('client_cards', 'source', "VARCHAR(16) NOT NULL DEFAULT 'card'"),
+    ('client_cards', 'partner_key_id', 'INTEGER'),
+    ('client_cards', 'external_id', 'VARCHAR(128)'),
+    ('client_cards', 'source_ref', 'JSONB'),
     # 18.12.2026: исходящее направление отдельно от входящего — у причин своё дерево, у запроса —
     # направление звонка его карточки (списки, «Аналитика» и отчёты по нему).
     ('client_card_categories', 'direction', "VARCHAR(8) NOT NULL DEFAULT 'in'"),

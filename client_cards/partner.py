@@ -56,7 +56,7 @@ from .service import CardError
 log = logging.getLogger(__name__)
 
 SCOPE = partner_scopes.CC_REQUESTS
-API_VERSION = '1.0'
+API_VERSION = '1.1'
 DEPARTMENT_CODE = 'tez'
 CATALOG_FEED = 'cc_requests.catalog'
 
@@ -140,6 +140,12 @@ class PartnerError(Exception):
 
 def partner_status(stage):
     return _PARTNER_STATUS.get(stage, stage)
+
+
+def inbound_index(index):
+    """Справочник причин без дерева исходящих звонков: {id: узел} только входящих."""
+    return {node_id: node for node_id, node in (index or {}).items()
+            if (node.get('direction') or rules.DIRECTION_IN) == rules.DIRECTION_IN}
 
 
 def stage_of(status):
@@ -308,8 +314,11 @@ class PartnerRequests:
         settings = queries.get_settings(cursor, department['id']) or {}
         labels = settings.get('stage_labels') or {}
         hidden = settings.get('stages_hidden') or []
-        tree = queries.categories(cursor, department['id'])
-        index = queries.category_index(cursor, department['id'])
+        # Причины — дерево входящих обращений, то же, что у карточки входящего звонка: в чат клиент
+        # пишет сам. У исходящих звонков своё дерево (18.12.2026) — в справочник чата оно не входит.
+        tree = [node for node in queries.categories(cursor, department['id'])
+                if (node.get('direction') or rules.DIRECTION_IN) == rules.DIRECTION_IN]
+        index = inbound_index(queries.category_index(cursor, department['id']))
         destinations = queries.destinations(cursor, department['id'])
         types = queries.request_types(cursor, [item['id'] for item in destinations])
         default_id = settings.get('default_destination_id')
@@ -402,11 +411,18 @@ class PartnerRequests:
         labels = queries.department_settings_labels(cursor, {item['department_id'] for item in requests})
         versions = pq.request_versions(cursor, ids)
         updated = pq.request_updated_at(cursor, ids)
+        contacts = (pq.card_external_ids(cursor, [item.get('card_id') for item in requests], key_id)
+                    if key_id is not None else {})
         admin_url = self.service.admin_url()
         now = self._now()
-        return [self._document(item, accounts.get(item.get('account_id')), labels.get(item['department_id']),
-                               versions.get(item['id'], 0), updated.get(item['id']), key_id, admin_url, now)
-                for item in requests]
+        documents = []
+        for item in requests:
+            document = self._document(item, accounts.get(item.get('account_id')), labels.get(item['department_id']),
+                                      versions.get(item['id'], 0), updated.get(item['id']), key_id, admin_url, now)
+            # Обращение из чата, к которому привязан запрос (PUT /contacts), — его номер у партнёра.
+            document['contact_external_id'] = contacts.get(item.get('card_id'))
+            documents.append(document)
+        return documents
 
     def _document(self, request, account, labels, version, updated_at, key_id, admin_url, now):
         stage = request.get('stage')
@@ -562,6 +578,10 @@ class PartnerRequests:
         destination_id = _int_or_none(payload.get('destination_id'), 'destination_id')
         type_id = _int_or_none(payload.get('type_id'), 'type_id')
         field_values = _field_values(payload.get('fields'))
+        try:
+            contact_external_id = rules.clean_external_id(payload.get('contact_external_id'))
+        except ValueError as error:
+            raise PartnerError(str(error), 'CC_INVALID', fields={'contact_external_id': str(error)})
         uploads = check_uploads(uploads if uploads is not None else decode_files(payload.get('files')))
 
         with self.db._get_cursor() as cursor:
@@ -571,7 +591,14 @@ class PartnerRequests:
                 if existing:
                     return self._with_thread(cursor, existing, key['id']), True, None
             link, ctx = self._author(cursor, key, author, department['id'])
-            index = queries.category_index(cursor, department['id'])
+            index = inbound_index(queries.category_index(cursor, department['id']))
+            card_id = None
+            if contact_external_id:
+                contact = pq.card_by_external(cursor, key['id'], contact_external_id)
+                if not contact or contact['status'] != rules.STATUS_DONE:
+                    raise PartnerError('Обращения с таким contact_external_id нет — сначала PUT /contacts/{id}',
+                                       'CC_INVALID', fields={'contact_external_id': 'Нет такого обращения'})
+                card_id = contact['id']
             topic = None
             if reason_id is not None:
                 topic = self._topic(index, reason_id, (account or {}).get('kind'))
@@ -604,7 +631,7 @@ class PartnerRequests:
                 ctx, department_id=department['id'], body=payload.get('text'), destination_id=destination_id,
                 type_id=type_id, field_values=field_values, order_number=payload.get('order_number'),
                 uploads=uploads, account=account, phone=phone, city=city, topic=topic, partner_key_id=key['id'],
-                external_id=external_id, source_ref=source_ref)
+                external_id=external_id, source_ref=source_ref, card_id=card_id)
         except CardError as error:
             raise PartnerError.from_card(error)
         except Exception as error:
@@ -763,6 +790,156 @@ class PartnerRequests:
         if data is None:
             raise PartnerError('Telegram не отдал файл — повторите позже', 'CC_STORAGE_UNAVAILABLE', 502)
         return {'data': data, 'mime': message.get('file_mime'), 'name': message.get('file_name')}
+
+    # ─── Обращения из чата без запроса (v1.1) ────────────────────────────────
+    #
+    # Разработчик Тез, 18.12.2026: «все обращения из чата и их причины должны попадать в отчётность iCORE,
+    # не только те, по которым создан запрос». Обращение — карточка-переписка раздела (direction 'chat',
+    # как у WhatsApp «Чатов Тез»), сразу сохранённая: оно в журнале «Обращения» и в отчётах по причинам,
+    # с подписью «Чат Тез». Номер обращения у партнёра — ключ: повтор PUT правит то же обращение (чат
+    # продолжился, причин стало больше), DELETE убирает ошибочное из отчётов.
+
+    def _contact_documents(self, cursor, cards, key_id):
+        accounts = pq.accounts_by_ids(cursor, [card.get('account_id') for card in cards])
+        admin_url = self.service.admin_url()
+        result = []
+        for card in cards:
+            ref = card.get('source_ref') or {}
+            account = accounts.get(card.get('account_id'))
+            requests = pq.card_requests_brief(cursor, card['id'])
+            result.append({
+                'external_id': card.get('external_id'),
+                'id': card['id'],
+                'status': 'saved' if card['status'] == rules.STATUS_DONE else 'deleted',
+                'reasons': [{'id': topic.get('subcategory_id') or topic['category_id'],
+                             'title': rules.topic_path_text(topic.get('path') or [])}
+                            for topic in card.get('topics') or []],
+                'account': ({'kind': account['kind'], 'id': account['tez_id'], 'name': account.get('full_name'),
+                             'url': rules.account_url(account['kind'], account['tez_id'], admin_url)}
+                            if account else None),
+                'phone': rules.format_phone(card.get('phone')) or None,
+                'city': card.get('city'),
+                'comment': card.get('comment') or '',
+                'author': {'operator_id': card.get('operator_id'), 'name': card.get('operator_name'),
+                           'external_user_id': ref.get('author_external_user_id')},
+                'chat': {key: ref[key] for key in ('id', 'message_id', 'title', 'channel', 'url') if ref.get(key)}
+                        or None,
+                'started_at': _iso(card.get('created_at')),
+                'closed_at': _iso(card.get('ended_at')),
+                'requests': [{'id': item['id'], 'status': partner_status(item['stage'])} for item in requests
+                             if item.get('partner_key_id') == key_id],
+            })
+        return result
+
+    def _moment(self, value, field):
+        """Время из тела партнёра (ISO 8601) → наивное время Алматы. None — не прислано."""
+        if value in (None, ''):
+            return None
+        try:
+            parsed = datetime.fromisoformat(str(value).strip().replace('Z', '+00:00'))
+        except ValueError:
+            raise PartnerError('%s — дата и время ISO 8601' % field, 'CC_INVALID', fields={field: 'Не дата и время'})
+        moment = parsed.astimezone(rules.ALMATY).replace(tzinfo=None) if parsed.tzinfo else parsed
+        if moment > self._now() + timedelta(minutes=5):
+            raise PartnerError('%s — в будущем' % field, 'CC_INVALID', fields={field: 'Время в будущем'})
+        return moment
+
+    def put_contact(self, key, external_id, payload):
+        """Создать или обновить обращение из чата. → (документ, создано?)."""
+        if not isinstance(payload, dict):
+            raise PartnerError('Тело запроса — JSON-объект', 'CC_BAD_REQUEST')
+        try:
+            external_id = rules.clean_external_id(external_id)
+        except ValueError as error:
+            raise PartnerError(str(error), 'CC_INVALID', fields={'external_id': str(error)})
+        if not external_id:
+            raise PartnerError('Номер обращения в адресе — /contacts/{external_id}', 'CC_INVALID')
+        author = _author_id(payload)
+        try:
+            account = rules.partner_account(payload.get('account'))
+        except ValueError as error:
+            raise PartnerError(str(error), 'CC_INVALID', fields={'account': str(error)})
+        try:
+            chat = rules.normalize_chat_ref(payload.get('chat'), host_suffixes=self.chat_hosts())
+        except ValueError as error:
+            raise PartnerError(str(error), 'CC_INVALID', fields={'chat': str(error)})
+        phone = rules.phone_key(payload.get('phone')) if payload.get('phone') not in (None, '') else None
+        if payload.get('phone') not in (None, '') and not phone:
+            raise PartnerError('phone — номер телефона', 'CC_INVALID', fields={'phone': 'Не номер'})
+        phone = phone or (account or {}).get('phone')
+        if not phone:
+            raise PartnerError('Нужен номер обратившегося — phone или account.phone: по нему iCORE собирает историю '
+                               'обращений человека', 'CC_INVALID', fields={'phone': 'Обязательно'})
+        raw_reasons = payload.get('reasons')
+        if not isinstance(raw_reasons, list) or not raw_reasons:
+            raise PartnerError('reasons — список причин из справочника (хотя бы одна)', 'CC_INVALID',
+                               fields={'reasons': 'Обязательно'})
+        if len(raw_reasons) > rules.TOPICS_LIMIT:
+            raise PartnerError('Не больше %d причин в одном обращении' % rules.TOPICS_LIMIT, 'CC_INVALID',
+                               fields={'reasons': 'Слишком много причин'})
+        reason_ids = [_int_or_none(item, 'reasons') for item in raw_reasons]
+        city = rules.clean_text(payload.get('city'), 120) or (account or {}).get('city') or None
+        comment = rules.clean_text(payload.get('comment'), rules.COMMENT_LIMIT) or None
+        started_at = self._moment(payload.get('started_at'), 'started_at')
+        closed_at = self._moment(payload.get('closed_at'), 'closed_at')
+        now = self._now()
+        with self.db._get_cursor() as cursor:
+            department = self._department(cursor)
+            link, ctx = self._author(cursor, key, author, department['id'])
+            index = inbound_index(queries.category_index(cursor, department['id']))
+            topics, seen = [], set()
+            for reason_id in reason_ids:
+                try:
+                    topic = self._topic(index, reason_id, (account or {}).get('kind'))
+                except PartnerError as error:
+                    raise PartnerError(error.message, error.code, error.status,
+                                       fields={'reasons': '%s: %s' % (reason_id, error.message)})
+                pair = (topic['category_id'], topic['subcategory_id'])
+                if pair not in seen:
+                    seen.add(pair)
+                    topics.append(pair)
+            account_id = (pq.upsert_partner_account(cursor, account, by=ctx['user_id'], now=now) if account else None)
+            source_ref = dict(chat or {})
+            source_ref['author_external_user_id'] = author
+            if link.get('external_name'):
+                source_ref['author_external_name'] = link['external_name']
+            existing = pq.card_by_external(cursor, key['id'], external_id, for_update=True)
+            fields = {'operator_id': ctx['user_id'], 'operator_name': ctx['name'], 'phone': phone,
+                      'account_id': account_id, 'account_kind': account['kind'] if account else rules.KIND_NONE,
+                      'city': city, 'comment': comment, 'source_ref': source_ref, 'status': rules.STATUS_DONE}
+            if existing:
+                if closed_at is not None:
+                    fields['ended_at'] = closed_at
+                pq.update_partner_card(cursor, existing['id'], fields, now=now)
+                card_id = existing['id']
+            else:
+                card_id = pq.insert_partner_card(
+                    cursor, department_id=department['id'], operator_id=ctx['user_id'], operator_name=ctx['name'],
+                    phone=phone, account_id=account_id, account_kind=fields['account_kind'], city=city,
+                    comment=comment, started_at=started_at or now, ended_at=closed_at, partner_key_id=key['id'],
+                    external_id=external_id, source_ref=source_ref, now=now)
+            queries.set_topics(cursor, card_id, topics)
+            card = pq.card_by_external(cursor, key['id'], external_id)
+            return self._contact_documents(cursor, [card], key['id'])[0], existing is None
+
+    def get_contact(self, key, external_id):
+        with self.db._get_cursor() as cursor:
+            card = pq.card_by_external(cursor, key['id'], str(external_id or '').strip())
+            if not card:
+                raise PartnerError('Обращение не найдено', 'CC_NOT_FOUND', 404)
+            return self._contact_documents(cursor, [card], key['id'])[0]
+
+    def delete_contact(self, key, external_id):
+        """Обращение заведено по ошибке — из журнала и отчётов оно уходит (как «не состоялось»).
+        Запросы, созданные по нему, остаются: у них своя жизнь в отделе."""
+        now = self._now()
+        with self.db._get_cursor() as cursor:
+            card = pq.card_by_external(cursor, key['id'], str(external_id or '').strip(), for_update=True)
+            if not card:
+                raise PartnerError('Обращение не найдено', 'CC_NOT_FOUND', 404)
+            pq.update_partner_card(cursor, card['id'], {'status': rules.STATUS_VOID}, now=now)
+            card = pq.card_by_external(cursor, key['id'], card['external_id'])
+            return self._contact_documents(cursor, [card], key['id'])[0]
 
     # ─── Связь аккаунта Тез с учёткой iCORE ──────────────────────────────────
 

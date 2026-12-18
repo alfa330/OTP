@@ -153,7 +153,13 @@ def public_card(card, now):
         'id': card['id'], 'department_id': card['department_id'],
         'operator_id': card['operator_id'], 'operator_name': card.get('operator_name'),
         'phone': card['phone'], 'phone_text': rules.format_phone(card['phone']),
-        'direction': card['direction'], 'direction_label': rules.DIRECTION_LABELS.get(card['direction']),
+        'direction': card['direction'],
+        # Обращение из внутреннего чата Тез (API партнёра) — «Чат Тез»: журнал и окно обращения
+        # отличают его от переписки WhatsApp «Чатов Тез» и от звонка.
+        'direction_label': (rules.source_label(card.get('source'))
+                            if (card.get('source') or rules.SOURCE_CARD) != rules.SOURCE_CARD
+                            else rules.DIRECTION_LABELS.get(card['direction'])),
+        'source': card.get('source') or rules.SOURCE_CARD,
         'status': card['status'], 'state': state, 'state_label': rules.STATE_LABELS[state],
         'account_id': card.get('account_id'), 'account_kind': card.get('account_kind'),
         # Оператор отметил «Аккаунта нет»: экран показывает это вместо пустого места.

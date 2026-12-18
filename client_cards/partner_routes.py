@@ -320,6 +320,26 @@ def build_cc_partner_blueprint(*, db, partner, client_ip=None, environ=None, per
         result = partner.account_requests(key, kind, tez_id)
         return jsonify(result), 'открытые по %s %d: %d' % (kind, tez_id, len(result['items'])), None
 
+    # ── Обращения из чата без запроса (v1.1) ─────────────────────────────────
+    @bp.route('/contacts/<path:external_id>', methods=['PUT'])
+    @guarded
+    def cc_contact_put(key, external_id):
+        contact, created = partner.put_contact(key, external_id, _json_body())
+        response = jsonify({'contact': contact, 'created': bool(created)})
+        response.status_code = 201 if created else 200
+        return response, '%s обращение %s' % ('новое' if created else 'обновлено', external_id), \
+            {'card_id': contact['id'], 'reasons': len(contact['reasons'])}
+
+    @bp.route('/contacts/<path:external_id>', methods=['GET'])
+    @guarded
+    def cc_contact_get(key, external_id):
+        return jsonify({'contact': partner.get_contact(key, external_id)}), 'обращение %s' % external_id, None
+
+    @bp.route('/contacts/<path:external_id>', methods=['DELETE'])
+    @guarded
+    def cc_contact_delete(key, external_id):
+        return jsonify({'contact': partner.delete_contact(key, external_id)}), 'обращение удалено: %s' % external_id, None
+
     # ── Подписка на события ─────────────────────────────────────────────────
     def _subscription_public(item, stats=None):
         if not item:

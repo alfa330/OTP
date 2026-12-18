@@ -678,6 +678,105 @@ def test_foreign_requests_are_invisible_to_the_key(world):
     assert error.value.code == 'CC_AUTHOR_NOT_LINKED'
 
 
+# ─── Обращения из чата без запроса (v1.1) ────────────────────────────────────
+
+def _contact(w, **extra):
+    body = {'author': {'external_user_id': 'tez-u-1'}, 'reasons': [w.unfreeze, w.other],
+            'account': {'kind': 'driver', 'id': 70001, 'name': 'Сериков Ерлан', 'phone': '+7 701 555 12 34',
+                        'city': 'Алматы'},
+            'comment': 'Спросил про баланс', 'chat': {'id': '991', 'title': 'Чат с водителем'},
+            'started_at': '2026-12-18T09:50:00+05:00', 'closed_at': '2026-12-18T09:58:00+05:00'}
+    body.update(extra)
+    return body
+
+
+def test_chat_contact_goes_to_the_journal_and_the_report(world):
+    w = world
+    _linked(w)
+    contact, created = w.partner.put_contact(w.key, 'contact-991', _contact(w))
+    assert created is True and contact['status'] == 'saved'
+    assert [item['id'] for item in contact['reasons']] == [w.unfreeze, w.other]
+    assert contact['reasons'][0]['title'] == 'Запрос → L2 (ООЗ) → Финансовые запросы → Разморозка баланса'
+    assert contact['author'] == {'operator_id': ANNA, 'name': 'Анна Оператор', 'external_user_id': 'tez-u-1'}
+    assert contact['phone'] == '+7 701 555-12-34' and contact['city'] == 'Алматы'
+    assert (contact['started_at'], contact['closed_at']) == ('2026-12-18T09:50:00+05:00', '2026-12-18T09:58:00+05:00')
+    with w.db._get_cursor() as cursor:
+        rows, _more = queries.journal(cursor, TEZ, now=w.clock())
+        report = queries.report(cursor, TEZ, date_from=datetime(2026, 12, 18), date_to=datetime(2026, 12, 19))
+    assert [row['id'] for row in rows] == [contact['id']]
+    card = card_routes.public_card(rows[0], w.clock())
+    # В журнале и окне обращения — «Чат Тез», не звонок и не WhatsApp «Чатов Тез».
+    assert card['direction'] == rules.DIRECTION_CHAT and card['direction_label'] == 'Чат Тез'
+    assert card['source'] == rules.SOURCE_TEZ_CHAT and card['comment'] == 'Спросил про баланс'
+    assert report['totals']['chats'] == 1 and report['totals']['done'] == 1 and report['totals']['drivers'] == 1
+    counted = {item['id']: item for item in _flat(report['categories'])}
+    assert counted[w.unfreeze]['count'] == 1 and counted[w.other]['count'] == 1
+
+
+def _flat(nodes):
+    for node in nodes or ():
+        yield node
+        yield from _flat(node.get('children'))
+
+
+def test_contact_put_again_updates_and_delete_hides_it(world):
+    w = world
+    _linked(w)
+    _linked(w, 'tez-u-2', BORIS_MAIL)
+    first, _created = w.partner.put_contact(w.key, 'contact-991', _contact(w, reasons=[w.unfreeze]))
+    w.clock.tick(minutes=3)
+    # Чат продолжился, его взял другой оператор — то же обращение, причины и автор новые.
+    again, created = w.partner.put_contact(w.key, 'contact-991', _contact(
+        w, author={'external_user_id': 'tez-u-2'}, reasons=[w.other], comment='Перевёл в L2'))
+    assert created is False and again['id'] == first['id']
+    assert [item['id'] for item in again['reasons']] == [w.other]
+    assert again['author']['operator_id'] == BORIS and again['comment'] == 'Перевёл в L2'
+    # Запрос по этому обращению — под ним, как запрос карточки звонка.
+    request, _dup, _err = w.partner.create_request(w.key, _payload(w, contact_external_id='contact-991'))
+    assert request['contact_external_id'] == 'contact-991'
+    assert w.partner.get_contact(w.key, 'contact-991')['requests'] == [{'id': request['id'], 'status': 'new'}]
+    with w.db._get_cursor() as cursor:
+        assert queries.get_request(cursor, request['id'])['card_id'] == first['id']
+    deleted = w.partner.delete_contact(w.key, 'contact-991')
+    assert deleted['status'] == 'deleted'
+    with w.db._get_cursor() as cursor:
+        rows, _more = queries.journal(cursor, TEZ, now=w.clock())
+    assert rows == []
+    # Запрос по удалённому обращению не заводится; сам прежний запрос живёт.
+    with pytest.raises(PartnerError) as error:
+        w.partner.create_request(w.key, _payload(w, external_id='chat-msg-9', contact_external_id='contact-991'))
+    assert error.value.fields == {'contact_external_id': 'Нет такого обращения'}
+    # Повторный PUT возвращает обращение в отчёты.
+    revived, created = w.partner.put_contact(w.key, 'contact-991', _contact(w))
+    assert created is False and revived['status'] == 'saved'
+
+
+def test_contact_rules(world):
+    w = world
+    _linked(w)
+    with w.db._get_cursor() as cursor:
+        outgoing = queries.create_category(cursor, TEZ, title='Обзвон', parent_id=None, by=HEAD, now=w.clock(),
+                                           direction=rules.DIRECTION_OUT)
+    for body, field in ((_contact(w, reasons=[]), 'reasons'), (_contact(w, reasons=[w.finance]), 'reasons'),
+                        (_contact(w, reasons=[outgoing]), 'reasons'), (_contact(w, reasons=[w.client_root]), 'reasons'),
+                        (_contact(w, account={'kind': 'none'}, phone=None), 'phone'),
+                        (_contact(w, started_at='2099-01-01T00:00:00+05:00'), 'started_at'),
+                        (_contact(w, reasons=[w.unfreeze] * 6), 'reasons')):
+        with pytest.raises(PartnerError) as error:
+            w.partner.put_contact(w.key, 'contact-x', body)
+        assert error.value.code == 'CC_INVALID' and field in (error.value.fields or {}), (field, error.value.fields)
+    # Причины исходящих звонков в справочник чата не входят.
+    catalog = w.partner.catalog()
+    assert outgoing not in {node['id'] for node in _flat(catalog['reasons'])}
+    # Без аккаунта — любая ветка причин, номер обязателен.
+    contact, _created = w.partner.put_contact(w.key, 'contact-y', _contact(
+        w, account={'kind': 'none'}, phone='+7 702 555 00 11', reasons=[w.client_root]))
+    assert contact['account'] is None and contact['phone'] == '+7 702 555-00-11'
+    with pytest.raises(PartnerError) as error:
+        w.partner.get_contact(w.key, 'contact-missing')
+    assert error.value.code == 'CC_NOT_FOUND'
+
+
 # ─── Справочник ──────────────────────────────────────────────────────────────
 
 def test_catalog_describes_the_form_and_changes_version(world):

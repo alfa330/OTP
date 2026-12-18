@@ -8,8 +8,10 @@
 Время — наивное время Алматы, как во всём разделе (rules.now_almaty).
 """
 
+import json
+
 from . import rules
-from .queries import _REQUEST_SELECT, _request
+from .queries import _CARD_SELECT, _REQUEST_SELECT, _attach_topics, _card, _request
 
 _INACTIVE = "('fired', 'dismissal')"
 
@@ -336,6 +338,74 @@ def account_open_requests(cursor, department_id, account_id, *, key_id=None, lim
          ORDER BY r.id DESC
          LIMIT %s""", (int(department_id), int(account_id), int(limit)))
     return [_request(row) for row in cursor.fetchall()]
+
+
+# ─── Обращения из чата Тез (карточки-переписки) ──────────────────────────────
+
+def card_by_external(cursor, key_id, external_id, *, for_update=False):
+    """Обращение по номеру у партнёра — карточка с причинами, или None."""
+    cursor.execute("SELECT " + _CARD_SELECT + """
+          FROM client_cards c
+         WHERE c.partner_key_id = %s AND c.external_id = %s""" + (" FOR UPDATE" if for_update else ""),
+                   (int(key_id), external_id))
+    row = cursor.fetchone()
+    return _attach_topics(cursor, [_card(row)])[0] if row else None
+
+
+def insert_partner_card(cursor, *, department_id, operator_id, operator_name, phone, account_id, account_kind,
+                        city, comment, started_at, ended_at, partner_key_id, external_id, source_ref, now):
+    """Обращение из чата Тез — карточка-переписка, сразу сохранённая: в журнал и отчёт она идёт как
+    обращение по переписке (direction 'chat'), звонковых отметок и постобработки у неё нет."""
+    cursor.execute("""
+        INSERT INTO client_cards (department_id, operator_id, operator_name, phone, direction, status,
+                                  account_id, account_kind, city, comment, wrapup_sec, source, partner_key_id,
+                                  external_id, source_ref, created_at, answered_at, ended_at, completed_at,
+                                  updated_at)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 0, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        RETURNING id
+    """, (int(department_id), int(operator_id), operator_name, phone, rules.DIRECTION_CHAT, rules.STATUS_DONE,
+          account_id, account_kind, city, comment, rules.SOURCE_TEZ_CHAT, int(partner_key_id), external_id,
+          json.dumps(source_ref, ensure_ascii=False) if source_ref else None, started_at, started_at, ended_at,
+          now, now))
+    return int(cursor.fetchone()[0])
+
+
+_PARTNER_CARD_WRITABLE = ('operator_id', 'operator_name', 'phone', 'status', 'account_id', 'account_kind', 'city',
+                          'comment', 'ended_at', 'source_ref')
+
+
+def update_partner_card(cursor, card_id, fields, *, now):
+    sets, params = [], []
+    for key in _PARTNER_CARD_WRITABLE:
+        if key in fields:
+            value = fields[key]
+            if key == 'source_ref':
+                value = json.dumps(value, ensure_ascii=False) if value else None
+            sets.append('%s = %%s' % key)
+            params.append(value)
+    sets.append('updated_at = %s')
+    params.extend([now, int(card_id)])
+    cursor.execute("UPDATE client_cards SET " + ', '.join(sets) + " WHERE id = %s", params)
+
+
+def card_external_ids(cursor, card_ids, key_id):
+    """{id карточки: номер обращения у партнёра} — только обращений этого ключа."""
+    ids = sorted({int(x) for x in card_ids or () if x})
+    if not ids:
+        return {}
+    cursor.execute("""
+        SELECT id, external_id FROM client_cards
+         WHERE id = ANY(%s) AND partner_key_id = %s AND external_id IS NOT NULL
+    """, (ids, int(key_id)))
+    return {int(row[0]): row[1] for row in cursor.fetchall()}
+
+
+def card_requests_brief(cursor, card_id):
+    """Запросы, привязанные к обращению: [{id, stage, partner_key_id}] по порядку."""
+    cursor.execute("""
+        SELECT id, stage, partner_key_id FROM client_card_requests WHERE card_id = %s ORDER BY id
+    """, (int(card_id),))
+    return [{'id': int(row[0]), 'stage': row[1], 'partner_key_id': row[2]} for row in cursor.fetchall()]
 
 
 # ─── Что из переписки уже ушло партнёру ──────────────────────────────────────

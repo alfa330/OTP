@@ -92,6 +92,7 @@ SCOPES = (
            'POST /api/cc-requests/links/{id}/confirm', 'GET|DELETE /api/cc-requests/links/{external_user_id}',
            'POST|GET /api/cc-requests/requests', 'GET /api/cc-requests/requests/{id}',
            'POST /api/cc-requests/requests/{id}/messages', 'POST /api/cc-requests/requests/{id}/reopen',
+           'PUT|GET|DELETE /api/cc-requests/contacts/{external_id}',
            'GET /api/cc-requests/accounts/{kind}/{id}/requests', 'GET|PUT|DELETE /api/cc-requests/webhook'),
           'X-Api-Key'),
 )
