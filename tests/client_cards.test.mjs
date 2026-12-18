@@ -610,6 +610,27 @@ test('статус и фильтры — параметрами сервера; 
     ['created', 'Сначала новые'], ['oldest', 'Сначала старые'], ['updated', 'Недавние изменения']]);
 });
 
+test('источник запроса (18.12.2026): фильтр «Звонок / Чат Тез» и строка источника у запроса из чата', async () => {
+  const rules = await import('../src/components/client_cards/cardRules.js');
+  assert.deepEqual(rules.SOURCE_FILTERS.map((item) => item.value), ['', 'card', 'tez_chat']);
+  assert.deepEqual(rules.requestListParams({ filters: { source: 'tez_chat' } }), { source: 'tez_chat' });
+  assert.equal(rules.activeFilterCount({ source: 'card' }), 1);
+  // Фильтр под «Ещё фильтры» — число на кнопке, чтобы скрытый выбор не забылся.
+  assert.equal(rules.moreFilterCount({ source: 'tez_chat', kind: 'driver' }), 2);
+  assert.equal(rules.isChatRequest({ source: 'tez_chat' }), true);
+  assert.equal(rules.isChatRequest({ source: 'card' }), false);
+  assert.equal(rules.isChatRequest(null), false);
+  // Запрос из звонка — обычный случай, его источник не подписываем.
+  assert.equal(rules.sourceLine({ source: 'card', source_label: 'Звонок' }), null);
+  assert.deepEqual(rules.sourceLine({
+    source: 'tez_chat', source_label: 'Чат Тез',
+    source_chat: { title: 'Чат с водителем', url: 'https://tez-admin.tezapp.org/#/chats/9', author: 'Анна (Тез)' },
+  }), { label: 'Чат Тез', title: 'Чат с водителем', url: 'https://tez-admin.tezapp.org/#/chats/9', author: 'Анна (Тез)' });
+  // Ссылка не https — не ссылка.
+  assert.equal(rules.sourceLine({ source: 'tez_chat', source_chat: { url: 'javascript:alert(1)' } }).url, '');
+  assert.deepEqual(rules.sourceLine({ source: 'tez_chat' }), { label: 'Чат Тез', title: '', url: '', author: '' });
+});
+
 test('«Показать ещё»: по свежести — со временем последней строки, по номеру — только номер; без повторов', () => {
   const row = { id: 12, last_message_at: '2026-12-07T10:00:00+05:00' };
   assert.deepEqual(pageCursor(row, 'updated'), { before_at: row.last_message_at, before_id: 12 });

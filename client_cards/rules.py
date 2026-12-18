@@ -1025,6 +1025,219 @@ def normalize_sound_name(raw):
     return name
 
 
+# ─── Источник запроса и внешний вход для чата Тез (18.12.2026) ───────────────
+#
+# Владелец, 18.12.2026: разработчик Тез отправляет запросы из их внутреннего чата в iCORE —
+# «а в самих запросах указывать, что источник». Запрос из карточки звонка — 'card'; из чата
+# Тез через API партнёра (client_cards/partner.py) — 'tez_chat'. Источник виден в списке,
+# в окне запроса, в сообщении группе отдела и в выгрузке; по нему фильтруется список.
+SOURCE_CARD = 'card'
+SOURCE_TEZ_CHAT = 'tez_chat'
+SOURCES = (SOURCE_CARD, SOURCE_TEZ_CHAT)
+SOURCE_LABELS = {SOURCE_CARD: 'Звонок', SOURCE_TEZ_CHAT: 'Чат Тез'}
+# Строка переписки, написанная через API партнёра (client_card_request_messages.via): её
+# партнёру вебхуком не возвращаем — он сам её прислал.
+VIA_PARTNER = 'partner'
+
+
+def source_label(source):
+    return SOURCE_LABELS.get(source or SOURCE_CARD, SOURCE_LABELS[SOURCE_CARD])
+
+
+# Идентификаторы партнёра (номер его сообщения, его пользователь): печатные знаки ASCII без
+# пробелов — они уходят в адреса ручек и в журнал, кириллица и пробелы там только мешают.
+EXTERNAL_ID_LIMIT = 128
+_EXTERNAL_ID = re.compile(r'^[A-Za-z0-9._:@#/+=-]{1,128}$')
+
+
+def clean_external_id(value):
+    """Идентификатор партнёра или None (не прислан). ValueError — прислан, но не годится."""
+    if value is None:
+        return None
+    text = str(value).strip() if not isinstance(value, bool) else ''
+    if text == '':
+        return None
+    if not _EXTERNAL_ID.match(text):
+        raise ValueError('Идентификатор — до %d знаков: латиница, цифры и . _ : @ # / + = -'
+                         % EXTERNAL_ID_LIMIT)
+    return text
+
+
+# Почта — ключ связи учётки iCORE с аккаунтом Тез (владелец: «связи операторских наших
+# аккаунтов с их аккаунтами безопасно через email»). Сравнивается без регистра и пробелов.
+EMAIL_LIMIT = 254
+_EMAIL = re.compile(r'^[^@\s]+@[^@\s]+\.[^@\s]{2,}$')
+
+
+def normalize_email(value):
+    """Почта для сравнения: строчными, без пробелов по краям. ValueError — не почта."""
+    text = str(value or '').strip().lower()
+    if not text or len(text) > EMAIL_LIMIT or not _EMAIL.match(text):
+        raise ValueError('Нужна почта вида name@example.com')
+    return text
+
+
+def mask_email(email):
+    """Почта для чужих глаз: «an***@gmail.com» — понятно, куда ушёл код, но адрес целиком не виден."""
+    local, _sep, domain = str(email or '').partition('@')
+    if not domain:
+        return ''
+    shown = local[:2] if len(local) > 3 else local[:1]
+    return '%s***@%s' % (shown, domain)
+
+
+# Связь аккаунта Тез с учёткой iCORE (client_card_partner_links). Тез просит связь, iCORE шлёт
+# код на почту сотрудника (и показывает его самому сотруднику в разделе), сотрудник вводит код
+# в Тез — так связь появляется, только когда один человек держит и почту, и аккаунт Тез.
+LINK_PENDING = 'pending'      # код отправлен, ждём ввода
+LINK_ACTIVE = 'active'        # связь действует
+LINK_REVOKED = 'revoked'      # снята (Тез, сам сотрудник или руководитель)
+LINK_DECLINED = 'declined'    # сотрудник в iCORE ответил «Это не я»
+LINK_CANCELLED = 'cancelled'  # вместо неё попросили новую (новый код) — старый код не действует
+LINK_EXPIRED = 'expired'      # код не ввели вовремя или ошиблись слишком много раз
+LINK_STATUSES = (LINK_PENDING, LINK_ACTIVE, LINK_REVOKED, LINK_DECLINED, LINK_CANCELLED, LINK_EXPIRED)
+LINK_CODE_DIGITS = 6
+LINK_CODE_TTL_MIN = 15
+LINK_CODE_ATTEMPTS = 5
+# Сколько раз за час можно попросить код для одного аккаунта Тез и на одну почту: больше —
+# это уже перебор или сбой у партнёра, а каждый раз — письмо сотруднику.
+LINK_STARTS_PER_HOUR = 5
+
+
+def generate_link_code():
+    """Код из шести цифр: набирается с телефона, перебор упирается в LINK_CODE_ATTEMPTS."""
+    import secrets
+    return '%0*d' % (LINK_CODE_DIGITS, secrets.randbelow(10 ** LINK_CODE_DIGITS))
+
+
+def link_code_hash(link_id, code):
+    """Хеш кода в базе: сам код хранится только в письме и у сотрудника в разделе.
+
+    Соль — номер связи: одинаковый код у двух связей даёт разные хеши."""
+    import hashlib
+    digits = re.sub(r'\D', '', str(code or ''))
+    return hashlib.sha256(('%s:%s' % (int(link_id), digits)).encode('ascii')).hexdigest()
+
+
+def link_state(link, now):
+    """Состояние связи сейчас: ожидающая с прошедшим сроком кода — уже истёкшая."""
+    status = (link or {}).get('status')
+    if status == LINK_PENDING:
+        expires = link.get('code_expires_at')
+        if not expires or now > expires or int(link.get('attempts') or 0) >= LINK_CODE_ATTEMPTS:
+            return LINK_EXPIRED
+    return status
+
+
+def format_link_code(code):
+    """Код для письма и экрана: «123 456» — так его легче переписать."""
+    text = str(code or '')
+    return '%s %s' % (text[:3], text[3:]) if len(text) == LINK_CODE_DIGITS else text
+
+
+# Контекст из чата Тез: какой чат, какое сообщение, где открыть. Адрес — только https и только
+# хосты Тез: его увидят сотрудники iCORE, ссылка на чужой сайт была бы готовой приманкой.
+CHAT_HOST_SUFFIXES = ('tezapp.org',)
+CHAT_TEXT_LIMIT = 160
+CHAT_URL_LIMIT = 500
+
+
+def chat_host_suffixes(raw=None):
+    """Домены чата Тез из настройки (CC_REQUESTS_CHAT_HOSTS, через запятую); пусто — tezapp.org."""
+    hosts = tuple(item.strip().lower().strip('.') for item in str(raw or '').split(',') if item.strip())
+    return hosts or CHAT_HOST_SUFFIXES
+
+
+def _host_allowed(host, suffixes):
+    host = str(host or '').lower().rstrip('.')
+    return any(host == suffix or host.endswith('.' + suffix) for suffix in suffixes)
+
+
+def normalize_chat_ref(raw, *, host_suffixes=CHAT_HOST_SUFFIXES):
+    """Чат Тез, из которого пришёл запрос: {id, message_id, title, channel, url} — только
+    присланное. None — ничего не прислано. ValueError — прислано, но не годится."""
+    if raw in (None, '', {}):
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError('chat — объект: id, message_id, title, channel, url')
+    result = {}
+    for key in ('id', 'message_id'):
+        value = clean_external_id(raw.get(key))
+        if value:
+            result[key] = value
+    for key in ('title', 'channel'):
+        value = clean_text(raw.get(key), CHAT_TEXT_LIMIT)
+        if value:
+            result[key] = value
+    url = str(raw.get('url') or '').strip()
+    if url:
+        parts = urlsplit(url)
+        if (len(url) > CHAT_URL_LIMIT or parts.scheme != 'https' or parts.username or parts.password
+                or not _host_allowed(parts.hostname, host_suffixes)):
+            raise ValueError('chat.url — адрес https:// на домене %s' % ', '.join(host_suffixes))
+        result['url'] = url
+    return result or None
+
+
+def chat_link(source_ref, *, host_suffixes=CHAT_HOST_SUFFIXES):
+    """Ссылка на чат Тез для экрана — только та, что прошла проверку при записи (и проходит сейчас)."""
+    url = str((source_ref or {}).get('url') or '')
+    if not url:
+        return None
+    parts = urlsplit(url)
+    if parts.scheme != 'https' or not _host_allowed(parts.hostname, host_suffixes):
+        return None
+    return url
+
+
+# Аккаунт из запроса партнёра: Тез зовёт клиента «пассажиром» (их админка — /passengers).
+PARTNER_ACCOUNT_KINDS = {'driver': KIND_DRIVER, 'client': KIND_CLIENT, 'passenger': KIND_CLIENT}
+TEZ_ID_MAX = 10 ** 12
+
+
+def partner_account(raw):
+    """Аккаунт Тез из запроса партнёра → {kind, tez_id, full_name, phone, city} или None —
+    запрос без аккаунта. ValueError — прислан, но не годится."""
+    if raw in (None, '', {}):
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError('account — объект: kind и id')
+    kind_raw = str(raw.get('kind') or '').strip().lower()
+    if kind_raw == KIND_NONE:
+        return None
+    kind = PARTNER_ACCOUNT_KINDS.get(kind_raw)
+    if kind is None:
+        raise ValueError('account.kind — driver, client (passenger) или none')
+    try:
+        tez_id = int(str(raw.get('id')).strip())
+    except (TypeError, ValueError):
+        raise ValueError('account.id — номер аккаунта в Тез')
+    if not 0 < tez_id < TEZ_ID_MAX:
+        raise ValueError('account.id — номер аккаунта в Тез')
+    phone = phone_key(raw.get('phone')) if raw.get('phone') else None
+    return {'kind': kind, 'tez_id': tez_id, 'full_name': clean_text(raw.get('name'), 255) or None,
+            'phone': phone, 'city': clean_text(raw.get('city'), 120) or None}
+
+
+def request_route(index, destinations, types, node_id):
+    """Отдел и тип запроса по причине — то же правило, что у окна запроса в карточке
+    (cardRules.requestRoute): от причины вверх по дереву, первая привязанная ветка решает;
+    на одной ветке тип сильнее отдела. destinations — активные отделы по порядку, types —
+    их активные типы. (destination, type) или (None, None)."""
+    node, seen = node_id, set()
+    while node is not None and node not in seen:
+        seen.add(node)
+        for destination in destinations or ():
+            for item in types or ():
+                if item['destination_id'] == destination['id'] and node in (item.get('category_ids') or ()):
+                    return destination, item
+        for destination in destinations or ():
+            if node in (destination.get('category_ids') or ()):
+                return destination, None
+        node = (index.get(node) or {}).get('parent_id')
+    return None, None
+
+
 # ─── Настройки отдела ────────────────────────────────────────────────────────
 
 WRAPUP_DEFAULT_SEC = 60

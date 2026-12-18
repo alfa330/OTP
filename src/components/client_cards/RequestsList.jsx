@@ -34,7 +34,8 @@
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-    AlarmClock, ChevronDown, Download, Inbox, Loader2, RefreshCw, Search, SlidersHorizontal, Timer, UserCheck, X,
+    AlarmClock, ChevronDown, Download, Inbox, Loader2, MessagesSquare, RefreshCw, Search, SlidersHorizontal, Timer,
+    UserCheck, X,
 } from 'lucide-react';
 
 import CustomSelect from '../ui/CustomSelect';
@@ -44,9 +45,9 @@ import { periodPresets } from './JournalTab';
 import { Thread } from './RequestsPanel';
 import {
     CLOSED_STAGES, DESTINATION_NONE, EMPTY_REQUEST_FILTERS, KIND_FILTERS, REQUEST_SORTS, REQUEST_SORT_CREATED,
-    REQUEST_SORT_UPDATED, STAGE_OPEN, STAGE_TONES, activeFilterCount, almatyToday, appendRows, applyRequest,
-    assigneeOptions, dueInfo, errorText, fmtWhen, isFreshFor, listDestinationFilter, mergeRows, moreFilterCount, pageCursor,
-    reasonFilterOptions,
+    REQUEST_SORT_UPDATED, SOURCE_FILTERS, STAGE_OPEN, STAGE_TONES, activeFilterCount, almatyToday, appendRows,
+    applyRequest, assigneeOptions, dueInfo, errorText, fmtWhen, isChatRequest, isFreshFor, listDestinationFilter,
+    mergeRows, moreFilterCount, pageCursor, reasonFilterOptions,
     requestListParams, requestPerson, requestTimers, shiftCounts, shortTopic, stageFilters, timerLine,
 } from './cardRules';
 import { saveBlobResponse } from './download';
@@ -159,6 +160,15 @@ export const StageCell = ({ request, canMove, onOpenMenu, compact = false, onTak
     );
 };
 
+/* Запрос из чата Тез (18.12.2026) — значок у номера: источник виден, но строку не удлиняет
+   (запрос из звонка — обычный случай, его не помечаем). Словом — в подсказке и окне запроса. */
+const ChatMark = ({ request }) => (isChatRequest(request) ? (
+    <span title="Из чата Тез" aria-label="Из чата Тез" role="img" data-request-source="tez_chat"
+          className="inline-flex shrink-0 text-slate-400">
+        <MessagesSquare size={13} aria-hidden="true" />
+    </span>
+) : null);
+
 export const RequestRow = ({ request, userId, staff, canMove, onOpen, onOpenMenu, onTake = null, taking = false, now = null }) => {
     // «Есть новое»: автору — ответ или статус, получателю — его уведомление (сервер: fresh).
     const fresh = isFreshFor(request, userId);
@@ -181,6 +191,7 @@ export const RequestRow = ({ request, userId, staff, canMove, onOpen, onOpenMenu
                 <div className="flex items-center gap-2">
                     {fresh && <span className="h-2 w-2 shrink-0 rounded-full bg-blue-600" aria-label="Есть новое" />}
                     <span className="shrink-0 text-[13.5px] font-semibold tabular-nums text-slate-900">№{request.id}</span>
+                    <ChatMark request={request} />
                     <span className="min-w-0 flex-1 truncate text-[12px] tabular-nums text-slate-500">{fmtWhen(request.created_at)}</span>
                     <StageCell request={request} canMove={movable} onOpenMenu={onOpenMenu} compact />
                 </div>
@@ -196,7 +207,9 @@ export const RequestRow = ({ request, userId, staff, canMove, onOpen, onOpenMenu
                 <div className="flex min-w-0 items-start gap-1.5">
                     {fresh && <span className="mt-[7px] h-2 w-2 shrink-0 rounded-full bg-blue-600" aria-label="Есть новое" />}
                     <div className="min-w-0">
-                        <div className="text-[13.5px] font-semibold tabular-nums text-slate-900">№{request.id}</div>
+                        <div className="flex items-center gap-1 text-[13.5px] font-semibold tabular-nums text-slate-900">
+                            №{request.id} <ChatMark request={request} />
+                        </div>
                         <div className="truncate text-[12px] tabular-nums text-slate-500">{fmtWhen(request.created_at)}</div>
                     </div>
                 </div>
@@ -230,7 +243,7 @@ const NO_IDS = [];
 export default function RequestsList({
     api, toast, departmentId = null, canMove = false, staff: staffView = null, userId = null, stages = [], categories = [],
     destinations: allDestinations = NO_IDS, seesAll = true, myQueueIds = NO_IDS, limits = null, focusRequestId = null,
-    onFocusHandled = null, onUnread = null, onOpenCard = null, canExport = false,
+    onFocusHandled = null, onUnread = null, onOpenCard = null, canExport = false, sourceFilter = false,
 }) {
     // Таймеры строк тикают раз в полминуты — без перечитывания списка.
     const [nowMs, setNowMs] = useState(() => Date.now());
@@ -593,6 +606,12 @@ export default function RequestsList({
                     )}
                     <CustomSelect variant="ios" value={filters.kind} onChange={setFilter('kind')}
                                   options={KIND_FILTERS} className="min-w-0 sm:w-40" ariaLabel="Кто обращался" />
+                    {/* Источник (18.12.2026): из звонка или из чата Тез. Только у сервера, который его
+                        понимает: старый молча пропустил бы фильтр и показал бы все запросы под ним. */}
+                    {sourceFilter && (
+                        <CustomSelect variant="ios" value={filters.source} onChange={setFilter('source')}
+                                      options={SOURCE_FILTERS} className="min-w-0 sm:w-40" ariaLabel="Источник" />
+                    )}
                 </div>
             )}
 

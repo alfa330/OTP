@@ -31,6 +31,7 @@ import NotifyPanel from './NotifyPanel';
 import ReportTab from './ReportTab';
 import RequestsList from './RequestsList';
 import SettingsTab from './SettingsTab';
+import { TezLinkBanner } from './TezLinks';
 import { createCardsApi } from './cardsApi';
 import { errorText } from './cardRules';
 import { Spinner } from './ui';
@@ -186,7 +187,10 @@ export default function ClientCardsView({ apiBaseUrl, withAccessTokenHeader, sho
                 </div>
             </div>
 
-            {notifyOpen && <NotifyPanel api={api} toast={toast} />}
+            {/* Тез просит связать аккаунт его чата с учётной записью (18.12.2026) — пока просьба ждёт ответа. */}
+            {boot.tez_links && <TezLinkBanner api={api} toast={toast} />}
+
+            {notifyOpen && <NotifyPanel api={api} toast={toast} tezLinks={Boolean(boot.tez_links)} />}
 
             {!notifyOpen && active === 'requests' && (
                 <RequestsList key={departmentId} api={api} toast={toast} departmentId={departmentId}
@@ -195,6 +199,7 @@ export default function ClientCardsView({ apiBaseUrl, withAccessTokenHeader, sho
                               categories={boot.categories || []} destinations={boot.destinations || []}
                               seesAll={boot.sees_all_requests ?? true} myQueueIds={boot.my_queue_ids || []}
                               canExport={Boolean(boot.can_export)}
+                              sourceFilter={Object.prototype.hasOwnProperty.call(boot, 'tez_links')}
                               focusRequestId={focus} onFocusHandled={clearFocus} onOpenCard={setCardId}
                               onUnread={(count) => setBoot((prev) => (prev && prev.unread_requests !== count
                                   ? { ...prev, unread_requests: count } : prev))} />

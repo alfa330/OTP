@@ -1123,7 +1123,9 @@ _REQUEST_COLUMNS = ('id', 'department_id', 'card_id', 'destination_id', 'destina
                     'assigned_at', 'accepted_at', 'accept_due_at', 'resolve_due_at', 'paused_at', 'resolution',
                     'reopen_count', 'accept_overdue_at', 'resolve_overdue_at',
                     # 17.12.2026: своя причина запроса (запрос на каждую причину карточки).
-                    'topic_category_id', 'topic_subcategory_id')
+                    'topic_category_id', 'topic_subcategory_id',
+                    # 18.12.2026: источник (звонок или чат Тез), ключ партнёра, его номер и чат.
+                    'source', 'source_ref', 'external_id', 'partner_key_id')
 # Участники (присоединившиеся) — подзапросом: по ним решаются права (access.is_participant).
 _REQUEST_SELECT = (', '.join('r.' + column for column in _REQUEST_COLUMNS)
                    + ", ARRAY(SELECT p.user_id FROM client_card_request_participants p"
@@ -1140,17 +1142,25 @@ def _request(row):
         fields = json.loads(fields or '[]')
     item['fields'] = fields if isinstance(fields, list) else []
     item['reopen_count'] = int(item.get('reopen_count') or 0)
+    ref = item.get('source_ref')
+    if isinstance(ref, str):
+        ref = json.loads(ref or 'null')
+    item['source_ref'] = ref if isinstance(ref, dict) else None
+    item['source'] = item.get('source') or rules.SOURCE_CARD
     return item
 
 
 def create_request(cursor, *, department_id, card_id, destination, body, account_id, phone, topic_title,
                    by, by_name, now, request_type=None, fields=None, order_number=None, city=None,
-                   accept_due_at=None, resolve_due_at=None, topic=None):
+                   accept_due_at=None, resolve_due_at=None, topic=None, source=rules.SOURCE_CARD,
+                   partner_key_id=None, external_id=None, source_ref=None):
     """Новый запрос — в первую колонку доски. destination None — только на доске: в
     Telegram ему уходить некуда (доставка 'none'); с отделом без Telegram-группы — тоже.
 
     request_type, fields, order_number, city и сроки — IC-370: тип запроса и снимок его
     полей, номер заказа, город обратившегося, когда запрос должны принять и решить.
+    source, partner_key_id, external_id, source_ref — откуда запрос (18.12.2026): из карточки
+    звонка или из чата Тез через API партнёра, его номер у партнёра и сам чат.
     """
     destination = destination or {}
     request_type = request_type or {}
@@ -1161,15 +1171,18 @@ def create_request(cursor, *, department_id, card_id, destination, body, account
                                           tg_chat_id, tg_chat_title, delivery_status, stage,
                                           type_id, type_title, fields, order_number, city,
                                           accept_due_at, resolve_due_at, topic_category_id, topic_subcategory_id,
+                                          source, partner_key_id, external_id, source_ref,
                                           last_message_at, created_at, updated_at)
         VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                %s, %s)
+                %s, %s, %s, %s, %s, %s)
         RETURNING id
     """, (int(department_id), card_id, destination.get('id'), destination.get('title'), body, account_id, phone,
           topic_title, by, by_name, destination.get('chat_id'), destination.get('chat_title'), delivery,
           rules.STAGE_NEW, request_type.get('id'), request_type.get('title'),
           json.dumps(fields or [], ensure_ascii=False), order_number, city, accept_due_at, resolve_due_at,
-          (topic or {}).get('category_id'), (topic or {}).get('subcategory_id'), now, now, now))
+          (topic or {}).get('category_id'), (topic or {}).get('subcategory_id'),
+          source or rules.SOURCE_CARD, partner_key_id, external_id,
+          json.dumps(source_ref, ensure_ascii=False) if source_ref else None, now, now, now))
     return int(cursor.fetchone()[0])
 
 
@@ -1287,7 +1300,8 @@ def _requests_where(department_ids, *, author_id=None, search=None, filters=None
         type_id              тип запроса;
         assignee             id ответственного или rules.ASSIGNEE_NONE — ещё не приняли;
         city                 город обратившегося;
-        overdue              True — только просроченные сейчас.
+        overdue              True — только просроченные сейчас;
+        source               rules.SOURCE_CARD | rules.SOURCE_TEZ_CHAT — откуда запрос.
     """
     params = {}
     where = [_visibility(params, department_ids=department_ids, queue_ids=queue_ids, viewer_id=viewer_id)]
@@ -1319,11 +1333,18 @@ def _requests_where(department_ids, *, author_id=None, search=None, filters=None
         where.append("r.destination_id = %(destination)s")
     if filters.get('category_nodes') is not None:
         # Причина — у карточки звонка, из которой создан запрос: любая из её причин, как в
-        # журнале обращений (в самом запросе — снимок первой причины строкой).
+        # журнале обращений (в самом запросе — снимок первой причины строкой). У запроса без
+        # карточки (из чата Тез, 18.12.2026) — его собственная причина.
         params['nodes'] = [int(x) for x in filters['category_nodes']]
-        where.append("""EXISTS (SELECT 1 FROM client_card_topics rt
-                                 WHERE rt.card_id = r.card_id
-                                   AND COALESCE(rt.subcategory_id, rt.category_id) = ANY(%(nodes)s))""")
+        where.append("""(EXISTS (SELECT 1 FROM client_card_topics rt
+                                  WHERE rt.card_id = r.card_id
+                                    AND COALESCE(rt.subcategory_id, rt.category_id) = ANY(%(nodes)s))
+                         OR (r.card_id IS NULL
+                             AND COALESCE(r.topic_subcategory_id, r.topic_category_id) = ANY(%(nodes)s)))""")
+    if filters.get('source') in rules.SOURCES:
+        # Источник (18.12.2026): «Звонок» — из карточки, «Чат Тез» — через API партнёра.
+        params['source'] = filters['source']
+        where.append("r.source = %(source)s")
     if filters.get('type_id'):
         params['type_id'] = int(filters['type_id'])
         where.append("r.type_id = %(type_id)s")
@@ -1511,7 +1532,7 @@ def client_open_requests(cursor, department_id, *, account_id=None, phone=None, 
 
 _MESSAGE_COLUMNS = ('id', 'request_id', 'direction', 'body', 'author_user_id', 'author_name', 'tg_chat_id',
                     'tg_message_id', 'tg_from_id', 'tg_username', 'reply_to_tg_message_id', 'file_ref',
-                    'file_name', 'file_mime', 'file_size', 'file_kind', 'created_at', 'note')
+                    'file_name', 'file_mime', 'file_size', 'file_kind', 'created_at', 'note', 'via')
 
 # Нить длиннее не читают с экрана; переписка по одному запросу — десятки строк, не тысячи.
 MESSAGES_LIMIT = 300
@@ -1544,24 +1565,25 @@ def get_message(cursor, request_id, message_id):
 
 def add_message(cursor, *, request_id, direction, now, body=None, author_user_id=None, author_name=None,
                 tg_chat_id=None, tg_message_id=None, tg_from_id=None, tg_username=None,
-                reply_to_tg_message_id=None, file=None, note=None):
+                reply_to_tg_message_id=None, file=None, note=None, via=None):
     """Строка переписки. None — такое сообщение Telegram уже записано (повтор апдейта).
 
     note — пояснение к служебной строке (IC-370): итог или причина отмены у строки стадии,
-    кому назначен и куда передан — у строки события.
+    кому назначен и куда передан — у строки события. via — rules.VIA_PARTNER: строку прислал
+    партнёр через API (чат Тез), вебхуком ему она не возвращается.
     """
     file = file or {}
     cursor.execute("""
         INSERT INTO client_card_request_messages (
             request_id, direction, body, author_user_id, author_name, tg_chat_id, tg_message_id,
             tg_from_id, tg_username, reply_to_tg_message_id, file_ref, file_name, file_mime, file_size,
-            file_kind, created_at, note)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            file_kind, created_at, note, via)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         ON CONFLICT (tg_chat_id, tg_message_id) WHERE tg_message_id IS NOT NULL DO NOTHING
         RETURNING id
     """, (int(request_id), direction, body, author_user_id, author_name, tg_chat_id, tg_message_id,
           tg_from_id, tg_username, reply_to_tg_message_id, file.get('ref'), file.get('name'),
-          file.get('mime'), file.get('size'), file.get('kind'), now, note))
+          file.get('mime'), file.get('size'), file.get('kind'), now, note, via))
     row = cursor.fetchone()
     return int(row[0]) if row else None
 

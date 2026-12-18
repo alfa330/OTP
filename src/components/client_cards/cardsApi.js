@@ -93,6 +93,12 @@ export const createCardsApi = (apiBaseUrl, getHeaders = null) => {
         saveSound: (sound) => axios.put(url('/notify'), { sound }, config()),
         analytics: (params) => axios.get(url('/analytics'), config({ params })),
         requestFileJson: (id, messageId) => axios.get(url(`/requests/${id}/files/${messageId}`), config({ responseType: 'blob' })),
+        // Связь аккаунтов Тез с учётками (18.12.2026): свои связи и просьбы Тез, связи отдела руководителю.
+        partnerLinks: (departmentId) => axios.get(url('/partner/links'),
+            config({ params: departmentId ? { department_id: departmentId } : {} })),
+        confirmPartnerLink: (id) => axios.post(url(`/partner/links/${id}/confirm`), {}, config()),
+        declinePartnerLink: (id) => axios.post(url(`/partner/links/${id}/decline`), {}, config()),
+        revokePartnerLink: (id) => axios.post(url(`/partner/links/${id}/revoke`), {}, config()),
     };
 };
 

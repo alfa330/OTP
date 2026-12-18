@@ -594,7 +594,7 @@ export const ASSIGNEE_ME = 'me';
 export const ASSIGNEE_NONE = 'none';
 export const EMPTY_REQUEST_FILTERS = Object.freeze({
     from: '', to: '', authorId: '', categoryId: '', kind: '', destinationId: '',
-    typeId: '', assignee: '', city: '', overdue: false,
+    typeId: '', assignee: '', city: '', overdue: false, source: '',
 });
 export const KIND_FILTERS = [
     { value: '', label: 'Все аккаунты' },
@@ -602,6 +602,29 @@ export const KIND_FILTERS = [
     { value: 'client', label: 'Клиенты' },
     { value: 'none', label: 'Без аккаунта' },
 ];
+
+/* Источник запроса (18.12.2026, client_cards/rules.py: SOURCES): из карточки звонка или из чата
+   Тез через API партнёра. Владелец: «в самих запросах указывать, что источник». */
+export const SOURCE_CARD = 'card';
+export const SOURCE_TEZ_CHAT = 'tez_chat';
+export const SOURCE_FILTERS = [
+    { value: '', label: 'Все источники' },
+    { value: SOURCE_CARD, label: 'Звонок' },
+    { value: SOURCE_TEZ_CHAT, label: 'Чат Тез' },
+];
+
+/** Запрос пришёл из чата Тез — у строки списка значок, у окна запроса строка «Чат Тез». */
+export const isChatRequest = (request) => request?.source === SOURCE_TEZ_CHAT;
+
+/** Откуда запрос — для окна: {label, title, url} у запроса из чата, null у запроса из звонка
+ *  (звонок — обычный случай, его не подписываем: лишняя строка — шум). Ссылка на чат — только
+ *  https (сервер и так пропускает лишь домены Тез). */
+export const sourceLine = (request) => {
+    if (!isChatRequest(request)) return null;
+    const chat = request.source_chat || {};
+    const url = /^https:\/\//i.test(String(chat.url || '')) ? chat.url : '';
+    return { label: request.source_label || 'Чат Тез', title: chat.title || '', url, author: chat.author || '' };
+};
 
 /** Параметры запроса списка: только заданное, пустое серверу не уходит. */
 export const requestListParams = ({ departmentId = null, stage = STAGE_ALL, search = '', sort = '', filters = null } = {}) => {
@@ -620,6 +643,7 @@ export const requestListParams = ({ departmentId = null, stage = STAGE_ALL, sear
     if (picked.assignee) params.assignee = picked.assignee;
     if (picked.city) params.city = picked.city;
     if (picked.overdue) params.overdue = 1;
+    if (picked.source) params.source = picked.source;
     return params;
 };
 
@@ -627,14 +651,15 @@ export const requestListParams = ({ departmentId = null, stage = STAGE_ALL, sear
 export const activeFilterCount = (filters) => {
     const picked = { ...EMPTY_REQUEST_FILTERS, ...(filters || {}) };
     return [picked.from || picked.to, picked.authorId, picked.categoryId, picked.kind, picked.destinationId,
-        picked.typeId, picked.assignee, picked.city, picked.overdue].filter(Boolean).length;
+        picked.typeId, picked.assignee, picked.city, picked.overdue, picked.source].filter(Boolean).length;
 };
 
 /** Сколько выбрано из фильтров под «Ещё фильтры» — число на самой кнопке, чтобы скрытый
  *  фильтр не забылся (на виду — период, отдел, исполнитель и «Просроченные»). */
 export const moreFilterCount = (filters) => {
     const picked = { ...EMPTY_REQUEST_FILTERS, ...(filters || {}) };
-    return [picked.authorId, picked.categoryId, picked.kind, picked.typeId, picked.city].filter(Boolean).length;
+    return [picked.authorId, picked.categoryId, picked.kind, picked.typeId, picked.city, picked.source]
+        .filter(Boolean).length;
 };
 
 /** «Показать ещё»: порция после последней строки. При порядке по свежести переписки серверу

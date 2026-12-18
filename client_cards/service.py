@@ -53,7 +53,7 @@ def _spawn_thread(work):
 class ClientCardsService:
 
     def __init__(self, *, cursor_factory, tez=None, gcs=None, now=rules.now_almaty, spawn=_spawn_thread,
-                 migrate_chat=None, record_sources=None):
+                 migrate_chat=None, record_sources=None, on_request_change=None):
         self._cursor = cursor_factory
         self._tez = tez or TezAccounts()
         # Откуда брать записи разговоров: {код отдела: источник} (records.py).
@@ -63,6 +63,24 @@ class ClientCardsService:
         self._spawn = spawn
         # db.migrate_telegram_chat_id: группа стала супергруппой — перенести всё, что портал о ней помнит.
         self._migrate_chat = migrate_chat
+        # Запрос изменился и изменение уже записано (18.12.2026): внешний вход для чата Тез
+        # отправляет партнёру событие вебхуком (partner.PartnerRequests.emit_request).
+        self._on_request_change = on_request_change
+
+    def set_request_change_hook(self, hook):
+        """Кого звать после записи изменения запроса: callable(request_id) или None."""
+        self._on_request_change = hook
+
+    def _changed(self, request_id):
+        """Изменение запроса записано — сказать подписчику. Его сбой действию не мешает: событие
+        доберёт сторож (partner.PartnerRequests.sweep)."""
+        hook = self._on_request_change
+        if hook is None or not request_id:
+            return
+        try:
+            hook(int(request_id))
+        except Exception:  # noqa: BLE001 — событие партнёру не должно стоить действия
+            log.exception('client_cards: событие по запросу %s не отправлено — доберёт сторож', request_id)
 
     # ─── Контекст ────────────────────────────────────────────────────────────
 
@@ -684,6 +702,59 @@ class ClientCardsService:
         error = self.deliver_request(request_id)[1] if destination and destination.get('chat_id') else None
         return self.request_detail(ctx, request_id), error
 
+    def create_partner_request(self, ctx, *, department_id, body, destination_id=None, type_id=None,
+                               field_values=None, order_number=None, uploads=None, account=None, phone=None,
+                               city=None, topic=None, partner_key_id, external_id=None, source_ref=None,
+                               source=rules.SOURCE_TEZ_CHAT):
+        """Запрос из чата Тез через API партнёра (18.12.2026) — без карточки звонка.
+
+        Всё, что у запроса из карточки берётся из звонка, здесь присылает партнёр: аккаунт Тез,
+        номер, город и причину (topic — {category_id, subcategory_id, path}, проверена partner.py).
+        Форма проверяется той же _request_form, что у карточки: отдел, тип, обязательные поля,
+        номер заказа и файлы. Автор — сотрудник iCORE, с которым связан аккаунт Тез (ctx). Дальше
+        запрос живёт как любой другой: очередь отдела, уведомления, Telegram-группа, сроки.
+        Строки переписки, которые пишет сам партнёр, помечены via — ему они не возвращаются.
+        Возвращает (id запроса, ошибка доставки в группу).
+        """
+        uploads = self._check_uploads(uploads)
+        text = rules.clean_text(body, rules.REQUEST_BODY_LIMIT)
+        with self._cursor() as cursor:
+            destination, request_type, snapshot, order = self._request_form(
+                cursor, {'department_id': int(department_id)}, destination_id=destination_id, type_id=type_id,
+                field_values=field_values, order_number=order_number, body=body, uploads=uploads)
+        stored = self._store_uploads(uploads)
+        now = self._now()
+        topic_title = (rules.topic_path_text(topic['path']) or None) if topic else None
+        accept_min, resolve_min = rules.effective_sla(destination, request_type)
+        try:
+            with self._cursor() as cursor:
+                account_id = None
+                if account:
+                    from . import partner_queries
+
+                    account_id = partner_queries.upsert_partner_account(cursor, account, by=ctx['user_id'], now=now)
+                request_id = queries.create_request(
+                    cursor, department_id=int(department_id), card_id=None, destination=destination, body=text,
+                    account_id=account_id, phone=phone, topic_title=topic_title, by=ctx['user_id'],
+                    by_name=ctx['name'], now=now, request_type=request_type, fields=snapshot, order_number=order,
+                    city=city, accept_due_at=rules.due_at(now, accept_min),
+                    resolve_due_at=rules.due_at(now, resolve_min), topic=topic, source=source,
+                    partner_key_id=partner_key_id, external_id=external_id, source_ref=source_ref)
+                queries.add_message(cursor, request_id=request_id, direction='out', now=now, body=text,
+                                    author_user_id=ctx['user_id'], author_name=ctx['name'], via=rules.VIA_PARTNER)
+                for item in stored:
+                    queries.add_message(cursor, request_id=request_id, direction='out', now=now,
+                                        author_user_id=ctx['user_id'], author_name=ctx['name'], file=item,
+                                        via=rules.VIA_PARTNER)
+                people = (queries.queue_people(cursor, destination['id']) if destination
+                          else self._board_people(cursor, int(department_id)))
+                queries.add_notices(cursor, request_id, people, rules.NOTICE_NEW, now=now, exclude=ctx['user_id'])
+        except Exception:
+            files.drop(self._gcs, [item['ref'] for item in stored])
+            raise
+        error = self.deliver_request(request_id)[1] if destination and destination.get('chat_id') else None
+        return request_id, error
+
     @staticmethod
     def _card_topic(card, wanted):
         """Причина карточки, о которой запрос: wanted {category_id, subcategory_id} — одна из причин
@@ -768,12 +839,17 @@ class ClientCardsService:
 
             mentions = [{'username': name} for name in
                         wiki_offices.split_telegram_usernames((destination or {}).get('mention_usernames'))]
+            # Запрос не из звонка (из чата Тез) — так и сказано в группе: отдел видит, откуда он.
+            source = request.get('source') or rules.SOURCE_CARD
+            chat_title = ((request.get('source_ref') or {}).get('title') or '') if source != rules.SOURCE_CARD else ''
             text = telegram.build_request_message(
                 request_id=request_id, destination_title=request['destination_title'], body=request['body'],
                 account=account, phone=request['phone'], topic_title=request['topic_title'],
                 author_name=request['created_by_name'], mentions=mentions, admin_url=self._tez.admin_url(),
                 type_title=request.get('type_title'), fields=request.get('fields'),
-                order_number=request.get('order_number'))
+                order_number=request.get('order_number'),
+                source_label=(' · '.join(part for part in (rules.source_label(source), chat_title) if part)
+                              if source != rules.SOURCE_CARD else None))
             result, error, chat_id = self._send_following(
                 chat_id, lambda target: transport.send_message(target, text))
             now = self._now()
@@ -950,6 +1026,7 @@ class ClientCardsService:
             self._event(cursor, ctx, request_id, rules.EVENT_TOPIC_CORRECTED, now=now,
                         note='«%s» → «%s»' % (old_title or 'без причины', new_title))
             self._notify_participants(cursor, request, now=now, exclude=ctx['user_id'])
+        self._changed(request_id)
         return self.request_detail(ctx, request_id)
 
     def _request_scope(self, ctx, department_id=None):
@@ -1030,8 +1107,9 @@ class ClientCardsService:
             return [request['assignee_id']]
         return queries.queue_people(cursor, request.get('destination_id'))
 
-    def reply(self, ctx, request_id, *, body, uploads=None, reply_to=None):
-        """Пишут в открытую нить запроса.
+    def reply(self, ctx, request_id, *, body, uploads=None, reply_to=None, via=None):
+        """Пишут в открытую нить запроса. via — rules.VIA_PARTNER: пишет сотрудник из чата Тез
+        через API партнёра (строка помечается, партнёру она не возвращается).
 
         Запрос с Telegram-группой: текст и файлы уходят в группу реплаем. reply_to — строка
         переписки, на которую отвечают; номер сообщения в группе берётся из базы и только в
@@ -1060,7 +1138,9 @@ class ClientCardsService:
             if reply_to and (board_only or not (target and target['tg_message_id'])):
                 raise CardError('Сообщение, на которое отвечаете, не найдено', 'REQUEST_BAD_REPLY', 404)
         if board_only:
-            return self._reply_on_board(ctx, request, text, uploads), None
+            detail = self._reply_on_board(ctx, request, text, uploads, via=via)
+            self._changed(request_id)
+            return detail, None
         stored = self._store_uploads(uploads)
         chat_id = request['tg_chat_id']
         anchor = (target or {}).get('tg_message_id') or request['tg_message_id']
@@ -1077,7 +1157,7 @@ class ClientCardsService:
                 queries.add_message(cursor, request_id=request_id, direction='out', now=now, body=text,
                                     author_user_id=ctx['user_id'], author_name=ctx['name'],
                                     tg_chat_id=chat_id, tg_message_id=result.get('message_id'),
-                                    reply_to_tg_message_id=anchor)
+                                    reply_to_tg_message_id=anchor, via=via)
                 if handler and request['created_by'] != ctx['user_id']:
                     # Получатель ответил из портала — для автора это ответ, как из самой группы.
                     queries.touch_inbound(cursor, request_id, now=now)
@@ -1095,12 +1175,13 @@ class ClientCardsService:
                 for item in stored:
                     message_id = queries.add_message(
                         cursor, request_id=request_id, direction='out', now=now,
-                        author_user_id=ctx['user_id'], author_name=ctx['name'], file=item)
+                        author_user_id=ctx['user_id'], author_name=ctx['name'], file=item, via=via)
                     rows.append({'id': message_id, 'file_ref': item['ref'], 'file_name': item['name'],
                                  'file_mime': item['mime'], 'file_kind': item['kind'], 'tg_message_id': None,
                                  'direction': 'out'})
                 queries.touch_outbound(cursor, request_id, now=now)
             error = self._send_files(request_id, chat_id, anchor, rows)
+        self._changed(request_id)
         return self.request_detail(ctx, request_id), error
 
     @staticmethod
@@ -1109,7 +1190,7 @@ class ClientCardsService:
         в очереди «Новый», и будить весь отдел каждым сообщением автора было бы шумом."""
         return [request['assignee_id']] if request.get('assignee_id') else []
 
-    def _reply_on_board(self, ctx, request, text, uploads):
+    def _reply_on_board(self, ctx, request, text, uploads, via=None):
         """Сообщение в переписку запроса без группы: остаётся в портале.
 
         Пишет тот, кто ведёт запрос (ответственный, руководитель отдела-получателя, ведущий
@@ -1127,10 +1208,11 @@ class ClientCardsService:
             with self._cursor() as cursor:
                 if text:
                     queries.add_message(cursor, request_id=request_id, direction=direction, now=now, body=text,
-                                        author_user_id=ctx['user_id'], author_name=ctx['name'])
+                                        author_user_id=ctx['user_id'], author_name=ctx['name'], via=via)
                 for item in stored:
                     queries.add_message(cursor, request_id=request_id, direction=direction, now=now,
-                                        author_user_id=ctx['user_id'], author_name=ctx['name'], file=item)
+                                        author_user_id=ctx['user_id'], author_name=ctx['name'], file=item,
+                                        via=via)
                 if handler:
                     queries.touch_inbound(cursor, request_id, now=now)
                     queries.queue_author_answer_copy(cursor, request_id, now=now, exclude=ctx['user_id'])
@@ -1144,11 +1226,11 @@ class ClientCardsService:
             raise
         return self.request_detail(ctx, request_id)
 
-    def _event(self, cursor, ctx, request_id, event, *, now, note=None):
+    def _event(self, cursor, ctx, request_id, event, *, now, note=None, via=None):
         """Строка истории запроса (п. 9 ТЗ): кто и что сделал, с подробностью."""
         queries.add_message(cursor, request_id=request_id, direction=rules.MESSAGE_EVENT, now=now, body=event,
                             author_user_id=ctx['user_id'], author_name=ctx['name'],
-                            note=rules.clean_text(note, rules.NOTE_LIMIT) or None)
+                            note=rules.clean_text(note, rules.NOTE_LIMIT) or None, via=via)
 
     def take_request(self, ctx, request_id):
         """«Принять в работу» (п. 4 ТЗ): человек становится ответственным за запрос.
@@ -1170,6 +1252,7 @@ class ClientCardsService:
             self._event(cursor, ctx, request_id, rules.EVENT_TAKEN, now=now)
             queries.clear_notices(cursor, request_id, rules.NOTICE_NEW, now=now)
             self._notify_participants(cursor, request, now=now, exclude=ctx['user_id'])
+        self._changed(request_id)
         return self.request_detail(ctx, request_id)
 
     def assign_request(self, ctx, request_id, user_id):
@@ -1206,6 +1289,7 @@ class ClientCardsService:
             queries.add_notices(cursor, request_id, [user_id], rules.NOTICE_ASSIGNED, now=now,
                                 exclude=ctx['user_id'])
             self._notify_participants(cursor, request, now=now, exclude=ctx['user_id'])
+        self._changed(request_id)
         return self.request_detail(ctx, request_id)
 
     def transfer_request(self, ctx, request_id, destination_id, note=None):
@@ -1253,6 +1337,7 @@ class ClientCardsService:
                                 now=now, exclude=ctx['user_id'])
             self._notify_participants(cursor, request, now=now, exclude=ctx['user_id'])
         error = self.deliver_request(request_id)[1] if target.get('chat_id') else None
+        self._changed(request_id)
         try:
             return self.request_detail(ctx, request_id), error
         except CardError as failure:
@@ -1314,6 +1399,8 @@ class ClientCardsService:
                     queries.clear_notices(cursor, request_id, rules.NOTICE_NEW, now=now)
                 self._notify_participants(cursor, request, now=now, exclude=ctx['user_id'])
                 changed = True
+        if changed:
+            self._changed(request_id)
         if (changed and stage in rules.REQUEST_STAGES_CLOSED and request['tg_chat_id']
                 and request['tg_message_id']):
             notice = telegram.build_stage_notice(request_id=request_id, stage=stage, actor_name=ctx['name'],
@@ -1371,11 +1458,12 @@ class ClientCardsService:
                           accepted_at=request.get('accepted_at') or now)
         return fields
 
-    def reopen_request(self, ctx, request_id, note=None):
+    def reopen_request(self, ctx, request_id, note=None, via=None):
         """«Вернуть в работу» — автору, если вопрос остался нерешённым (п. 5 ТЗ).
 
         С ответственным запрос встаёт «В работу» к нему же, без — «Новым» в очередь отдела.
-        Почему вернули — строкой истории; ответственному (или отделу) — уведомление.
+        Почему вернули — строкой истории; ответственному (или отделу) — уведомление. via —
+        rules.VIA_PARTNER: вернули из чата Тез через API партнёра.
         """
         now = self._now()
         with self._cursor() as cursor:
@@ -1387,12 +1475,13 @@ class ClientCardsService:
             stage = rules.STAGE_IN_WORK if request['assignee_id'] else rules.STAGE_NEW
             fields = self._stage_fields(ctx, request, stage, None, self._request_sla(cursor, request), now)
             queries.update_request(cursor, request_id, fields, now=now)
-            self._event(cursor, ctx, request_id, rules.EVENT_REOPENED, now=now, note=note)
+            self._event(cursor, ctx, request_id, rules.EVENT_REOPENED, now=now, note=note, via=via)
             kind = rules.NOTICE_REPLY if request['assignee_id'] else rules.NOTICE_NEW
             targets = [request['assignee_id']] if request['assignee_id'] else \
                 queries.queue_people(cursor, request['destination_id'])
             queries.add_notices(cursor, request_id, targets, kind, now=now, exclude=ctx['user_id'])
             self._notify_participants(cursor, request, now=now, exclude=ctx['user_id'])
+        self._changed(request_id)
         return self.request_detail(ctx, request_id)
 
     def retry_delivery(self, ctx, request_id):
@@ -1472,6 +1561,8 @@ class ClientCardsService:
                 request = queries.get_request(cursor, request_id)
                 if request:
                     self._notify_participants(cursor, request, now=now, exclude=None)
+        if added is not None:
+            self._changed(request_id)
         return {'request_id': request_id}
 
     # ─── Уведомления и просрочка (IC-370, п. 6–7) ────────────────────────────

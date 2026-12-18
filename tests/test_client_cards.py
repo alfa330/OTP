@@ -1143,10 +1143,14 @@ def test_only_tez_is_seeded_and_disabled():
     assert re.search(r'enabled\s+BOOLEAN NOT NULL DEFAULT FALSE', settings)
     tables = [statement for statement in schema._STATEMENTS if schema._is_table(statement)]
     # 10 таблиц #335, 4 — IC-370: люди отделов-получателей, типы запросов, уведомления, их
-    # копии в Telegram; 2 — 17.12.2026: участники запроса и исправления категорий.
-    assert len(tables) == 16
+    # копии в Telegram; 2 — 17.12.2026: участники запроса и исправления категорий; 3 — 18.12.2026,
+    # запросы из чата Тез: связи аккаунтов Тез с учётками, отправленные партнёру события, номера
+    # его сообщений.
+    assert len(tables) == 19
     assert any('client_card_request_participants' in statement for statement in tables)
     assert any('client_card_category_corrections' in statement for statement in tables)
+    for name in ('client_card_partner_links', 'client_card_partner_emitted', 'client_card_partner_posts'):
+        assert any(name in statement for statement in tables), name
     # Причину с обращениями нельзя удалить — только скрыть.
     topics = next(statement for statement in tables if 'client_card_topics' in statement)
     assert topics.count('ON DELETE RESTRICT') == 2

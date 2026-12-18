@@ -19,6 +19,7 @@ HIRING_LEADS = 'hiring_leads'
 BINOTEL_CALLS = 'binotel_calls'
 SITE_LEADS = 'site_leads'
 OP_PHONE_STATUSES = 'op_phone_statuses'
+CC_REQUESTS = 'cc_requests'
 
 SCOPES = (
     Scope(KNOWLEDGE, 'Ручка знаний',
@@ -81,6 +82,17 @@ SCOPES = (
           'текущие статусы всех — списком. Фазы звонка не передаются. Для Syntony.',
           ('GET /api/phone-statuses', 'GET /api/phone-statuses/ping',
            'GET|PUT|DELETE /api/phone-statuses/webhook'),
+          'X-Api-Key'),
+    Scope(CC_REQUESTS, 'Запросы КЦ из чата Тез',
+          'Внутренний чат Тез создаёт запросы в «Запросы КЦ» отдела Тез КЦ: справочник отделов, типов, '
+          'полей и причин; запрос от имени сотрудника iCORE, с которым связан аккаунт Тез (связь — '
+          'кодом на почту сотрудника); переписка и возврат в работу; события вебхуком — принят, статус, '
+          'ответ отдела, решён или отменён. Источник запроса в iCORE — «Чат Тез».',
+          ('GET /api/cc-requests/ping', 'GET /api/cc-requests/catalog', 'POST|GET /api/cc-requests/links',
+           'POST /api/cc-requests/links/{id}/confirm', 'GET|DELETE /api/cc-requests/links/{external_user_id}',
+           'POST|GET /api/cc-requests/requests', 'GET /api/cc-requests/requests/{id}',
+           'POST /api/cc-requests/requests/{id}/messages', 'POST /api/cc-requests/requests/{id}/reopen',
+           'GET /api/cc-requests/accounts/{kind}/{id}/requests', 'GET|PUT|DELETE /api/cc-requests/webhook'),
           'X-Api-Key'),
 )
 BY_CODE = {scope.code: scope for scope in SCOPES}

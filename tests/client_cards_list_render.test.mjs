@@ -97,6 +97,20 @@ test('строка запроса у оператора: свой запрос �
   assert.ok(text(html).includes('Передано разработчикам'));
 });
 
+test('строка запроса из чата Тез — значок источника у номера (в двух раскладках), у запроса из звонка его нет', () => {
+  const chat = render(RequestRow, {
+    request: { ...REQUEST, source: 'tez_chat', source_label: 'Чат Тез' },
+    userId: 60, staff: true, canMove: true, onOpen: noop, onOpenMenu: noop,
+  });
+  assert.equal((chat.match(/data-request-source="tez_chat"/g) || []).length, 2);
+  assert.match(chat, /title="Из чата Тез"/);
+  const call = render(RequestRow, {
+    request: { ...REQUEST, source: 'card', source_label: 'Звонок' },
+    userId: 60, staff: true, canMove: true, onOpen: noop, onOpenMenu: noop,
+  });
+  assert.doesNotMatch(call, /data-request-source/);
+});
+
 test('строка без аккаунта и с недоставленным запросом', () => {
   const html = render(RequestRow, {
     request: { ...REQUEST, account: null, delivery_status: 'failed', stage: 'new', stage_label: 'Новое обращение', topic_title: '' },

@@ -17,7 +17,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
     ArrowLeft, ArrowRight, CornerUpLeft, ExternalLink, FileText, Film, IdCard, Image as ImageIcon, Inbox, Link2, Loader2,
-    Paperclip, RotateCcw, Search, Send, Shuffle, Tag, Timer, UserCheck, UserMinus, UserPlus, X,
+    MessagesSquare, Paperclip, RotateCcw, Search, Send, Shuffle, Tag, Timer, UserCheck, UserMinus, UserPlus, X,
 } from 'lucide-react';
 
 import CustomSelect from '../ui/CustomSelect';
@@ -25,7 +25,8 @@ import { IosSegmented, iosBtnGhost, iosBtnPrimary, iosBtnSecondary, iosInput } f
 import { resolveRequestFile } from './cardsApi';
 import {
     CLOSED_STAGES, REQUEST_FILTERS, dueInfo, errorText, fieldValueText, fmtSize, fmtWhen, historyLine, isFreshFor, isMine,
-    quoteOf, reasonLeafOptions, requestLink, requestTimers, requestTitle, senderColor, topicFromValue, uploadsProblem,
+    quoteOf, reasonLeafOptions, requestLink, requestTimers, requestTitle, senderColor, sourceLine, topicFromValue,
+    uploadsProblem,
 } from './cardRules';
 import { EmptyState, GrowingTextarea, PickedFiles, RequestBadge, Spinner } from './ui';
 
@@ -294,6 +295,8 @@ export function Thread({
     const due = dueInfo(request);
     const timers = requestTimers(request, new Date(nowMs));
     const dueTimer = timers.some((item) => item.key === 'due');
+    // Запрос из чата Тез (18.12.2026): строка источника в шапке; запрос из звонка не подписываем.
+    const source = sourceLine(request);
     const stageLabel = (value) => stageList.find((item) => item.value === value)?.label || value;
     const chooseStage = (value) => {
         if (!value || value === request.stage) return;
@@ -437,6 +440,22 @@ export function Thread({
                             {request.phone_text && <span className="tabular-nums">{request.phone_text}</span>}
                             {request.city && <span>{request.city}</span>}
                             {request.order_number && <span className="tabular-nums">Заказ {request.order_number}</span>}
+                            {/* Источник (18.12.2026): запрос из чата Тез — откуда он и ссылка на сам чат. */}
+                            {source && (
+                                <span className="inline-flex min-w-0 items-center gap-1 text-slate-600" data-request-source={request.source}
+                                      title={source.author ? `В Тез: ${source.author}` : undefined}>
+                                    <MessagesSquare size={12} className="shrink-0 text-slate-400" aria-hidden="true" />
+                                    {source.url ? (
+                                        <a href={source.url} target="_blank" rel="noopener noreferrer"
+                                           className="inline-flex min-w-0 items-center gap-1 text-blue-600 hover:underline">
+                                            <span className="truncate">{source.title ? `${source.label} · ${source.title}` : source.label}</span>
+                                            <ExternalLink size={11} className="shrink-0" aria-hidden="true" />
+                                        </a>
+                                    ) : (
+                                        <span className="truncate">{source.title ? `${source.label} · ${source.title}` : source.label}</span>
+                                    )}
+                                </span>
+                            )}
                             <span>{request.created_by_name} · {fmtWhen(request.created_at)}</span>
                         </div>
                         {((phone && request.destination_title) || !detail.can_assign || (due && !dueTimer)) && (
@@ -595,6 +614,7 @@ export function Thread({
                                             <CornerUpLeft size={11} /> Ответить
                                         </button>
                                     )}
+                                    {message.via === 'partner' && <span>из чата Тез</span>}
                                     <span className="tabular-nums">{fmtWhen(message.created_at)}</span>
                                 </div>
                             </div>

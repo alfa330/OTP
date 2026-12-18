@@ -74,14 +74,16 @@ def account_line(account, admin_url=rules.DEFAULT_ADMIN_URL):
 
 def build_request_message(*, request_id, destination_title, body, account=None, phone=None,
                           topic_title=None, author_name=None, mentions=None,
-                          admin_url=rules.DEFAULT_ADMIN_URL, type_title=None, fields=None, order_number=None):
+                          admin_url=rules.DEFAULT_ADMIN_URL, type_title=None, fields=None, order_number=None,
+                          source_label=None):
     """Исходное сообщение запроса в группу отдела (HTML Telegram).
 
     Первой строкой — о чём запрос (причина обращения), второй — номер ссылкой и кому
     он адресован, третьей — тип запроса (IC-370). Дальше человек, по которому спрашивают,
     номер заказа и поля типа, текст оператора. Оператор и теги ответственных — последними
     строками и вне обрезки: у длинного текста обрезался бы хвост, и запрос ушёл бы без
-    уведомления тому, кому адресован.
+    уведомления тому, кому адресован. source_label — откуда запрос, если не из звонка
+    («Чат Тез», 18.12.2026): строкой рядом с типом.
     """
     number = request_number(request_id)
     link = request_link(request_id)
@@ -95,6 +97,8 @@ def build_request_message(*, request_id, destination_title, body, account=None, 
         lines.append('📨 %s · %s' % (title, html.escape(str(destination_title or ''))))
     if type_title:
         lines.append('<b>Тип:</b> %s' % html.escape(_clip(type_title, 160)))
+    if source_label:
+        lines.append('<b>Источник:</b> %s' % html.escape(_clip(source_label, 160)))
 
     person = [line for line in (
         account_line(account, admin_url),

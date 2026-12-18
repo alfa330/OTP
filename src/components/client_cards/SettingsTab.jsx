@@ -22,6 +22,7 @@ import InfoHint from '../common/InfoHint';
 import CustomSelect from '../ui/CustomSelect';
 import { IosBadge, IosSegmented, IosToggle, iosBtnGhost, iosBtnSecondary, iosCard, iosGroupLabel, iosInput } from '../ui/ios';
 import TypeEditor, { SlaInput } from './TypeEditor';
+import { TezLinksSettings } from './TezLinks';
 import { AUDIENCES, audienceLabel, errorText, fmtMinutes, fmtWhen, pickedNames, reasonLinkOptions, reasonsOfAudience } from './cardRules';
 
 const Section = ({ title, hint = '', right = null, children }) => (
@@ -304,6 +305,9 @@ export default function SettingsTab({ api, boot, toast, onBoot, onReload }) {
             </Section>
 
             {reasonsSection}
+
+            {/* ── Связи с аккаунтами внутреннего чата Тез (18.12.2026) ──────────── */}
+            {boot.tez_links && <TezLinksSettings api={api} toast={toast} departmentId={departmentId} />}
             </div>
 
             <div className="min-w-0 space-y-5">

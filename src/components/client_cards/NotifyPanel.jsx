@@ -19,6 +19,7 @@ import InfoHint from '../common/InfoHint';
 import CustomSelect from '../ui/CustomSelect';
 import { botLink } from '../hiring/hiringMeta';
 import { IosToggle, iosBtnSecondary, iosCard, iosGroupLabel } from '../ui/ios';
+import { TezLinksMine } from './TezLinks';
 import { errorText } from './cardRules';
 import { announceSoundChange, playRequestSound } from './requestSounds';
 import { EmptyState, Spinner } from './ui';
@@ -26,7 +27,7 @@ import { EmptyState, Spinner } from './ui';
 const HINT = 'В колоколе портала эти события видны всегда. Здесь — копия в Telegram от бота портала: номер запроса '
     + 'ссылкой, отдел и о чём запрос. Включается каждому своя.';
 
-export default function NotifyPanel({ api, toast }) {
+export default function NotifyPanel({ api, toast, tezLinks = false }) {
     const [state, setState] = useState(null);
     const [failed, setFailed] = useState('');
     const [busy, setBusy] = useState('');
@@ -172,6 +173,8 @@ export default function NotifyPanel({ api, toast }) {
                     </div>
                 </section>
             )}
+            {/* Связь с аккаунтом внутреннего чата Тез (18.12.2026) — только если она есть. */}
+            {tezLinks && <TezLinksMine api={api} toast={toast} />}
         </div>
     );
 }

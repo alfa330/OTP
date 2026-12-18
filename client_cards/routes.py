@@ -36,6 +36,12 @@ Blueprint собирается фабрикой и получает зависи
     POST   /requests/<id>/retry              отправить ещё раз
     GET    /requests/<id>/files/<message>    вложение переписки
 
+Связь аккаунтов Тез с учётками (18.12.2026; внешний вход для чата Тез — partner_routes.py):
+    GET    /partner/links                    свои связи и просьбы Тез; руководителю — связи отдела
+    POST   /partner/links/<id>/confirm       подтвердить просьбу Тез вместо кода из письма
+    POST   /partner/links/<id>/decline       «Это не я»
+    POST   /partner/links/<id>/revoke        снять связь (сам или кто правит настройки отдела)
+
 Раздел портала (руководитель; настройки — и выданным поимённо):
     GET    ''                                экран: права, отделы, настройки, справочники
     PUT    /settings                         настройки отдела
@@ -49,6 +55,7 @@ Blueprint собирается фабрикой и получает зависи
 
 import json
 import logging
+import os
 from datetime import date, datetime, timedelta
 from functools import wraps
 from io import BytesIO
@@ -193,11 +200,28 @@ def _due_view(item, now):
     }
 
 
+def _source_chat(item):
+    """Чат Тез, из которого пришёл запрос (18.12.2026): название и ссылка — только на домен Тез."""
+    if (item.get('source') or rules.SOURCE_CARD) == rules.SOURCE_CARD:
+        return None
+    ref = item.get('source_ref') or {}
+    title = ref.get('title') or ref.get('channel') or ''
+    url = rules.chat_link(ref, host_suffixes=rules.chat_host_suffixes(os.environ.get('CC_REQUESTS_CHAT_HOSTS')))
+    author = ref.get('author_external_name') or ''
+    if not (title or url or author):
+        return None
+    return {'title': title or None, 'url': url, 'author': author or None}
+
+
 def public_request(item, accounts=None, admin_url=None, labels=None, viewer_id=None, now=None):
     account = (accounts or {}).get(item.get('account_id'))
     now = now or rules.now_almaty()
     own = viewer_id is not None and item.get('created_by') is not None and int(item['created_by']) == int(viewer_id)
     return {
+        # Откуда запрос (18.12.2026): из карточки звонка или из чата Тез через API партнёра.
+        'source': item.get('source') or rules.SOURCE_CARD,
+        'source_label': rules.source_label(item.get('source')),
+        'source_chat': _source_chat(item),
         'id': item['id'], 'department_id': item['department_id'], 'card_id': item.get('card_id'),
         'destination_id': item.get('destination_id'), 'destination_title': item.get('destination_title'),
         'body': item.get('body') or '', 'status': item['status'],
@@ -261,6 +285,8 @@ def public_message(item, delivered=True, labels=None):
         'event_label': (rules.EVENT_LABELS.get(item.get('body'), '') if item['direction'] == rules.MESSAGE_EVENT
                         else None),
         'note': item.get('note'),
+        # Написано из чата Тез через API партнёра (18.12.2026): экран подписывает «из чата Тез».
+        'via': item.get('via'),
         'created_at': _iso(item.get('created_at')),
     }
 
@@ -310,9 +336,10 @@ def public_settings(settings):
 
 
 def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_response, resolve_requester,
-                                 service, qr_locked=None):
+                                 service, qr_locked=None, partner=None):
     """qr_locked(user_id) — закрыта ли сессия запроса замком QR (bot_schedule2). Без него
-    замка нет: так раздел собирают тесты."""
+    замка нет: так раздел собирают тесты. partner — client_cards.partner.PartnerRequests: связи
+    аккаунтов Тез с учётками в портале (/partner/links); без него эти ручки отвечают 503."""
     bp = Blueprint('client_cards', __name__, url_prefix='/api/client_cards')
     # Имя бота портала для ссылки «Открыть бота» — с памятью, тот же помощник, что у «Воронки найма».
     from hiring.routes import BotName, bot_username_from_env
@@ -481,6 +508,10 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
                                     + queries.notices_total(cursor, ctx['user_id'])),
                 'tez': {'source': service.tez_source(), 'admin_url': service.admin_url()},
                 'server_time': _iso(rules.now_almaty()),
+                # Связь аккаунтов Тез с учётками (18.12.2026): у отдела, из чата которого приходят
+                # запросы, — сотруднику его связи, руководителю — связи отдела (/partner/links).
+                'tez_links': bool(partner is not None
+                                  and queries.department_code(cursor, department_id) == partner.department_code()),
             }
             if edit_categories and not edit_settings:
                 payload['limits'] = {'category_depth': rules.CATEGORY_MAX_DEPTH}
@@ -740,6 +771,8 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
             'assignee': _assignee_filter(request.args.get('assignee')),
             'city': (request.args.get('city') or '').strip()[:120] or None,
             'overdue': request.args.get('overdue') in ('1', 'true'),
+            # 18.12.2026: источник — «Звонок» (карточка) или «Чат Тез» (API партнёра).
+            'source': request.args.get('source') if request.args.get('source') in rules.SOURCES else None,
         }
 
     def _request_detail(detail, delivery_error=None):
@@ -862,6 +895,36 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
         return send_file(BytesIO(found['data']), mimetype=mime,
                          download_name=found.get('name') or ('file-%s' % message_id),
                          as_attachment=not (mime.startswith('image/') or mime.startswith('video/')))
+
+    # ─── Связь аккаунтов Тез с учётками (18.12.2026, client_cards/partner.py) ──
+    #
+    # Сотрудник видит свои связи и ждущие подтверждения просьбы Тез: подтвердить вместо кода из
+    # письма, «Это не я», отвязать. Кто правит настройки отдела — ещё и все действующие связи
+    # отдела, и снимает любую.
+
+    def _partner():
+        if partner is None:
+            raise CardError('Связь с Тез на сервере не подключена', 'PARTNER_UNAVAILABLE', 503)
+        return partner
+
+    @cards_route('/partner/links')
+    def client_cards_partner_links(ctx):
+        department_id = _int(request.args.get('department_id')) or access.card_department_id(ctx)
+        manage = department_id is not None and access.can_edit_settings(ctx, department_id)
+        return jsonify(_partner().portal_links(ctx, department_id, manage=manage))
+
+    @cards_route('/partner/links/<int:link_id>/confirm', methods=('POST',))
+    def client_cards_partner_link_confirm(link_id, ctx):
+        return jsonify({'link': _partner().portal_confirm(ctx, link_id)})
+
+    @cards_route('/partner/links/<int:link_id>/decline', methods=('POST',))
+    def client_cards_partner_link_decline(link_id, ctx):
+        return jsonify({'link': _partner().portal_decline(ctx, link_id)})
+
+    @cards_route('/partner/links/<int:link_id>/revoke', methods=('POST',))
+    def client_cards_partner_link_revoke(link_id, ctx):
+        return jsonify({'link': _partner().portal_revoke(ctx, link_id,
+                                                          department_ids=access.settings_department_ids(ctx))})
 
     # ─── Настройки (руководитель и выданные поимённо) ────────────────────────
 

@@ -572,7 +572,7 @@ except Exception:
 # группе другого отдела должен лечь в переписку запроса, а не уйти в личные сценарии
 # ниже по файлу. Сервис раздела собирается намного ниже (рядом с его Blueprint), поэтому
 # обработчик берёт его по требованию; пока раздел не подключён, реплай идёт дальше.
-_CLIENT_CARDS = {'service': None}
+_CLIENT_CARDS = {'service': None, 'partner': None}
 try:
     import client_cards.bot as client_cards_bot  # noqa: E402
 
@@ -57838,6 +57838,18 @@ try:
         # Группа отдела стала супергруппой — перенести и то, что о чате помнят другие разделы.
         migrate_chat=db.migrate_telegram_chat_id,
     )
+    # «Запросы КЦ» для чата Тез (18.12.2026): внешний вход по ключу партнёра, связи аккаунтов Тез
+    # с учётками (код — на почту сотрудника), события вебхуком после каждой записи в запрос.
+    try:
+        from client_cards.partner import PartnerRequests as _CcPartnerRequests  # noqa: E402
+
+        _CLIENT_CARDS['partner'] = _CcPartnerRequests(
+            db=db, service=_CLIENT_CARDS['service'],
+            gcs={'bucket_name': _client_cards_bucket_name, 'client': get_gcs_client})
+        _CLIENT_CARDS['service'].set_request_change_hook(_CLIENT_CARDS['partner'].emit_request)
+    except Exception:
+        _CLIENT_CARDS['partner'] = None
+        logging.exception("«Запросы КЦ» для чата Тез: партнёрская часть НЕ подключена")
     app.register_blueprint(build_client_cards_blueprint(
         db=db,
         require_api_key=require_api_key,
@@ -57845,8 +57857,15 @@ try:
         resolve_requester=_resolve_requester,
         service=_CLIENT_CARDS['service'],
         qr_locked=_client_cards_qr_locked,
+        partner=_CLIENT_CARDS.get('partner'),
     ))
     logging.info("Раздел «Карточка клиента»: Blueprint подключён на /api/client_cards")
+    if _CLIENT_CARDS.get('partner') is not None:
+        from client_cards.partner_routes import build_cc_partner_blueprint  # noqa: E402
+
+        app.register_blueprint(build_cc_partner_blueprint(db=db, partner=_CLIENT_CARDS['partner'],
+                                                          client_ip=_client_ip))
+        logging.info("«Запросы КЦ» для чата Тез: вход подключён на /api/cc-requests")
 except Exception:
     logging.exception("Раздел «Карточка клиента»: Blueprint НЕ подключён")
 
@@ -63352,6 +63371,23 @@ def client_card_requests_watch_job():
             logging.info("Запросы КЦ: просрочка и уведомления — %s", stats)
     except Exception:
         logging.exception("Запросы КЦ: проверка просрочки и уведомлений не прошла")
+    # Чат Тез (18.12.2026): добрать события, не ушедшие сразу после записи, и прислать справочник,
+    # если руководитель поменял отделы, типы или причины. Сбой одного не держит другое.
+    partner = _CLIENT_CARDS.get('partner')
+    if partner is None:
+        return
+    try:
+        swept = partner.sweep()
+        if swept.get('events'):
+            logging.info("Запросы КЦ для чата Тез: сторож добрал события — %s", swept)
+    except Exception:
+        logging.exception("Запросы КЦ для чата Тез: сторож событий не прошёл")
+    try:
+        sent = partner.watch_catalog()
+        if sent:
+            logging.info("Запросы КЦ для чата Тез: справочник изменился — событий %s", sent)
+    except Exception:
+        logging.exception("Запросы КЦ для чата Тез: сверка справочника не прошла")
 
 
 async def run_client_card_requests_watch_async():

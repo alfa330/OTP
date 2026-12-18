@@ -43,6 +43,10 @@
   датами (accept_due_at / resolve_due_at) — просрочка ищется по индексу, без пересчёта.
   Тем, кто разбирает запросы, уведомления идут строками client_card_request_notices (их
   может быть много на один запрос); автору — по-прежнему счётчиком в самом запросе.
+* **Запросы из чата Тез (18.12.2026).** Партнёр создаёт запросы по ключу (partner.py): у
+  запроса — источник, ключ, номер у партнёра и чат; автор — сотрудник iCORE, с которым связан
+  аккаунт Тез (client_card_partner_links, связь подтверждается кодом с почты). Что из
+  переписки уже ушло партнёру вебхуком — client_card_partner_emitted.
 """
 
 _STATEMENTS = [
@@ -323,6 +327,10 @@ _STATEMENTS = [
         reopen_count         INTEGER NOT NULL DEFAULT 0,
         accept_overdue_at    TIMESTAMP,
         resolve_overdue_at   TIMESTAMP,
+        source               VARCHAR(16) NOT NULL DEFAULT 'card',
+        partner_key_id       INTEGER,
+        external_id          VARCHAR(128),
+        source_ref           JSONB,
         created_at           TIMESTAMP NOT NULL,
         updated_at           TIMESTAMP NOT NULL
     )
@@ -391,6 +399,7 @@ _STATEMENTS = [
         file_size               BIGINT,
         file_kind               VARCHAR(16),
         note                    TEXT,
+        via                     VARCHAR(16),
         created_at              TIMESTAMP NOT NULL
     )
     """,
@@ -488,6 +497,97 @@ _STATEMENTS = [
         ON client_card_category_corrections (department_id, corrected_at DESC)
     """,
 
+    # ── Запросы из чата Тез через API партнёра (18.12.2026) ─────────────────────────
+    # Запрос партнёра помнит ключ, которым создан (partner_key_id — без внешнего ключа: схема
+    # ключей разворачивается своим ходом), его номер у партнёра (external_id — повтор того же
+    # POST возвращает тот же запрос) и чат, из которого пришёл (source_ref).
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_client_card_requests_external
+        ON client_card_requests (partner_key_id, external_id)
+     WHERE partner_key_id IS NOT NULL AND external_id IS NOT NULL
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_client_card_requests_partner
+        ON client_card_requests (partner_key_id, updated_at DESC, id DESC)
+     WHERE partner_key_id IS NOT NULL
+    """,
+
+    # Связь аккаунта Тез с учёткой iCORE (владелец: «связи операторских наших аккаунтов с их
+    # аккаунтами безопасно через email»). Тез просит связь для своего пользователя и называет его
+    # почту; iCORE находит по ней сотрудника и шлёт ему код — на почту и в раздел; сотрудник
+    # вводит код в Тез. Хранится только хеш кода. Строка не удаляется: снятая или истёкшая связь
+    # остаётся историей — кто, когда и от чьего имени создавал запросы.
+    """
+    CREATE TABLE IF NOT EXISTS client_card_partner_links (
+        id                SERIAL PRIMARY KEY,
+        key_id            INTEGER NOT NULL,
+        department_id     INTEGER NOT NULL REFERENCES departments(id) ON DELETE CASCADE,
+        external_user_id  VARCHAR(128) NOT NULL,
+        external_name     VARCHAR(255),
+        email             VARCHAR(254) NOT NULL,
+        user_id           INTEGER NOT NULL,
+        user_name         VARCHAR(255),
+        status            VARCHAR(16) NOT NULL DEFAULT 'pending',
+        code_hash         CHAR(64),
+        code_expires_at   TIMESTAMP,
+        attempts          SMALLINT NOT NULL DEFAULT 0,
+        email_sent_at     TIMESTAMP,
+        email_error       VARCHAR(300),
+        created_at        TIMESTAMP NOT NULL,
+        confirmed_at      TIMESTAMP,
+        confirmed_via     VARCHAR(16),
+        closed_at         TIMESTAMP,
+        closed_by         INTEGER,
+        closed_by_name    VARCHAR(255),
+        close_reason      VARCHAR(32)
+    )
+    """,
+    # Действующая связь у аккаунта Тез одна: вторая не даёт понять, от чьего имени запрос.
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_client_card_partner_links_active
+        ON client_card_partner_links (key_id, external_user_id) WHERE status = 'active'
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_client_card_partner_links_external
+        ON client_card_partner_links (key_id, external_user_id, created_at DESC)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_client_card_partner_links_user
+        ON client_card_partner_links (user_id, created_at DESC)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_client_card_partner_links_department
+        ON client_card_partner_links (department_id, status)
+    """,
+
+    # Какие строки переписки запросов партнёра уже ушли ему событием вебхука. Строка ставится в
+    # одной транзакции с событием в очереди доставки — событие не теряется и не дублируется,
+    # даже если две записи в запрос зафиксировались не в порядке своих номеров.
+    """
+    CREATE TABLE IF NOT EXISTS client_card_partner_emitted (
+        message_id  INTEGER PRIMARY KEY,
+        request_id  INTEGER NOT NULL,
+        emitted_at  TIMESTAMP NOT NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_client_card_partner_emitted_at
+        ON client_card_partner_emitted (emitted_at)
+    """,
+
+    # Сообщения партнёра в переписку по его номеру (external_id): повтор того же POST после
+    # таймаута не пишет в переписку и в группу отдела второй раз. Номер занимается ДО отправки —
+    # два одновременных повтора не уйдут оба.
+    """
+    CREATE TABLE IF NOT EXISTS client_card_partner_posts (
+        key_id       INTEGER NOT NULL,
+        external_id  VARCHAR(128) NOT NULL,
+        request_id   INTEGER NOT NULL,
+        created_at   TIMESTAMP NOT NULL,
+        PRIMARY KEY (key_id, external_id)
+    )
+    """,
+
     # Журнал алертов. По нему же гасятся повторы: «когда и с каким числом писали в
     # прошлый раз» (rules.alert_decision). category_id — причина любого уровня дерева.
     """
@@ -581,6 +681,13 @@ _ADDED_COLUMNS = [
     # Звук уведомлений и мелодия — каждому свои (владелец: «выбор нескольких мелодий»).
     ('client_card_notify_prefs', 'sound_enabled', 'BOOLEAN NOT NULL DEFAULT TRUE'),
     ('client_card_notify_prefs', 'sound_name', "VARCHAR(16) NOT NULL DEFAULT 'chime'"),
+    # 18.12.2026, запросы из чата Тез: источник запроса, ключ партнёра, его номер запроса и чат;
+    # строка переписки, пришедшая через API партнёра (её партнёру не возвращаем).
+    ('client_card_requests', 'source', "VARCHAR(16) NOT NULL DEFAULT 'card'"),
+    ('client_card_requests', 'partner_key_id', 'INTEGER'),
+    ('client_card_requests', 'external_id', 'VARCHAR(128)'),
+    ('client_card_requests', 'source_ref', 'JSONB'),
+    ('client_card_request_messages', 'via', 'VARCHAR(16)'),
 ]
 
 # Чем заполнить только что добавленный столбец у строк, живших до него: запросы, закрытые

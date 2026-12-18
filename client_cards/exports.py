@@ -83,6 +83,8 @@ REQUEST_COLUMNS = (
     ('Имя', 26), ('Телефон', 16), ('Город', 14), ('Отдел', 18), ('Категория (тип запроса)', 26),
     ('Тематика (причина)', 44), ('Описание оператора', 56), ('Номер заказа', 14), ('Статус', 20),
     ('Ответственный', 24), ('Оператор', 24), ('Итог / причина отмены', 44), ('Закрыт', 17),
+    # 18.12.2026: откуда запрос — «Звонок» (карточка звонка) или «Чат Тез» (API партнёра).
+    ('Источник', 14),
 )
 
 
@@ -110,7 +112,7 @@ def build_requests_workbook(rows, names, labels, *, department_name='', generate
             item.get('topic_title') or '', item.get('body') or '', item.get('order_number') or '',
             rules.stage_label(item.get('stage'), (labels or {}).get(item.get('department_id'))),
             item.get('assignee_name') or '', item.get('created_by_name') or '', item.get('resolution') or '',
-            item.get('resolved_at'),
+            item.get('resolved_at'), rules.source_label(item.get('source')),
         ]
         for column, value in enumerate(values, start=1):
             cell = sheet.cell(row=row_index, column=column, value=_clean(value))
