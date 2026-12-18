@@ -163,7 +163,7 @@ POST /api/cc-requests/links
 X-Api-Key: <ключ>
 Content-Type: application/json
 
-{"external_user_id": "u-77", "email": "anna.operator@gmail.com", "name": "Анна Иванова"}
+{"external_user_id": "u-77", "email": "anna.operator@example.com", "name": "Анна Иванова"}
 ```
 
 - `external_user_id` — ID пользователя у вас: до 128 знаков, латиница, цифры и `. _ : @ # / + = -`.
@@ -175,12 +175,12 @@ Content-Type: application/json
 ```json
 {
   "link": {"id": 15, "external_user_id": "u-77", "external_name": "Анна Иванова",
-           "email": "anna.operator@gmail.com", "status": "pending",
+           "email": "anna.operator@example.com", "status": "pending",
            "created_at": "2026-12-18T10:00:00+05:00", "expires_at": "2026-12-18T10:15:00+05:00",
            "attempts_left": 5, "confirmed_at": null, "closed_at": null, "close_reason": null,
            "operator": null},
   "already_linked": false,
-  "delivery": {"email": true, "email_masked": "an***@gmail.com", "email_error": null, "portal": true}
+  "delivery": {"email": true, "email_masked": "an***@example.com", "email_error": null, "portal": true}
 }
 ```
 
@@ -206,7 +206,7 @@ Content-Type: application/json
 
 ```json
 {"link": {"id": 15, "external_user_id": "u-77", "external_name": "Анна Иванова",
-          "email": "anna.operator@gmail.com", "status": "active",
+          "email": "anna.operator@example.com", "status": "active",
           "created_at": "2026-12-18T10:00:00+05:00", "expires_at": null, "attempts_left": null,
           "confirmed_at": "2026-12-18T10:02:41+05:00", "closed_at": null, "close_reason": null,
           "operator": {"id": 30, "name": "Анна Оператор"}}}
