@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """Выгрузка отчёта «Карточки клиента» в xlsx (задача #335, п. 11).
 
-Листы: «Сводка», «Причины», «Города», «По дням», «Операторы», «Пояснения».
+Листы: «Сводка», «Темы по городам», «Причины», «Города», «По дням», «Операторы», «Список обращений»,
+«Пояснения».
 
 Каждая доля подписана формулой по буквам строк и словами — от чего она считается
 (правило портала после «93 %», которые не поняли дважды): на «Сводке» строки названы
@@ -9,10 +10,17 @@
 двумя причинами входит в строки обеих, поэтому доли причин в сумме бывают больше 100 % —
 это написано прямо под таблицей, а не оставлено на догадку.
 
+«Темы по городам» (владелец, 18.12.2026) — по образцу его сводной «Типы обращений» / «Тематика
+обращений»: по каждой ветке «кто обращается» — основные темы × города и тематика запросов × города,
+строки и города по убыванию, «Итог» справа, «Общий итог» снизу, тематика — в цветах шкалы Excel
+(зелёный — меньше, красный — больше). «Список обращений» — каждое обращение с номером телефона
+(«в отчётах не имеется номеров телефонов»).
+
 Числа лежат числами, доли — числом с форматом процента: файл пересчитывают и фильтруют.
 """
 
 from io import BytesIO
+from statistics import median
 
 from openpyxl import Workbook
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
@@ -31,16 +39,43 @@ WRAP_TOP = Alignment(wrap_text=True, vertical='top')
 PERCENT = '0.0%'
 
 SHEET_SUMMARY = 'Сводка'
+SHEET_CITY_THEMES = 'Темы по городам'
 SHEET_REASONS = 'Причины'
 SHEET_CITIES = 'Города'
 SHEET_DAYS = 'По дням'
 SHEET_OPERATORS = 'Операторы'
+SHEET_LIST = 'Список обращений'
 SHEET_NOTES = 'Пояснения'
 
 CITY_UNKNOWN = 'Город не указан'
 NO_SUBTOPIC = 'без подтемы'
 ALL_SUBTOPICS = 'все подтемы'
 REASON_WHO = 'Кто обращается'
+
+# ── «Темы по городам» ────────────────────────────────────────────────────────
+PIVOT_TOTAL = 'Итог'
+PIVOT_GRAND_TOTAL = 'Общий итог'
+PIVOT_THEME = 'Основная тема'
+PIVOT_TOPIC = 'Тематика запроса'
+AUDIENCE_PLURAL = {rules.KIND_DRIVER: 'водители', rules.KIND_CLIENT: 'клиенты', rules.AUDIENCE_THIRD: 'третьи лица'}
+BLOCK_FONT = Font(bold=True, size=12)
+MUTED_FONT = Font(color='6B7280')
+TOTAL_FILL = PatternFill('solid', fgColor='F3F4F6')
+# Тематика запросов — в цветах трёхцветной шкалы Excel, как в сводной владельца: наименьшее число
+# блока — зелёный, медиана — жёлтый, наибольшее — красный. Цвет записан в ячейку, а не правилом
+# условного форматирования: так его видят и просмотр файлов, и Numbers.
+SCALE_LOW, SCALE_MID, SCALE_HIGH = '63BE7B', 'FFEB84', 'F8696B'
+
+# ── «Список обращений» ───────────────────────────────────────────────────────
+LIST_COLUMNS = (
+    ('Дата', 11), ('Время', 8), ('Телефон', 17), ('Направление', 12), (REASON_WHO, 16),
+    ('ID водителя / клиента', 14), ('Имя', 26), ('Город', 15), ('Основная причина', 30), ('Подтема', 44),
+    ('Комментарий оператора', 50), ('Оператор', 26),
+)
+LIST_WRAP = (9, 10, 11)
+LIST_NOT_DONE = 'Карточка не заполнена'
+DATE_FORMAT = 'dd.mm.yyyy'
+TIME_FORMAT = 'hh:mm'
 
 
 def report_filename(department_name, date_from, date_to):
@@ -173,8 +208,182 @@ def summary_rows(data):
     ]
 
 
-def build_workbook(data, *, department_name, date_from, date_to, generated_by='', generated_at=None):
-    """Книга отчёта. date_to — последний день периода включительно. Возвращает поток."""
+def scale_color(value, low, mid, high):
+    """Цвет числа по трёхцветной шкале Excel (low — зелёный, mid — жёлтый, high — красный), 'RRGGBB'.
+    None — числа нет или все числа блока равны: сравнивать нечего."""
+    if not value or high <= low:
+        return None
+
+    def mix(start, end, share):
+        pairs = zip((int(start[i:i + 2], 16) for i in (0, 2, 4)), (int(end[i:i + 2], 16) for i in (0, 2, 4)))
+        # Половина — вверх, как у Excel (round в Python округляет половину к чётному).
+        return ''.join('%02X' % int(a + (b - a) * share + 0.5) for a, b in pairs)
+
+    if value <= low:
+        return SCALE_LOW
+    if value >= high:
+        return SCALE_HIGH
+    if value <= mid:
+        return mix(SCALE_LOW, SCALE_MID, float(value - low) / float(mid - low))
+    return mix(SCALE_MID, SCALE_HIGH, float(value - mid) / float(high - mid))
+
+
+def _is_city(city):
+    """Настоящий город, а не «Город не указан» ('') и не «Аккаунта нет»."""
+    return bool(city) and city != rules.NO_ACCOUNT_LABEL
+
+
+def _pivot_block(sheet, row, title, block, first, heat=False):
+    """Блок сводной (rules.city_pivot) со строки row: название, шапка «тема | города… | Итог», строки по
+    убыванию, «Общий итог». heat — цвет чисел по шкале. Возвращает первую свободную строку после блока."""
+    cities = block['cities']
+    last = len(cities) + 2
+    sheet.cell(row=row, column=1, value=_clean(title)).font = BLOCK_FONT
+    row += 1
+    _header(sheet, row, [first] + [city or CITY_UNKNOWN for city in cities] + [PIVOT_TOTAL])
+    numbers = [item['cities'][city] for item in block['rows'] for city in cities
+               if _is_city(city) and item['cities'].get(city)]
+    scale = (min(numbers), median(numbers), max(numbers)) if heat and numbers else None
+    for item in block['rows']:
+        row += 1
+        sheet.cell(row=row, column=1, value=_clean(item['title'])).alignment = WRAP_TOP
+        for column, city in enumerate(cities, start=2):
+            value = item['cities'].get(city) or None
+            cell = sheet.cell(row=row, column=column, value=value)
+            if not _is_city(city):
+                cell.font = MUTED_FONT
+            elif scale and value:
+                color = scale_color(value, *scale)
+                if color:
+                    cell.fill = PatternFill('solid', fgColor=color)
+        sheet.cell(row=row, column=last, value=item['total']).font = BOLD
+    row += 1
+    sheet.cell(row=row, column=1, value=PIVOT_GRAND_TOTAL)
+    for column, city in enumerate(cities, start=2):
+        sheet.cell(row=row, column=column, value=block['totals'].get(city) or 0)
+    sheet.cell(row=row, column=last, value=block['total'])
+    for column in range(1, last + 1):
+        cell = sheet.cell(row=row, column=column)
+        cell.font, cell.fill = BOLD, TOTAL_FILL
+    # Обращение с двумя основными темами — в строках обеих, а в «Общий итог» — один раз: сумма столбца
+    # тогда больше итога. Пишем это, только когда так и вышло.
+    if any(sum(item['cities'].get(city) or 0 for item in block['rows']) != block['totals'].get(city, 0)
+           for city in cities):
+        row += 1
+        sheet.cell(row=row, column=1, value=(
+            'Обращение с двумя основными темами входит в строки обеих, а в «%s» — один раз.' % PIVOT_GRAND_TOTAL
+        )).font = NOTE_FONT
+    return row + 2
+
+
+def _city_themes_sheet(sheet, pivots, *, department_name, date_from, date_to):
+    """Лист «Темы по городам»: по каждой ветке «кто обращается» — основные темы и тематика запросов."""
+    sheet.cell(row=1, column=1, value=_clean('Темы по городам — %s · %s–%s' % (
+        department_name or '', date_from.strftime('%d.%m.%Y'), date_to.strftime('%d.%m.%Y')))).font = TITLE_FONT
+    sheet.cell(row=2, column=1, value=(
+        'Строки и города — по убыванию. Тематика запросов — запросы в отделы из карточек; '
+        'зелёный — меньше, красный — больше.')).font = NOTE_FONT
+    themes, topics = pivots.get('themes') or {}, pivots.get('topics') or {}
+    audiences = [audience for audience in rules.AUDIENCES if audience in themes or audience in topics]
+    audiences += sorted((set(themes) | set(topics)) - set(audiences), key=str)
+    widest = max([len(block['cities']) for block in list(themes.values()) + list(topics.values())] or [0])
+    _widths(sheet, (46,) + (13,) * widest + (10,))
+    sheet.freeze_panes = 'B1'
+    row = 4
+    if not audiences:
+        sheet.cell(row=row, column=1, value='За период заполненных карточек и запросов нет.').font = NOTE_FONT
+        return
+    for number, audience in enumerate(audiences):
+        who = AUDIENCE_PLURAL.get(audience) or rules.AUDIENCE_LABELS.get(audience) or str(audience)
+        # Между блоками одной ветки — пустая строка, между ветками — две.
+        row += 1 if number else 0
+        if audience in themes:
+            row = _pivot_block(sheet, row, 'Основные темы — %s' % who, themes[audience], PIVOT_THEME)
+        if audience in topics:
+            row = _pivot_block(sheet, row, 'Тематика запросов — %s' % who, topics[audience], PIVOT_TOPIC, heat=True)
+    unknown = [part for part in (
+        ('обращений — %d' % pivots['themes_unknown']) if pivots.get('themes_unknown') else '',
+        ('запросов — %d' % pivots['topics_unknown']) if pivots.get('topics_unknown') else '') if part]
+    if unknown:
+        sheet.cell(row=row, column=1, value=(
+            'Без причины в справочнике (причину скрыли или удалили, запрос до 17.12.2026): %s.' % ', '.join(unknown)
+        )).font = NOTE_FONT
+
+
+def card_list_rows(cards, names, audiences):
+    """Строки «Списка обращений» (queries.report_card_list) в порядке LIST_COLUMNS. Несколько причин —
+    в одной ячейке, каждая с новой строки; у незаполненной карточки вместо причины — LIST_NOT_DONE."""
+    rows = []
+    for card in cards:
+        created = card.get('created_at')
+        account = names.get(card.get('account_id')) or {}
+        topics = card.get('topics') or []
+        who = []
+        for topic in topics:
+            label = rules.AUDIENCE_LABELS.get(audiences.get(topic.get('category_id')))
+            if label and label not in who:
+                who.append(label)
+        if not who and rules.KIND_LABELS.get(card.get('account_kind')):
+            who.append(rules.KIND_LABELS[card['account_kind']])
+        done = card.get('status') == rules.STATUS_DONE
+        many = len(topics) > 1
+        source = card.get('source') or rules.SOURCE_CARD
+        rows.append({
+            'done': done,
+            'values': [
+                created.date() if created else None,
+                created.time().replace(second=0, microsecond=0) if created else None,
+                rules.format_phone(card.get('phone')) or (card.get('phone') or ''),
+                (rules.source_label(source) if source != rules.SOURCE_CARD
+                 else rules.DIRECTION_LABELS.get(card.get('direction'), '')),
+                ', '.join(who),
+                account.get('tez_id') if account else (rules.NO_ACCOUNT_LABEL if rules.has_no_account(card) else None),
+                account.get('full_name') or '',
+                card.get('city') or '',
+                '\n'.join(topic.get('title') or '' for topic in topics) if done else LIST_NOT_DONE,
+                '\n'.join(topic.get('sub_title') or ('—' if many else '') for topic in topics) if done else '',
+                card.get('comment') or '',
+                card.get('operator_name') or '',
+            ],
+        })
+    return rows
+
+
+def _card_list_sheet(sheet, card_list):
+    """Лист «Список обращений»: шапка в первой строке и фильтры Excel на ней; дата и время — ячейками
+    даты и времени, ID — числом."""
+    cards, names, audiences, truncated = card_list
+    _header(sheet, 1, [title for title, _width in LIST_COLUMNS])
+    _widths(sheet, [width for _title, width in LIST_COLUMNS])
+    sheet.freeze_panes = 'D2'
+    row = 1
+    for item in card_list_rows(cards, names, audiences):
+        row += 1
+        for column, value in enumerate(item['values'], start=1):
+            cell = sheet.cell(row=row, column=column, value=_clean(value))
+            cell.alignment = WRAP_TOP if column in LIST_WRAP else Alignment(vertical='top')
+            if column == 1 and value is not None:
+                cell.number_format = DATE_FORMAT
+            elif column == 2 and value is not None:
+                cell.number_format = TIME_FORMAT
+        if not item['done']:
+            sheet.cell(row=row, column=9).font = NOTE_FONT
+    if row > 1:
+        sheet.auto_filter.ref = 'A1:%s%d' % (get_column_letter(len(LIST_COLUMNS)), row)
+    sheet.cell(row=row + 2, column=1, value=(
+        'Обращений: %d — все, что считает «Сводка» (А), и заполненные, и нет.' % (row - 1))).font = NOTE_FONT
+    if truncated:
+        sheet.cell(row=row + 3, column=1, value=(
+            'Показаны первые %d обращений — выберите период короче, чтобы выгрузить все.' % rules.REPORT_LIST_LIMIT
+        )).font = NOTE_FONT
+
+
+def build_workbook(data, *, department_name, date_from, date_to, generated_by='', generated_at=None,
+                   pivots=None, card_list=None):
+    """Книга отчёта. date_to — последний день периода включительно. Возвращает поток.
+
+    pivots — queries.city_pivots (лист «Темы по городам»), card_list — queries.report_card_list
+    (лист «Список обращений»); без них этих листов нет."""
     workbook = Workbook()
     done = data['totals']['done']
     chats = has_chats(data)
@@ -198,6 +407,11 @@ def build_workbook(data, *, department_name, date_from, date_to, generated_by=''
         cell.alignment = Alignment(horizontal='right')
         sheet.cell(row=row, column=4, value=note).alignment = WRAP_TOP
     sheet.freeze_panes = 'A5'
+
+    # ── Темы по городам ──────────────────────────────────────────────────────
+    if pivots is not None:
+        _city_themes_sheet(workbook.create_sheet(SHEET_CITY_THEMES), pivots, department_name=department_name,
+                           date_from=date_from, date_to=date_to)
 
     # ── Причины ──────────────────────────────────────────────────────────────
     # Колонка на уровень дерева: основная причина, подтема 1-го уровня, 2-го… — сколько
@@ -286,11 +500,17 @@ def build_workbook(data, *, department_name, date_from, date_to, generated_by=''
         sheet.cell(row=row, column=7, value=_minutes(operator['avg_wrapup_sec']))
     sheet.freeze_panes = 'A2'
 
+    # ── Список обращений ─────────────────────────────────────────────────────
+    if card_list is not None:
+        _card_list_sheet(workbook.create_sheet(SHEET_LIST), card_list)
+
     # ── Пояснения ────────────────────────────────────────────────────────────
     sheet = workbook.create_sheet(SHEET_NOTES)
     _widths(sheet, (30, 110))
     lines = [
-        ('Что в файле', 'Отчёт по карточкам клиента: причины обращений и их подтемы всех уровней, города, дни и операторы.'),
+        ('Что в файле', 'Отчёт по карточкам клиента: причины обращений и их подтемы всех уровней, города, дни и операторы.'
+         + (' «Темы по городам» — основные темы и тематика запросов по городам.' if pivots is not None else '')
+         + (' «Список обращений» — каждое обращение с номером телефона.' if card_list is not None else '')),
         ('Период', '%s – %s включительно, время Алматы. Звонок относится к дню, когда он начался.'
          % (date_from.strftime('%d.%m.%Y'), date_to.strftime('%d.%m.%Y'))),
         ('Что такое карточка', 'Запись об одном звонке: телефон открывает её, когда звонок поступил или начат. '

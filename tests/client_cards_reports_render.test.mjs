@@ -89,12 +89,12 @@ test('строка реестра: ID в Тез ссылкой, отдел, ка
     account_url: 'https://tez-admin.tezapp.org/#/show-driver?detail=driver%3A70001&view=overview',
     department: 'L2 (ООЗ)', category: 'Финансовые запросы', topic: 'Разморозка баланса', body: 'Баланс заморожен после проверки.',
     stage: 'resolved', stage_label: 'Решён', city: 'Алматы', date: '2026-12-18', time: '13:26',
-    direction: 'out', source: 'tez_chat',
+    direction: 'out', source: 'tez_chat', phone: '+7 701 234-56-78',
   };
   const html = render(RegistryRow, { item, onOpen: () => {} });
   const words = text(html);
   for (const part of ['70001', 'Водитель', 'L2 (ООЗ)', 'Финансовые запросы', 'Разморозка баланса', 'Баланс заморожен после проверки.',
-    'Решён', '№93', 'Алматы', '18.12.2026', '13:26', 'Исход']) {
+    'Решён', '№93', 'Алматы', '18.12.2026', '13:26', 'Исход', '+7 701 234-56-78']) {
     assert.ok(words.includes(part), part);
   }
   assert.match(html, /href="https:\/\/tez-admin\.tezapp\.org\/#\/show-driver\?detail=driver%3A70001&amp;view=overview"/);
@@ -103,6 +103,11 @@ test('строка реестра: ID в Тез ссылкой, отдел, ка
   const lonely = render(RegistryRow, { item: { ...item, kind: null, kind_label: 'Без аккаунта', tez_id: null, account_url: null,
     direction: 'in', source: 'card' }, onOpen: () => {} });
   assert.ok(text(lonely).includes('Без аккаунта') && !text(lonely).includes('Исход'));
+  // Номер (владелец, 18.12.2026: «в отчётах не имеется номеров телефонов») — у обращения без аккаунта он один
+  // находит человека; нет номера — прочерк, колонки не съезжают.
+  assert.ok(text(lonely).includes('+7 701 234-56-78'));
+  const noPhone = render(RegistryRow, { item: { ...item, phone: '' } });
+  assert.equal((noPhone.match(/role="cell"/g) || []).length, 11);
   // Категория без подтемы — прочерк в тематике, а не «Причина не указана».
   const flat = render(RegistryRow, { item: { ...item, topic: '', category: 'Возврат комиссии', department: 'Фин. отдел' } });
   assert.ok(text(flat).includes('Фин. отдел') && text(flat).includes('Возврат комиссии') && !text(flat).includes('Причина не указана'));

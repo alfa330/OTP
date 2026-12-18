@@ -548,6 +548,52 @@ def report_views(manage, registry):
 
 # Реестр запросов за период — не больше стольких строк: месяц Тез КЦ — сотни запросов, год — тысячи.
 REGISTRY_LIMIT = 5000
+# «Список обращений» выгрузки отчёта — не больше стольких строк: месяц Тез КЦ — несколько тысяч обращений.
+REPORT_LIST_LIMIT = 20000
+
+
+def _pivot_city_rank(city):
+    """Порядок столбцов сводной: города, потом «Город не указан» (''), последним — «Аккаунта нет»."""
+    return 2 if city == NO_ACCOUNT_LABEL else (1 if not city else 0)
+
+
+def city_pivot(rows, index, *, roots):
+    """Сводная «тема × город» листа «Темы по городам» (владелец, 18.12.2026, по образцу его таблицы
+    «Типы обращений» / «Тематика обращений»): [(id причины, id обращения или запроса, город)] →
+    ({ветка «кто обращается»: {cities, rows, totals, total}}, сколько строк без причины в справочнике).
+
+    roots=True — строка на основную причину: обращение с двумя её подтемами считается у неё один раз;
+    roots=False — строка на саму выбранную причину (тематика запроса). Строки и города — по убыванию;
+    «Город не указан» ('') и «Аккаунта нет» — после городов. totals и total — разные обращения: с двумя
+    основными причинами обращение входит в строки обеих, а в итог — один раз."""
+    cells, people, unknown = {}, {}, set()
+    for node, item, city in rows:
+        path = category_path(index, node) if node is not None else None
+        if not path:
+            unknown.add(item)
+            continue
+        audience = index[path[0]].get('audience') or AUDIENCE_DEFAULT
+        key, city = (path[0] if roots else path[-1]), city or ''
+        cells.setdefault(audience, {}).setdefault(key, {}).setdefault(city, set()).add(item)
+        people.setdefault(audience, {}).setdefault(city, set()).add(item)
+    blocks = {}
+    for audience, by_key in cells.items():
+        totals = {city: len(items) for city, items in people[audience].items()}
+        cities = sorted(totals, key=lambda city: (_pivot_city_rank(city), -totals[city], city))
+        block_rows = [{'id': key, 'title': index[key].get('title') or '',
+                       'cities': {city: len(items) for city, items in by_city.items()},
+                       'total': len(set().union(*by_city.values()))} for key, by_city in by_key.items()]
+        # Одинаковые названия в разных ветках («Другое») — с родителем: строки сводной не путаются.
+        repeated = {title for title in [row['title'] for row in block_rows]
+                    if [row['title'] for row in block_rows].count(title) > 1}
+        for row in block_rows:
+            parent = index[row['id']].get('parent_id')
+            if row['title'] in repeated and parent in index:
+                row['title'] = (index[parent].get('title') or '') + PATH_SEPARATOR + row['title']
+        block_rows.sort(key=lambda row: (-row['total'], row['title'], row['id']))
+        blocks[audience] = {'cities': cities, 'rows': block_rows, 'totals': totals,
+                            'total': len(set().union(*people[audience].values()))}
+    return blocks, len(unknown)
 NO_ACCOUNT_KIND_LABEL = 'Без аккаунта'
 
 

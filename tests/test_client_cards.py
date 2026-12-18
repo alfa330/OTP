@@ -385,6 +385,160 @@ def test_report_reasons_sheet_rows():
         'Основная причина', 'Подтема 1-го уровня', 'Подтема 2-го уровня']
 
 
+# ─── «Темы по городам» и «Список обращений» выгрузки отчёта (18.12.2026) ─────
+
+def _pivot_index():
+    """Справочник как у Тез КЦ: у водителя «Консультация» и «Запрос в другие отделы → L2 (ООЗ) → …»,
+    «Другое» — в двух ветках; у клиента своя «Консультация»."""
+    nodes = {
+        1: (None, 'Консультация', 'driver'), 2: (1, 'По приложению', 'driver'), 3: (1, 'По заказу', 'driver'),
+        10: (None, 'Запрос в другие отделы', 'driver'), 11: (10, 'L2 (ООЗ)', 'driver'),
+        12: (11, 'Акции и цели', 'driver'), 13: (12, 'Заказы не засчитываются в цели', 'driver'),
+        14: (12, 'Другое', 'driver'), 15: (11, 'Финансовые запросы', 'driver'), 16: (15, 'Другое', 'driver'),
+        20: (None, 'Жалоба', 'driver'),
+        30: (None, 'Консультация', 'client'), 31: (30, 'По регистрации', 'client'),
+    }
+    return {node_id: {'parent_id': parent, 'title': title, 'audience': audience, 'is_active': True}
+            for node_id, (parent, title, audience) in nodes.items()}
+
+
+def test_city_pivot_main_themes_by_city():
+    """Блок 1 владельца: основные темы × города по убыванию; обращение с двумя подтемами одной темы —
+    в её строке один раз, с двумя темами — в строках обеих, а в итоге города — один раз."""
+    index = _pivot_index()
+    rows = [
+        (2, 101, 'Кызылорда'), (3, 101, 'Кызылорда'),           # две подтемы «Консультации» — одно обращение
+        (2, 102, 'Кызылорда'), (2, 103, 'Туркестан'),
+        (13, 104, 'Кызылорда'), (20, 104, 'Кызылорда'),          # две основные темы
+        (13, 105, 'Туркестан'), (13, 106, ''), (20, 107, rules.NO_ACCOUNT_LABEL),
+        (31, 201, 'Арысь'),
+        (999, 301, 'Кызылорда'), (None, 302, 'Кызылорда'),      # причины уже нет в справочнике
+    ]
+    blocks, unknown = rules.city_pivot(rows, index, roots=True)
+    assert unknown == 2 and set(blocks) == {'driver', 'client'}
+    driver = blocks['driver']
+    # Города — по убыванию обращений, «Город не указан» и «Аккаунта нет» — после городов.
+    assert driver['cities'] == ['Кызылорда', 'Туркестан', '', rules.NO_ACCOUNT_LABEL]
+    assert [(row['title'], row['total'], row['cities']) for row in driver['rows']] == [
+        ('Запрос в другие отделы', 3, {'Кызылорда': 1, 'Туркестан': 1, '': 1}),
+        ('Консультация', 3, {'Кызылорда': 2, 'Туркестан': 1}),
+        ('Жалоба', 2, {'Кызылорда': 1, rules.NO_ACCOUNT_LABEL: 1})]
+    assert driver['totals'] == {'Кызылорда': 3, 'Туркестан': 2, '': 1, rules.NO_ACCOUNT_LABEL: 1}
+    assert driver['total'] == 7
+    assert blocks['client'] == {'cities': ['Арысь'], 'rows': [
+        {'id': 30, 'title': 'Консультация', 'cities': {'Арысь': 1}, 'total': 1}], 'totals': {'Арысь': 1}, 'total': 1}
+    assert rules.city_pivot([], index, roots=True) == ({}, 0)
+
+
+def test_city_pivot_request_topics():
+    """Блок 2 владельца: тематика запросов — сама выбранная причина; одинаковое название в двух ветках —
+    с родителем, чтобы строки не путались."""
+    index = _pivot_index()
+    rows = [(13, 1, 'Кызылорда'), (13, 2, 'Кызылорда'), (13, 3, 'Туркестан'), (14, 4, 'Кызылорда'),
+            (16, 5, 'Туркестан'), (11, 6, 'Кентау')]
+    blocks, unknown = rules.city_pivot(rows, index, roots=False)
+    assert unknown == 0 and list(blocks) == ['driver']
+    assert blocks['driver']['cities'] == ['Кызылорда', 'Туркестан', 'Кентау']
+    assert [(row['title'], row['total']) for row in blocks['driver']['rows']] == [
+        ('Заказы не засчитываются в цели', 3), ('L2 (ООЗ)', 1), ('Акции и цели → Другое', 1),
+        ('Финансовые запросы → Другое', 1)]
+    # Запрос — одна причина: сумма строк равна итогу.
+    assert sum(row['total'] for row in blocks['driver']['rows']) == blocks['driver']['total'] == 6
+
+
+def test_scale_color_like_excel_three_color_scale():
+    from client_cards import report
+    assert report.scale_color(1, 1, 5, 9) == report.SCALE_LOW
+    assert report.scale_color(9, 1, 5, 9) == report.SCALE_HIGH
+    assert report.scale_color(5, 1, 5, 9) == report.SCALE_MID
+    assert report.scale_color(3, 1, 5, 9) == 'B1D580'  # половина пути от зелёного к жёлтому
+    assert report.scale_color(7, 1, 5, 9) == 'FCAA78'  # половина пути от жёлтого к красному
+    assert report.scale_color(3, 3, 3, 3) is None and report.scale_color(None, 1, 2, 3) is None
+    assert report.scale_color(1, 1, 1, 4) == report.SCALE_LOW
+
+
+def _report_data(done=5):
+    totals = {'calls': done + 1, 'done': done, 'pending': 1, 'incoming': done, 'outgoing': 1, 'drivers': done,
+              'clients': 0, 'no_account': 0, 'people': done, 'late': 0, 'avg_wrapup_sec': 30, 'chats': 0}
+    return {'totals': totals, 'categories': [], 'cities': [], 'days': [], 'operators': [],
+            'requests': {'total': 0, 'active': 0, 'avg_first_reply_sec': None}}
+
+
+def test_report_city_themes_sheet_like_owner_pivot():
+    """Лист «Темы по городам»: по ветке — «Основные темы» и «Тематика запросов», города столбцами по
+    убыванию, «Итог» справа, «Общий итог» снизу; тематика — в цветах шкалы, не-города — серым."""
+    from openpyxl import load_workbook
+    from client_cards import report
+    index = _pivot_index()
+    themes, _ = rules.city_pivot([(2, 1, 'Кызылорда'), (2, 2, 'Кызылорда'), (13, 3, 'Туркестан'),
+                                  (20, 3, 'Туркестан'), (31, 9, 'Арысь')], index, roots=True)
+    topics, _ = rules.city_pivot([(13, 1, 'Кызылорда'), (13, 2, 'Кызылорда'), (13, 3, 'Кызылорда'),
+                                  (13, 4, 'Туркестан'), (16, 5, 'Туркестан'), (16, 6, rules.NO_ACCOUNT_LABEL)],
+                                 index, roots=False)
+    pivots = {'themes': themes, 'topics': topics, 'themes_unknown': 0, 'topics_unknown': 2}
+    day = datetime(2026, 12, 1).date()
+    book = load_workbook(report.build_workbook(_report_data(), department_name='Тез КЦ', date_from=day, date_to=day,
+                                               pivots=pivots, card_list=([], {}, {}, False)))
+    assert book.sheetnames == [report.SHEET_SUMMARY, report.SHEET_CITY_THEMES, report.SHEET_REASONS,
+                               report.SHEET_CITIES, report.SHEET_DAYS, report.SHEET_OPERATORS, report.SHEET_LIST,
+                               report.SHEET_NOTES]
+    sheet = book[report.SHEET_CITY_THEMES]
+    values = [[cell for cell in row] for row in sheet.iter_rows(values_only=True)]
+    assert values[0][0] == 'Темы по городам — Тез КЦ · 01.12.2026–01.12.2026'
+    rows = [[cell for cell in row if cell is not None] for row in values]
+    at = rows.index(['Основные темы — водители'])
+    assert rows[at + 1] == ['Основная тема', 'Кызылорда', 'Туркестан', 'Итог']
+    assert rows[at + 2:at + 6] == [['Консультация', 2, 2], ['Жалоба', 1, 1], ['Запрос в другие отделы', 1, 1],
+                                   ['Общий итог', 2, 1, 3]]
+    # Обращение 3 — с двумя темами: сумма столбца «Туркестан» больше итога, и это сказано.
+    assert 'входит в строки обеих' in rows[at + 6][0]
+    topics_at = rows.index(['Тематика запросов — водители'])
+    assert rows[topics_at + 1] == ['Тематика запроса', 'Кызылорда', 'Туркестан', 'Аккаунта нет', 'Итог']
+    assert rows[topics_at + 2:topics_at + 5] == [['Заказы не засчитываются в цели', 3, 1, 4],
+                                                 ['Другое', 1, 1, 2], ['Общий итог', 3, 2, 1, 6]]
+    header_row = topics_at + 2  # строки листа считаются с 1
+    fills = [sheet.cell(row=header_row + 1, column=column).fill.fgColor.rgb for column in (2, 3)]
+    assert fills == ['00' + report.SCALE_HIGH, '00' + report.SCALE_LOW]
+    assert sheet.cell(row=header_row + 2, column=4).font.color.rgb == '006B7280'
+    assert sheet.cell(row=header_row + 2, column=4).fill.fgColor.rgb in ('00000000', None)
+    assert rows.index(['Основные темы — клиенты']) > topics_at
+    assert any('запросов — 2' in str(row[0]) for row in rows if row)
+    # Без pivots и card_list книга прежняя: старые выгрузки и тесты не меняются.
+    plain = load_workbook(report.build_workbook(_report_data(), department_name='Тез КЦ', date_from=day, date_to=day))
+    assert report.SHEET_CITY_THEMES not in plain.sheetnames and report.SHEET_LIST not in plain.sheetnames
+
+
+def test_report_card_list_rows_have_phone():
+    """«Список обращений»: номер телефона у каждого обращения, несколько причин — с новой строки,
+    незаполненная карточка и обращение без аккаунта подписаны."""
+    from client_cards import report
+    moment = datetime(2026, 12, 18, 9, 41, 27)
+    cards = [
+        {'id': 1, 'created_at': moment, 'phone': '77012345678', 'direction': 'in', 'source': 'card',
+         'status': 'done', 'account_id': 5, 'account_kind': 'driver', 'city': 'Кызылорда', 'comment': 'Цель не засчитали',
+         'operator_name': 'Анна Оператор',
+         'topics': [{'category_id': 10, 'title': 'Запрос в другие отделы', 'sub_title': 'L2 (ООЗ) → Акции и цели'},
+                    {'category_id': 20, 'title': 'Жалоба', 'sub_title': None}]},
+        {'id': 2, 'created_at': moment, 'phone': '77019990011', 'direction': 'out', 'source': 'card',
+         'status': 'done', 'account_id': None, 'account_kind': 'none', 'city': None, 'comment': '',
+         'operator_name': 'Борис', 'topics': [{'category_id': 30, 'title': 'Консультация', 'sub_title': 'По регистрации'}]},
+        {'id': 3, 'created_at': moment, 'phone': '77015550000', 'direction': 'chat', 'source': 'tez_chat',
+         'status': 'open', 'account_id': None, 'account_kind': None, 'city': None, 'comment': '', 'operator_name': 'Борис',
+         'topics': []},
+    ]
+    names = {5: {'tez_id': 70001, 'full_name': 'Иван Водитель', 'kind': 'driver'}}
+    audiences = {10: 'driver', 20: 'driver', 30: 'client'}
+    rows = report.card_list_rows(cards, names, audiences)
+    assert rows[0]['values'][2:] == ['+7 701 234-56-78', 'Входящий', 'Водитель', 70001, 'Иван Водитель', 'Кызылорда',
+                                     'Запрос в другие отделы\nЖалоба', 'L2 (ООЗ) → Акции и цели\n—',
+                                     'Цель не засчитали', 'Анна Оператор']
+    assert rows[0]['values'][0] == moment.date() and rows[0]['values'][1].strftime('%H:%M:%S') == '09:41:00'
+    assert rows[1]['values'][2:9] == ['+7 701 999-00-11', 'Исходящий', 'Клиент', rules.NO_ACCOUNT_LABEL, '', '',
+                                      'Консультация']
+    assert rows[2]['done'] is False and rows[2]['values'][3] == rules.source_label('tez_chat')
+    assert rows[2]['values'][8:10] == [report.LIST_NOT_DONE, '']
+
+
 # ─── Запись разговора ────────────────────────────────────────────────────────
 
 def test_record_exists_only_after_a_finished_talk():

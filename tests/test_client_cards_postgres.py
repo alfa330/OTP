@@ -2719,6 +2719,60 @@ def test_api_correct_topic_and_corrections_report(api, monkeypatch):
     assert [cell.value for cell in book['По операторам'][5]][4:] == ['Не приходят заказы', 'Отмена заказа', 1]
 
 
+def test_api_report_export_city_themes_and_card_list(api):
+    """Выгрузка «Отчёта» (владелец, 18.12.2026): лист «Темы по городам» — основные темы и тематика
+    запросов по городам, по убыванию, как его сводная, — и «Список обращений» с номером телефона."""
+    w = api.w
+    anna = w.ctx(ANNA)
+    for key, city in (('th-1', 'Алматы'), ('th-2', 'Алматы'), ('th-3', 'Астана')):
+        card_id = _ready_card(w, anna, key=key)
+        w.svc.save_card(anna, card_id, {'city': city})
+        w.svc.call_event(anna, card_id, 'ended')
+        w.svc.complete_card(anna, card_id)
+        assert api.post('/requests', json={'card_id': card_id, 'body': 'Нет заказов, город %s' % city})[0] == 201
+    # Звонивший без аккаунта — столбцом «Аккаунта нет», как на листе «Города»; незаполненная — только в списке.
+    lonely = w.svc.open_call(anna, phone='77019990011', direction='in', call_key='th-4')['card']['id']
+    w.svc.call_event(anna, lonely, 'answered')
+    w.svc.mark_no_account(anna, lonely)
+    w.svc.save_card(anna, lonely, {'topics': [{'category_id': w.money}], 'comment': 'спрашивал про регистрацию'})
+    w.svc.call_event(anna, lonely, 'ended')
+    w.svc.complete_card(anna, lonely)
+    pending = w.svc.open_call(anna, phone='77015550000', direction='in', call_key='th-5')['card']['id']
+    w.svc.call_event(anna, pending, 'answered')
+    w.svc.call_event(anna, pending, 'ended')
+
+    status, response = api.get('/report/export?from=2026-11-12&to=2026-11-12', user=HEAD)
+    assert status == 200 and response.mimetype == XLSX
+    book = load_workbook(BytesIO(response.get_data()))
+    assert book.sheetnames == [report.SHEET_SUMMARY, report.SHEET_CITY_THEMES, report.SHEET_REASONS,
+                               report.SHEET_CITIES, report.SHEET_DAYS, report.SHEET_OPERATORS, report.SHEET_LIST,
+                               report.SHEET_NOTES]
+    rows = [[cell for cell in row if cell is not None]
+            for row in book[report.SHEET_CITY_THEMES].iter_rows(values_only=True)]
+    at = rows.index(['Основные темы — водители'])
+    assert rows[at + 1] == ['Основная тема', 'Алматы', 'Астана', rules.NO_ACCOUNT_LABEL, 'Итог']
+    assert rows[at + 2:at + 5] == [['Заказы', 2, 1, 3], ['Выплаты', 1, 1], ['Общий итог', 2, 1, 1, 4]]
+    at = rows.index(['Тематика запросов — водители'])
+    assert rows[at + 1] == ['Тематика запроса', 'Алматы', 'Астана', 'Итог']
+    assert rows[at + 2:at + 4] == [['Не приходят заказы', 2, 1, 3], ['Общий итог', 2, 1, 3]]
+
+    sheet = book[report.SHEET_LIST]
+    assert [cell.value for cell in sheet[1]] == [title for title, _width in report.LIST_COLUMNS]
+    assert [sheet.cell(row=row, column=3).value for row in range(2, 7)] == [
+        '+7 701 234-56-78', '+7 701 234-56-78', '+7 701 234-56-78', '+7 701 999-00-11', '+7 701 555-00-00']
+    first = [cell.value for cell in sheet[2]]
+    assert first[3:10] == ['Входящий', 'Водитель', 12345, None, 'Алматы', 'Заказы', 'Не приходят заказы']
+    assert [cell.value for cell in sheet[5]][5:11] == [rules.NO_ACCOUNT_LABEL, None, None, 'Выплаты', None,
+                                                       'спрашивал про регистрацию']
+    assert sheet.cell(row=6, column=9).value == report.LIST_NOT_DONE
+    assert sheet['A2'].number_format == 'dd.mm.yyyy' and sheet['B2'].number_format == 'hh:mm'
+    assert sheet.auto_filter.ref == 'A1:L6'
+    # «Какие звонки» — и на эти листы: исходящих за день не было.
+    status, response = api.get('/report/export?from=2026-11-12&to=2026-11-12&direction=out', user=HEAD)
+    book = load_workbook(BytesIO(response.get_data()))
+    assert book[report.SHEET_CITY_THEMES]['A4'].value == 'За период заполненных карточек и запросов нет.'
+    assert book[report.SHEET_LIST].max_row <= 3 and book[report.SHEET_LIST]['C2'].value is None
+
 def test_api_topics_by_city_and_requests_export(api):
     """«Тематика по городам» (для главы Тез КЦ) и выгрузка запросов списком (для главы ООЗ),
     владелец, 17.12.2026."""

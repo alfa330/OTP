@@ -2454,6 +2454,55 @@ def topics_by_city(cursor, department_id, *, date_from, date_to, direction=None)
     return {'cards': topic_city_table(cards, index), 'requests': topic_city_table(requests, index)}
 
 
+def city_pivots(cursor, department_id, *, date_from, date_to, direction=None):
+    """Лист «Темы по городам» выгрузки отчёта (владелец, 18.12.2026: «1 блок — все основные темы в
+    разбивке по городам по убыванию, 2 блок — тематики запросов в разбивке по городам по убыванию»).
+
+    Основные темы — заполненные карточки по основной причине, тематика запросов — запросы в отделы
+    по своей причине (rules.city_pivot). Город — как на листе «Города»: обращение без аккаунта —
+    столбцом «Аккаунта нет», у запроса — его город, а без него — город аккаунта (как в реестре)."""
+    params = {'dep': int(department_id), 'from': date_from, 'to': date_to, 'no_account': rules.NO_ACCOUNT_LABEL}
+    index = category_index(cursor, department_id)
+    cursor.execute("""
+        SELECT DISTINCT """ + _CHOSEN + """, c.id,
+               CASE WHEN c.account_id IS NULL AND c.account_kind IS NOT DISTINCT FROM 'none' THEN %(no_account)s
+                    ELSE COALESCE(c.city, '') END
+          FROM client_cards c
+          JOIN client_card_topics t ON t.card_id = c.id
+    """ + _period_where(params, direction) + " AND c.status = 'done'", params)
+    cards = [(int(node), int(card), city) for node, card, city in cursor.fetchall()]
+    cursor.execute("""
+        SELECT COALESCE(r.topic_subcategory_id, r.topic_category_id), r.id,
+               CASE WHEN COALESCE(r.city, '') <> '' THEN r.city
+                    WHEN COALESCE(a.city, '') <> '' THEN a.city
+                    WHEN r.account_id IS NULL THEN %(no_account)s
+                    ELSE '' END
+          FROM client_card_requests r
+          LEFT JOIN client_card_accounts a ON a.id = r.account_id
+         WHERE r.department_id = %(dep)s AND r.created_at >= %(from)s AND r.created_at < %(to)s
+    """ + _request_direction(params, direction), params)
+    requests = [(int(node) if node is not None else None, int(request), city)
+                for node, request, city in cursor.fetchall()]
+    themes, themes_unknown = rules.city_pivot(cards, index, roots=True)
+    topics, topics_unknown = rules.city_pivot(requests, index, roots=False)
+    return {'themes': themes, 'topics': topics, 'themes_unknown': themes_unknown, 'topics_unknown': topics_unknown}
+
+
+def report_card_list(cursor, department_id, *, date_from, date_to, direction=None, limit=rules.REPORT_LIST_LIMIT):
+    """Лист «Список обращений» выгрузки отчёта (владелец, 18.12.2026: «в отчётах не имеется номеров
+    телефонов»): все обращения периода, что считает «Сводка» (А), — с номером, аккаунтом, городом и
+    причинами; незаполненные тоже. (карточки по времени, {id аккаунта: подпись}, ветки причин, обрезан ли)."""
+    params = {'dep': int(department_id), 'from': date_from, 'to': date_to, 'limit': int(limit) + 1}
+    cursor.execute("SELECT " + _CARD_SELECT + " FROM client_cards c" + _period_where(params, direction)
+                   + " ORDER BY c.created_at, c.id LIMIT %(limit)s", params)
+    cards = [_card(row) for row in cursor.fetchall()]
+    truncated = len(cards) > int(limit)
+    cards = _attach_topics(cursor, cards[:int(limit)])
+    names = account_names(cursor, [card['account_id'] for card in cards])
+    audiences = {node_id: node.get('audience') for node_id, node in category_index(cursor, department_id).items()}
+    return cards, names, audiences, truncated
+
+
 def corrections_report(cursor, department_id, *, date_from, date_to, limit=2000, direction=None):
     """Отчёт «Ошибки в категориях» (владелец, 17.12.2026): какие причины ООЗ исправила за
     операторами за период — для тренинга. {items, operators, pairs, total}.

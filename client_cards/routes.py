@@ -1377,12 +1377,18 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
         return jsonify({'items': items, 'has_more': has_more, 'own_only': own_only,
                         'from': date_from.isoformat(), 'to': date_to.isoformat()})
 
-    def _report(ctx):
+    def _report(ctx, export=False):
+        """export — ещё и листы выгрузки (18.12.2026): «Темы по городам» и «Список обращений» с номерами."""
         department_id = _managed_department(ctx, request.args.get('department_id'))
         date_from, date_to = _period()
         start, end = _bounds(date_from, date_to)
         with db._get_cursor() as cursor:
             data = queries.report(cursor, department_id, date_from=start, date_to=end, direction=_direction())
+            if export:
+                data['pivots'] = queries.city_pivots(cursor, department_id, date_from=start, date_to=end,
+                                                     direction=_direction())
+                data['card_list'] = queries.report_card_list(cursor, department_id, date_from=start, date_to=end,
+                                                             direction=_direction())
             names = queries.departments(cursor, [department_id])
         return department_id, date_from, date_to, data, _with_direction(names[0]['name'] if names else '')
 
@@ -1473,10 +1479,11 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
 
     @cards_route('/report/export')
     def client_cards_report_export(ctx):
-        _department_id, date_from, date_to, data, name = _report(ctx)
+        _department_id, date_from, date_to, data, name = _report(ctx, export=True)
         stream = report_xlsx.build_workbook(
             data, department_name=name, date_from=date_from, date_to=date_to,
-            generated_by=ctx['name'], generated_at=rules.now_almaty())
+            generated_by=ctx['name'], generated_at=rules.now_almaty(),
+            pivots=data.pop('pivots'), card_list=data.pop('card_list'))
         logging.info('client_cards: выгрузка отчёта %s..%s — %s', date_from, date_to, ctx.get('name'))
         return send_file(stream, mimetype=XLSX_MIME, as_attachment=True,
                          download_name=report_xlsx.report_filename(name, date_from, date_to))
