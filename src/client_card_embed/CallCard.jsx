@@ -1,5 +1,12 @@
 /* Карточка звонка: аккаунт → причина → комментарий → «Сохранить» (задача #335, п. 2–3).
  *
+ * Запрос в другой отдел — прямо здесь, без отдельного окна (владелец, 18.12.2026: «почему сразу нельзя
+ * отправить запрос? … чтобы перехода отдельного для составления запроса не нужно было»): причина, которую
+ * решает другой отдел, добавляет блок запроса (CardRequests), текст запроса — комментарий карточки,
+ * уходит он главной кнопкой «Отправить и сохранить». Выбор причины — ReasonPicker: по одному уровню, как
+ * «Настройки» в iOS (тот же день: «выходит всё сразу, это не так удобно»; из трёх вариантов владелец выбрал
+ * «Список» и попросил плавные анимации — переходы и высоты в motion.jsx).
+ *
  * Порядок на экране — порядок работы оператора. Аккаунт: то, что уже привязано к номеру
  * (и что нашёл TEZ APP), — выбором; нет ни одного — одно поле «Вставьте ссылку на аккаунт».
  * У звонившего аккаунта нет вовсе — строка «Аккаунта нет» (владелец, 12.11.2026).
@@ -10,93 +17,41 @@
  * ответ на выбор аккаунта, пришедший посреди набора комментария, не должен стирать буквы.
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-    Check, ChevronDown, ExternalLink, Link2, Loader2, Plus, Search, Send, Unlink, X,
-} from 'lucide-react';
+import { Check, ExternalLink, Link2, Loader2, Plus, Unlink, X } from 'lucide-react';
 
 import CustomSelect from '../components/ui/CustomSelect';
 import {
-    IosBadge, IosHint, IosSegmented, iosBtnPrimary, iosBtnSecondary, iosCard, iosGroupLabel, iosInput,
+    IosBadge, IosHint, IosSegmented, iosBtnPrimary, iosCard, iosGroupLabel, iosInput,
 } from '../components/ui/ios';
 import CardRecord from '../components/client_cards/CardRecord';
-import RequestComposer from '../components/client_cards/RequestComposer';
+import ReasonPicker from '../components/client_cards/ReasonPicker';
+import { AutoHeight, useAppear } from '../components/client_cards/motion';
 import {
     ACCOUNT_STATUS_CLASSES, AUDIENCES, NO_ACCOUNT_LABEL, accountOriginHint, accountRowLines, accountTitle,
-    callerOptions, canAddTopic, cardAudience, composerButtonLabel, countReasons, errorText, filterCategories,
-    fmtDate, isTopicPicked, looksLikeAccountLink, pickedInBranch, reasonsOfAudience, requestRoute, requestTitle, saveLabel,
+    callerOptions, cardAudience, errorText, fmtDate, looksLikeAccountLink, reasonsOfAudience, requestTitle,
     tezNotice, toggleTopic, topicLabel, topicsOfAudience, topicsPayload,
 } from '../components/client_cards/cardRules';
+import { mainButtonLabel } from '../components/client_cards/cardRequestDraft';
+import CardRequests from './CardRequests';
 import { RequestBadge } from '../components/client_cards/ui';
 import { KAZAKHSTAN_CITY_OPTIONS } from '../utils/kazakhstanCities';
 
 const AUTOSAVE_MS = 700;
-// С какого числа причин показывать поиск по ним: короткий список видно и так.
-const SEARCH_FROM = 9;
 
-/* Уровень дерева причин (владелец, 13.11.2026: основная причина → подтема 1-го уровня →
-   подтема 2-го уровня → …). Последний уровень ветки — плитками: их видно разом, выбор в
-   одно нажатие. Уровень, где у причин есть свои подтемы, — строками: ветка раскрывается,
-   причина без подтем отмечается галочкой. На уровне открыта одна ветка; при поиске — все.
-   branch — узлы от основной причины до родителя этого уровня. */
-function ReasonLevel({ nodes, branch = [], openPath, searching, topics, limit, onOpen, onToggle }) {
-    const depth = branch.length;
-    const full = !canAddTopic(topics, limit);
-    if (depth > 0 && nodes.every((node) => !(node.children || []).length)) {
-        return (
-            <div className="flex flex-wrap gap-1.5 px-2.5 pb-2 pt-1">
-                {nodes.map((node) => {
-                    const picked = isTopicPicked(topics, [...branch, node]);
-                    return (
-                        <button key={node.id} type="button" aria-pressed={picked} disabled={!picked && full}
-                                onClick={() => onToggle([...branch, node])}
-                                className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] ring-1 ring-inset transition active:scale-[0.98] disabled:opacity-40 ${
-                                    picked ? 'bg-blue-50 font-medium text-blue-700 ring-blue-200' : 'bg-slate-100 text-slate-700 ring-transparent hover:bg-slate-200'}`}>
-                            {picked && <Check size={13} className="shrink-0 text-blue-600" aria-hidden="true" />}
-                            {node.title}
-                        </button>
-                    );
-                })}
-            </div>
-        );
-    }
+/* Плашка выбранной причины: появляется мягко, «×» убирает причину. */
+function TopicChip({ topic, onRemove }) {
+    const ref = useAppear();
+    const label = topicLabel(topic);
     return (
-        <ul className={depth ? 'mb-1 ml-3 space-y-0.5 border-l border-slate-200 pl-1.5' : 'space-y-0.5'}>
-            {nodes.map((node) => {
-                const children = node.children || [];
-                const path = [...branch, node];
-                if (!children.length) {
-                    const picked = isTopicPicked(topics, path);
-                    return (
-                        <li key={node.id}>
-                            <button type="button" aria-pressed={picked} disabled={!picked && full} onClick={() => onToggle(path)}
-                                    className={`flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left text-[13.5px] transition disabled:opacity-40 ${
-                                        picked ? 'bg-blue-50 font-medium text-blue-800' : 'text-slate-800 hover:bg-slate-50'}`}>
-                                <span className="min-w-0 truncate">{node.title}</span>
-                                {picked && <Check size={15} className="shrink-0 text-blue-600" />}
-                            </button>
-                        </li>
-                    );
-                }
-                const open = searching || openPath[depth] === node.id;
-                const count = pickedInBranch(topics, node);
-                return (
-                    <li key={node.id}>
-                        <button type="button" aria-expanded={open} onClick={() => onOpen(depth, node.id)}
-                                className="flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left text-[13.5px] text-slate-800 hover:bg-slate-50">
-                            <span className="min-w-0 truncate">{node.title}</span>
-                            <span className="flex shrink-0 items-center gap-1.5">
-                                {count > 0 && <span className="rounded-full bg-blue-600 px-1.5 text-[11px] font-semibold tabular-nums text-white">{count}</span>}
-                                <ChevronDown size={15} className={`text-slate-400 transition-transform ${open ? 'rotate-180' : ''}`} />
-                            </span>
-                        </button>
-                        {open && (
-                            <ReasonLevel nodes={children} branch={path} openPath={openPath} searching={searching}
-                                         topics={topics} limit={limit} onOpen={onOpen} onToggle={onToggle} />
-                        )}
-                    </li>
-                );
-            })}
-        </ul>
+        <span ref={ref}
+              className="inline-flex max-w-full items-center gap-1 rounded-lg bg-blue-50 py-1 pl-2 pr-1 text-[12.5px] font-medium text-blue-700 ring-1 ring-inset ring-blue-200">
+            <Check size={13} className="shrink-0 text-blue-600" aria-hidden="true" />
+            <span className="min-w-0 break-words">{label}</span>
+            <button type="button" aria-label={`Убрать причину «${label}»`} onClick={onRemove}
+                    className="grid h-5 w-5 shrink-0 place-items-center rounded-md text-blue-400 transition-colors duration-200 hover:bg-blue-100 hover:text-blue-700">
+                <X size={12} />
+            </button>
+        </span>
     );
 }
 
@@ -232,13 +187,13 @@ export default function CallCard({
     const [link, setLink] = useState('');
     const [linkOpen, setLinkOpen] = useState(false);
     const [busy, setBusy] = useState('');
-    const [query, setQuery] = useState('');
-    // Раскрытая ветка причин: id по уровням, [основная, подтема 1-го уровня, …].
-    const [openPath, setOpenPath] = useState([]);
     // Кто звонит, если это называет оператор: при «Аккаунта нет» — водитель, клиент или
     // третье лицо; при выбранном аккаунте — «звонит не он сам, а третье лицо». '' — не называл.
     const [callerKind, setCallerKind] = useState('');
-    const [composer, setComposer] = useState(false);
+    // Запросы, которые уйдут главной кнопкой, и чего в них не хватает (CardRequests).
+    const [pending, setPending] = useState([]);
+    const [requestProblems, setRequestProblems] = useState({});
+    const requestsRef = useRef(null);
 
     const draftRef = useRef({ topics, comment });
     draftRef.current = { topics, comment };
@@ -253,8 +208,6 @@ export default function CallCard({
         setCity(card.city || '');
         setLink('');
         setLinkOpen(false);
-        setQuery('');
-        setOpenPath([]);
         setCallerKind('');
         dirtyRef.current = false;
         // Только смена карточки: правки сервера в той же карточке черновик не перезаписывают.
@@ -319,11 +272,28 @@ export default function CallCard({
         await run('city', () => api.saveCard(cardId, { city: value }));
     };
 
+    // Главная кнопка: сначала уходят запросы карточки (если есть), потом карточка сохраняется.
+    // Запрос не ушёл — карточка остаётся открытой, у полей видно, чего не хватает.
     const complete = async () => {
         if (busy) return;
         setBusy('complete');
         try {
             if (!(await flush())) return;
+            if (pending.length && requestsRef.current) {
+                const result = await requestsRef.current.send();
+                if (result.created.length) {
+                    const named = result.created.map(({ request }) => `№${request.id}${request.destination_title ? ` в «${request.destination_title}»` : ''}`);
+                    toast(result.created.length > 1 ? `Отправлены запросы ${named.join(', ')}` : `Запрос ${named[0]} отправлен`, 'success');
+                    const failed = result.created.find((item) => item.delivery_error);
+                    if (failed) toast(`Запрос создан, но не дошёл до Telegram-группы: ${failed.delivery_error}`, 'error');
+                    const { data } = await api.cardBundle(cardId);
+                    onBundle(data);
+                }
+                if (!result.ok) {
+                    if (result.error) toast(result.error, 'error');
+                    return;
+                }
+            }
             const { data } = await api.completeCard(cardId);
             onBundle(data);
             onCompleted(data);
@@ -334,11 +304,6 @@ export default function CallCard({
         }
     };
 
-    const openComposer = async () => {
-        // Причина уходит в сообщение группе из сохранённой карточки — сначала дописываем черновик.
-        if (await flush()) setComposer(true);
-    };
-
     // У водителей, клиентов и третьих лиц свои причины. Карточка открывает ветку выбранного
     // аккаунта; звонит не он сам — оператор переключает на «Третье лицо». При «Аккаунта нет»
     // звонящего называет оператор. Переключателя нет, когда выбирать не из чего.
@@ -347,10 +312,6 @@ export default function CallCard({
     const audience = cardAudience({
         options: whoOptions, picked: callerKind, topics, categories: boot.categories, accountKind });
     const reasons = useMemo(() => reasonsOfAudience(boot.categories, audience), [boot.categories, audience]);
-    const categories = useMemo(() => filterCategories(reasons, query), [reasons, query]);
-    // Куда уйдёт запрос по выбранной причине — кнопка называет отдел (дерево — целиком, не отфильтрованное поиском).
-    const route = useMemo(() => requestRoute(topics, boot.categories, boot.destinations),
-        [topics, boot.categories, boot.destinations]);
     // Аккаунт сменили с водителя на клиента (или наоборот) — причины чужой ветки уходят и с
     // экрана: сервер снял их с карточки в том же действии.
     useEffect(() => {
@@ -364,21 +325,17 @@ export default function CallCard({
     // причин сброс зависеть не должен: страница перечитывает его в фоне раз в 45 секунд, и
     // выбранное «Третье лицо» само возвращалось бы к ветке аккаунта.
     useEffect(() => { setCallerKind(''); }, [accountKind]);
-    useEffect(() => { setOpenPath([]); }, [audience]);
     // Город, записанный раньше и не входящий в справочник, остаётся в списке — иначе он бы пропал с экрана.
     const cityOptions = useMemo(() => (
         city && !KAZAKHSTAN_CITY_OPTIONS.some((option) => option.value === city)
             ? [{ value: city, label: city }, ...KAZAKHSTAN_CITY_OPTIONS] : KAZAKHSTAN_CITY_OPTIONS
     ), [city]);
-    const total = useMemo(() => countReasons(reasons), [reasons]);
-    // Нажали на ветку: открытую — свернуть, другую — открыть вместо соседней на этом уровне.
-    const openBranch = (depth, id) => setOpenPath((prev) => (
-        prev[depth] === id ? prev.slice(0, depth) : [...prev.slice(0, depth), id]));
     // Оператор отметил «Аккаунта нет» — дальше карточка идёт так же, как с аккаунтом.
     const noAccount = Boolean(card.no_account) && !account;
     const personKnown = Boolean(account) || noAccount;
     const missing = !personKnown ? 'Выберите аккаунт или отметьте «Аккаунта нет»'
         : !topics.length ? 'Выберите причину обращения' : '';
+    const requestMissing = Object.keys(requestProblems).length;
     // Город отдал сам Тез — поля «Город» нет. Тез ответил без города — город указывает оператор
     // и может исправить ошибку (сервер отличает одно от другого: city_from_tez).
     const cityKnownFromTez = Boolean(account?.city_from_tez && account?.city);
@@ -480,30 +437,18 @@ export default function CallCard({
                             </span>
                         )}
                     </div>
-                    <div className={`${iosCard} space-y-2 p-3`}>
-                        {topics.length > 0 && (
-                            <div className="flex flex-wrap gap-1.5">
-                                {topics.map((topic) => (
-                                    <span key={`${topic.category_id}:${topic.subcategory_id ?? 0}`}
-                                          className="inline-flex max-w-full items-center gap-1 rounded-lg bg-blue-50 py-1 pl-2 pr-1 text-[12.5px] font-medium text-blue-700 ring-1 ring-inset ring-blue-200">
-                                        <Check size={13} className="shrink-0 text-blue-600" aria-hidden="true" />
-                                        <span className="min-w-0 break-words">{topicLabel(topic)}</span>
-                                        <button type="button" aria-label={`Убрать причину «${topicLabel(topic)}»`}
-                                                onClick={() => edit(setTopics)(topics.filter((item) => item !== topic))}
-                                                className="grid h-5 w-5 shrink-0 place-items-center rounded-md text-blue-400 hover:bg-blue-100 hover:text-blue-700">
-                                            <X size={12} />
-                                        </button>
-                                    </span>
-                                ))}
-                            </div>
-                        )}
-                        {total >= SEARCH_FROM && (
-                            <label className="relative block">
-                                <Search size={14} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" aria-hidden="true" />
-                                <input value={query} onChange={(event) => setQuery(event.target.value)}
-                                       placeholder="Найти причину" className={`${iosInput} py-2 pl-8`} />
-                            </label>
-                        )}
+                    <div className={`${iosCard} p-3`}>
+                        {/* Выбранные причины — плашками над выбором; ряд вырастает плавно, без скачка. */}
+                        <AutoHeight>
+                            {topics.length > 0 && (
+                                <div className="flex flex-wrap gap-1.5 pb-2">
+                                    {topics.map((topic) => (
+                                        <TopicChip key={`${topic.category_id}:${topic.subcategory_id ?? 0}`} topic={topic}
+                                                   onRemove={() => edit(setTopics)(topics.filter((item) => item !== topic))} />
+                                    ))}
+                                </div>
+                            )}
+                        </AutoHeight>
                         {!boot.categories?.length && (
                             <p className="text-[12.5px] text-slate-500">
                                 Причины ещё не заведены — их добавляет руководитель в разделе «Запросы КЦ» → «Настройки».
@@ -517,22 +462,25 @@ export default function CallCard({
                                 Причины для {AUDIENCES.find((item) => item.value === audience)?.many} ещё не заведены — их добавляет руководитель в разделе «Запросы КЦ» → «Настройки».
                             </p>
                         )}
-                        {reasons.length > 0 && !categories.length && (
-                            <p className="text-[12.5px] text-slate-500">Такой причины нет.</p>
+                        {reasons.length > 0 && (
+                            <ReasonPicker reasons={reasons} topics={topics} limit={topicsLimit}
+                                          resetKey={`${cardId}:${audience}`}
+                                          onToggle={(branch) => edit(setTopics)(toggleTopic(topics, branch, topicsLimit))} />
                         )}
-                        <ReasonLevel nodes={categories} openPath={openPath} searching={Boolean(query)} topics={topics}
-                                     limit={topicsLimit} onOpen={openBranch}
-                                     onToggle={(branch) => edit(setTopics)(toggleTopic(topics, branch, topicsLimit))} />
                     </div>
                 </section>
             )}
 
             {personKnown && (
-                <section className="space-y-1.5">
-                    <div className={iosGroupLabel}>Комментарий</div>
+                <section className="space-y-1.5" data-field="body">
+                    <div className={iosGroupLabel}>
+                        Комментарий
+                        {pending.length > 0 && <span className="ml-1.5 font-normal normal-case tracking-normal text-slate-400">· уйдёт и в запрос</span>}
+                    </div>
                     <textarea value={comment} onChange={(event) => edit(setComment)(event.target.value)}
                               rows={3} maxLength={limits.comment || 4000} placeholder="Что сказал человек и чем закончился разговор"
-                              className={`${iosInput} resize-y bg-white ring-1 ring-slate-200/70`} />
+                              className={`${iosInput} resize-y bg-white ${requestProblems.body ? 'ring-2 ring-rose-300' : 'ring-1 ring-slate-200/70'}`} />
+                    {requestProblems.body && <p className="px-1 text-[12px] text-rose-600">{requestProblems.body}</p>}
                 </section>
             )}
 
@@ -560,29 +508,34 @@ export default function CallCard({
                             ))}
                         </ul>
                     )}
-                    <button type="button" onClick={openComposer} className={`${iosBtnSecondary} w-full`}>
-                        <Send size={14} /> {composerButtonLabel(boot.destinations, route, topics.length)}
-                    </button>
                 </section>
+            )}
+
+            {personKnown && (
+                // Блок запроса появляется и убирается плавно — то, что ниже, не прыгает.
+                <AutoHeight>
+                    <CardRequests ref={requestsRef} api={api} card={card} topics={topics} categories={boot.categories}
+                                  destinations={boot.destinations} destinationRequired={Boolean(boot.destination_required)}
+                                  defaultDestinationId={boot.default_destination_id ?? null} limits={limits} comment={comment}
+                                  requests={requests} onOpenRequest={onOpenRequest} onPending={setPending} onProblems={setRequestProblems} />
+                </AutoHeight>
             )}
 
             {/* ── Низ окна: чего не хватает и главная кнопка ────────────────── */}
             <div className="fixed inset-x-0 bottom-0 z-20 border-t border-slate-200/70 bg-white/90 px-4 py-3 backdrop-blur">
                 <div className="mx-auto flex w-full max-w-2xl items-center gap-3">
-                    <span className="min-w-0 flex-1 text-[12px] text-slate-500">{missing}</span>
+                    {requestMissing > 0 ? (
+                        <span className="min-w-0 flex-1 text-[12.5px] font-medium text-rose-600">Не хватает: {requestMissing}</span>
+                    ) : (
+                        <span className="min-w-0 flex-1 text-[12px] text-slate-500">{missing}</span>
+                    )}
                     <button type="button" onClick={complete} disabled={Boolean(missing) || busy === 'complete'} className={iosBtnPrimary}>
                         {busy === 'complete' ? <Loader2 size={15} className="animate-spin" /> : <Check size={15} />}
-                        {saveLabel(card)}
+                        {mainButtonLabel(pending, card)}
                     </button>
                 </div>
             </div>
 
-            <RequestComposer open={composer} onClose={() => setComposer(false)} api={api} card={{ ...card, topics }}
-                             account={account} destinations={boot.destinations} limits={limits} toast={toast}
-                             destinationRequired={Boolean(boot.destination_required)} onOpenRequest={onOpenRequest}
-                             defaultDestinationId={boot.default_destination_id ?? null} comment={comment}
-                             categories={boot.categories}
-                             onCreated={() => api.cardBundle(cardId).then(({ data }) => onBundle(data)).catch(() => {})} />
             {done && <span className="sr-only">Карточка заполнена</span>}
         </div>
     );

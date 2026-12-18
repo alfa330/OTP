@@ -806,18 +806,23 @@ def card_requests(cursor, card_ids):
     ids = sorted({int(x) for x in card_ids if x})
     if not ids:
         return {}
+    # Тип, ответственный и причина — строке запроса в карточке звонка; по причине карточка не
+    # предлагает второй запрос (18.12.2026, запрос прямо в карточке).
     cursor.execute("""
         SELECT r.card_id, r.id, r.destination_title, r.status, r.stage, r.delivery_status, r.created_at,
-               r.last_inbound_at
+               r.last_inbound_at, r.type_title, r.assignee_name, r.topic_category_id, r.topic_subcategory_id
           FROM client_card_requests r
          WHERE r.card_id = ANY(%s)
          ORDER BY r.id
     """, (ids,))
     result = {}
-    for card_id, request_id, title, status, stage, delivery, created_at, inbound_at in cursor.fetchall():
+    for (card_id, request_id, title, status, stage, delivery, created_at, inbound_at, type_title, assignee_name,
+         topic_category_id, topic_subcategory_id) in cursor.fetchall():
         result.setdefault(int(card_id), []).append({
             'id': int(request_id), 'destination_title': title, 'status': status, 'stage': stage,
-            'delivery_status': delivery, 'created_at': created_at, 'last_inbound_at': inbound_at})
+            'delivery_status': delivery, 'created_at': created_at, 'last_inbound_at': inbound_at,
+            'type_title': type_title, 'assignee_name': assignee_name,
+            'topic_category_id': topic_category_id, 'topic_subcategory_id': topic_subcategory_id})
     return result
 
 

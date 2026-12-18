@@ -2610,6 +2610,10 @@ def test_api_request_per_reason(api):
     assert status == 201 and second['request']['topic_title'] == 'Заказы → Отмена заказа'
     assert (second['request']['topic_category_id'], second['request']['topic_subcategory_id']) == (w.orders, w.cancel)
     assert first['request']['id'] != second['request']['id']
+    # Карточка знает, по какой причине ушёл каждый её запрос, — второй по той же не предлагает (18.12.2026).
+    status, bundle = api.get('/cards/%d' % card_id)
+    assert status == 200 and [(item['topic_category_id'], item['topic_subcategory_id']) for item in bundle['requests']] == [
+        (w.orders, w.no_orders), (w.orders, w.cancel)]
     # Без причины — первая причина карточки, как до 17.12.
     status, plain = api.post('/requests', json={'card_id': card_id, 'body': 'Ещё вопрос по заказу'})
     assert status == 201 and plain['request']['topic_subcategory_id'] == w.no_orders

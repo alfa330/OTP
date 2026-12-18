@@ -180,7 +180,10 @@ def public_card_request(item, labels=None):
             'stage': item.get('stage'), 'stage_label': rules.stage_label(item.get('stage'), labels),
             'delivery_status': item.get('delivery_status'), 'created_at': _iso(item.get('created_at')),
             'last_inbound_at': _iso(item.get('last_inbound_at')),
-            'type_title': item.get('type_title'), 'assignee_name': item.get('assignee_name')}
+            'type_title': item.get('type_title'), 'assignee_name': item.get('assignee_name'),
+            # По какой причине карточки ушёл запрос: карточка не предлагает второй по той же
+            # (18.12.2026, запрос прямо в карточке звонка).
+            'topic_category_id': item.get('topic_category_id'), 'topic_subcategory_id': item.get('topic_subcategory_id')}
 
 
 def _due_view(item, now):

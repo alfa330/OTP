@@ -652,7 +652,10 @@ export default function ClientCardEmbed() {
 
             <main className={`min-h-0 flex-1 ${tab === 'requests' ? '' : 'overflow-y-auto'}`}>
                 {tab === 'card' && (
-                    <div className="mx-auto w-full max-w-2xl px-4 pt-4">
+                    // Без якоря прокрутки браузера: блоки карточки звонка растут и сжимаются анимацией
+                    // (client_cards/motion.jsx), а якорь — эта обёртка — «возвращал» прокрутку рывком:
+                    // при выборе причины внизу карточки страница прыгала на 43 px (замер кадров 18.12.2026).
+                    <div className="mx-auto w-full max-w-2xl px-4 pt-4" style={{ overflowAnchor: 'none' }}>
                         {current ? (
                             <CallCard key={`${card.id}:${current.draftKey || 0}`} api={api} bundle={current.bundle} boot={boot}
                                       toast={toast} onBundle={applyBundle} onCompleted={onCompleted}

@@ -479,8 +479,9 @@ test('карточка звонка: строка «Аккаунта нет» в
   assert.match(card, /const personKnown = Boolean\(account\) \|\| noAccount;/);
   // Отметка ставится своей ручкой, снимается обычным «снять выбор аккаунта».
   assert.match(card, /noAccount \? api\.chooseAccount\(cardId, null\) : api\.noAccount\(cardId\)/);
-  // Причины, комментарий и запрос в отдел открываются по personKnown, а не только по аккаунту.
-  assert.equal((card.match(/\{personKnown && \(/g) || []).length, 3);
+  // Причины, комментарий, ушедшие запросы и запрос в отдел (18.12.2026 — прямо в карточке) открываются
+  // по personKnown, а не только по аккаунту.
+  assert.equal((card.match(/\{personKnown && \(/g) || []).length, 4);
   assert.doesNotMatch(card, /\{account && \(\n\s*<section/);
   // Город — только у аккаунта: у звонившего без аккаунта его нет.
   assert.match(card, /\{account && !cityKnownFromTez && \(/);
