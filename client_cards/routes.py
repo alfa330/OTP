@@ -1434,6 +1434,8 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
                                               direction=direction, channel=item) for item in channels}
                 data['card_list'] = queries.report_card_list(cursor, department_id, date_from=start, date_to=end,
                                                              direction=direction, channel=channel)
+                data['reason_phones'] = queries.reason_phones(cursor, department_id, date_from=start, date_to=end,
+                                                              direction=direction, channel=channel)
             names = queries.departments(cursor, [department_id])
         return department_id, date_from, date_to, data, _with_direction(names[0]['name'] if names else '')
 
@@ -1533,7 +1535,8 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
         stream = report_xlsx.build_workbook(
             data, department_name=name, date_from=date_from, date_to=date_to,
             generated_by=ctx['name'], generated_at=rules.now_almaty(),
-            pivots=data.pop('pivots'), card_list=data.pop('card_list'), channels=data.pop('channels'))
+            pivots=data.pop('pivots'), card_list=data.pop('card_list'), channels=data.pop('channels'),
+            reason_phones=data.pop('reason_phones'))
         logging.info('client_cards: выгрузка отчёта %s..%s — %s', date_from, date_to, ctx.get('name'))
         return send_file(stream, mimetype=XLSX_MIME, as_attachment=True,
                          download_name=report_xlsx.report_filename(name, date_from, date_to))

@@ -185,32 +185,39 @@ def test_no_account_mark_stands_for_the_account_but_not_for_the_topic():
     assert rules.void_on_end(marked)
 
 
-def test_summary_rows_letters_and_formulas_agree():
-    """Буквы строк «Сводки» идут подряд, а формулы в подписях ссылаются на существующие строки."""
-    import re
-
+def test_summary_rows_short_and_clear():
+    """«Сводка» (владелец, 18.12.2026: «сделай его читабельным, коротко и понятно»): короткие подписи без букв
+    и формул, звонки — подстроками под «Звонков», время — коротко; по веткам делятся только строки, что
+    считаются по заполненным карточкам; у блока чатов нет звонков, срока и времени на карточку."""
     from client_cards import report
     totals = {'calls': 10, 'done': 8, 'pending': 2, 'incoming': 7, 'outgoing': 3, 'drivers': 5, 'clients': 2,
               'no_account': 1, 'people': 9, 'avg_wrapup_sec': 41.0, 'late': 2}
-    rows = report.summary_rows({'totals': totals, 'requests': {'total': 3, 'active': 1, 'avg_first_reply_sec': 600}})
-    letters = [row[0] for row in rows]
-    assert letters == list('АБВГДЕЖЗИКЛМНОПР')
-    by_letter = {row[0]: row for row in rows}
-    # Ссылки на строки: «(из Б)», «= Б ÷ А», «А = Б + В».
-    refs = re.compile(r'(?:\(из |[=÷+] )([А-Я])(?![А-Яа-яё])|(?:^|\. )([А-Я]) = ')
-    found = 0
-    for letter, label, _value, _format, note in rows:
-        for text in (label, note):
-            for first, second in refs.findall(text):
-                found += 1
-                assert (first or second) in by_letter, (letter, text)
-    assert found >= 15
-    assert by_letter['И'][1:3] == ('Обращений без аккаунта (из Б)', 1)
-    assert by_letter['Ж'][2] + by_letter['З'][2] + by_letter['И'][2] == by_letter['Б'][2]
-    assert 'Б = Ж + З + И' in by_letter['И'][4]
-    assert by_letter['М'][1] == 'Доля сохранённых позже срока = Л ÷ Б' and by_letter['Л'][2] == 2
-    assert by_letter['П'][1] == 'Из них без решения (из О)' and by_letter['О'][2] == 3
-
+    requests = {'total': 3, 'active': 1, 'avg_first_reply_sec': 600}
+    rows = report.summary_rows({'totals': totals, 'requests': requests})
+    by = {label.strip('\u2003'): (value, number_format, key) for label, value, number_format, key in rows}
+    assert list(by) == ['Звонков', 'входящих звонков', 'исходящих звонков', 'Заполнено карточек', 'Не заполнено',
+                        'Доля заполненных', 'Без аккаунта в Тез', 'Разных людей', 'Сохранено позже срока',
+                        'Доля позже срока', 'Время на карточку, в среднем', 'Запросов в отделы', 'из них без решения',
+                        'Первый ответ отдела, в среднем']
+    # Подстроки — с отступом в тексте: отступ ячейки просмотр файлов не рисует.
+    assert [label for label, *_rest in rows if label.startswith(report.SUB)] == [
+        report.SUB + 'входящих звонков', report.SUB + 'исходящих звонков', report.SUB + 'из них без решения']
+    assert by['Звонков'][0] == by['входящих звонков'][0] + by['исходящих звонков'][0] == 10
+    assert by['Заполнено карточек'][0] + by['Не заполнено'][0] == by['Звонков'][0]
+    assert by['Доля заполненных'][:2] == (0.8, report.PERCENT) and by['Без аккаунта в Тез'][0] == 1
+    assert by['Время на карточку, в среднем'][0] == '41 с' and by['Первый ответ отдела, в среднем'][0] == '10 мин'
+    assert [label for label, (_value, _format, key) in by.items() if key] == [
+        'Заполнено карточек', 'Разных людей', 'Сохранено позже срока', 'Доля позже срока',
+        'Время на карточку, в среднем', 'Запросов в отделы', 'из них без решения', 'Первый ответ отдела, в среднем']
+    with_chats = [label.strip('\u2003') for label, *_rest in report.summary_rows(
+        {'totals': dict(totals, calls=12, chats=2), 'requests': requests})]
+    assert with_chats[:4] == ['Обращений', 'входящих звонков', 'исходящих звонков', 'из чатов']
+    chat_block = [label.strip('\u2003') for label, *_rest in report.summary_rows(
+        {'totals': dict(totals, chats=2), 'requests': requests}, rules.CHANNEL_CHAT)]
+    assert chat_block[0] == 'Обращений' and not {'входящих звонков', 'Сохранено позже срока',
+                                                 'Время на карточку, в среднем'} & set(chat_block)
+    assert [report._duration(value) for value in (None, 45, 127, 600, 754, 3600, 8100, 22512)] == [
+        '—', '45 с', '2 мин 7 с', '10 мин', '12 мин', '1 ч', '2 ч 15 мин', '6 ч 15 мин']
 
 TREE = {
     1: {'parent_id': None, 'is_active': True, 'has_children': True},
@@ -465,8 +472,9 @@ def _report_data(done=5):
 
 
 def test_report_city_themes_sheet_like_owner_pivot():
-    """Лист «Темы по городам»: по ветке — «Основные темы» и «Тематика запросов», города столбцами по
-    убыванию, «Итог» справа, «Общий итог» снизу; тематика — в цветах шкалы, не-города — серым."""
+    """Лист «Темы по городам · линия» — 1 в 1 как сводная владельца «Типы обращений (водители) за 01.12.2026»:
+    жёлтый заголовок блока на всю ширину, голубая шапка и «Общий итог», числа по центру, сетка; «Тематика запросов»
+    — сразу под «Основными темами», в цветах шкалы Excel; пояснений текстом нет; канал без обращений — без листа."""
     from openpyxl import load_workbook
     from client_cards import report
     index = _pivot_index()
@@ -480,37 +488,38 @@ def test_report_city_themes_sheet_like_owner_pivot():
     day = datetime(2026, 12, 1).date()
     book = load_workbook(report.build_workbook(_report_data(), department_name='Тез КЦ', date_from=day, date_to=day,
                                                pivots=pivots, card_list=([], {}, {}, False)))
-    assert book.sheetnames == [report.SHEET_SUMMARY, report.SHEET_CITY_THEMES, report.SHEET_REASONS,
+    line_sheet = 'Темы по городам · линия'
+    assert book.sheetnames == [report.SHEET_SUMMARY, report.SHEET_RAW, line_sheet, report.SHEET_REASONS,
                                report.SHEET_CITIES, report.SHEET_DAYS, report.SHEET_OPERATORS, report.SHEET_LIST,
                                report.SHEET_NOTES]
-    sheet = book[report.SHEET_CITY_THEMES]
-    values = [[cell for cell in row] for row in sheet.iter_rows(values_only=True)]
-    assert values[0][0] == 'Темы по городам — Тез КЦ · 01.12.2026–01.12.2026'
-    rows = [[cell for cell in row if cell is not None] for row in values]
-    # Канал без обращений не показывается: раздел только у линии.
-    assert [report.CHANNEL_SECTION_TITLES[rules.CHANNEL_LINE]] in rows
-    assert [report.CHANNEL_SECTION_TITLES[rules.CHANNEL_CHAT]] not in rows
-    at = rows.index(['Основные темы — водители'])
-    assert rows[at + 1] == ['Основная тема', 'Кызылорда', 'Туркестан', 'Итог']
-    assert rows[at + 2:at + 6] == [['Консультация', 2, 2], ['Жалоба', 1, 1], ['Запрос в другие отделы', 1, 1],
-                                   ['Общий итог', 2, 1, 3]]
-    # Обращение 3 — с двумя темами: сумма столбца «Туркестан» больше итога, и это сказано.
-    assert 'входит в строки обеих' in rows[at + 6][0]
-    topics_at = rows.index(['Тематика запросов — водители'])
-    assert rows[topics_at + 1] == ['Тематика запроса', 'Кызылорда', 'Туркестан', 'Аккаунта нет', 'Итог']
-    assert rows[topics_at + 2:topics_at + 5] == [['Заказы не засчитываются в цели', 3, 1, 4],
-                                                 ['Другое', 1, 1, 2], ['Общий итог', 3, 2, 1, 6]]
-    header_row = topics_at + 2  # строки листа считаются с 1
-    fills = [sheet.cell(row=header_row + 1, column=column).fill.fgColor.rgb for column in (2, 3)]
-    assert fills == ['00' + report.SCALE_HIGH, '00' + report.SCALE_LOW]
-    assert sheet.cell(row=header_row + 2, column=4).font.color.rgb == '006B7280'
-    assert sheet.cell(row=header_row + 2, column=4).fill.fgColor.rgb in ('00000000', None)
-    assert rows.index(['Основные темы — клиенты']) > topics_at
-    assert any('запросов — 2' in str(row[0]) for row in rows if row)
+    sheet = book[line_sheet]
+    rows = [[cell for cell in row if cell is not None] for row in sheet.iter_rows(values_only=True)]
+    assert rows[:11] == [
+        ['Основные темы (водители) за 01.12.2026'],
+        ['Кызылорда', 'Туркестан', 'Итог'],
+        ['Консультация', 2, 2], ['Жалоба', 1, 1], ['Запрос в другие отделы', 1, 1], ['Общий итог', 2, 1, 3],
+        # «Тематика запросов» — сразу под «Основными темами», без пустой строки.
+        ['Тематика запросов (водители)'],
+        ['Кызылорда', 'Туркестан', 'Аккаунта нет', 'Итог'],
+        ['Заказы не засчитываются в цели', 3, 1, 4], ['Другое', 1, 1, 2], ['Общий итог', 3, 2, 1, 6]]
+    # Ветки — подряд, без пустых строк («убери пробелы между таблицами»).
+    assert rows[11] == ['Основные темы (клиенты) за 01.12.2026']
+    # Пояснений текстом нет — ни про двойной счёт, ни про причины вне справочника.
+    assert not [row for row in rows if row and isinstance(row[0], str) and ('строки обеих' in row[0] or 'Без причины' in row[0])]
+    # Вид — как у владельца: заголовок жёлтый на всю ширину блока, шапка и итог — голубые, числа по центру, сетка.
+    assert 'A1:D1' in [str(item) for item in sheet.merged_cells.ranges]
+    assert sheet['A1'].fill.fgColor.rgb == '00FFFF00' and sheet['A1'].font.bold
+    assert sheet['B2'].fill.fgColor.rgb == '00DCE6F1' and sheet['A6'].fill.fgColor.rgb == '00DCE6F1'
+    assert sheet['B3'].alignment.horizontal == 'center' and sheet['A3'].alignment.horizontal == 'left'
+    assert sheet['C4'].border.left.style == 'thin' and sheet['A2'].value is None
+    # Тематика — в цветах шкалы: наибольшее — красный, наименьшее — зелёный; «Итог» не красится.
+    assert [sheet.cell(row=9, column=column).fill.fgColor.rgb for column in (2, 3)] == [
+        '00' + report.SCALE_HIGH, '00' + report.SCALE_LOW]
+    assert sheet.cell(row=9, column=5).fill.fgColor.rgb in ('00000000', None)
     # Без pivots и card_list книга прежняя: старые выгрузки и тесты не меняются.
     plain = load_workbook(report.build_workbook(_report_data(), department_name='Тез КЦ', date_from=day, date_to=day))
-    assert report.SHEET_CITY_THEMES not in plain.sheetnames and report.SHEET_LIST not in plain.sheetnames
-
+    assert not [name for name in plain.sheetnames if name.startswith(report.SHEET_CITY_THEMES)]
+    assert report.SHEET_LIST not in plain.sheetnames and report.SHEET_RAW not in plain.sheetnames
 
 def test_channels_from_address():
     assert [rules.normalize_channel(value) for value in ('line', 'CHAT', ' chat ', 'in', '', None)] == [
@@ -526,8 +535,9 @@ def _audiences(*rows):
 
 
 def test_report_summary_split_by_audience_and_channel():
-    """«Сводка» (владелец, 18.12.2026): столбцы «Всего · Водители · Клиенты · Третьи лица» — у строк, что
-    считаются по заполненным карточкам; ниже — блоки линии и чатов, когда за период были оба канала."""
+    """«Сводка» (владелец, 18.12.2026: «читабельным, коротко и понятно, цветокоррекцию исправить») — блоками, как
+    его сводные: «Всего · Водители · Клиенты · Третьи лица» у строк заполненных карточек, у остальных — прочерк;
+    ниже — такие же блоки линии и чатов, когда за период были оба канала; столбца «Как считается» нет."""
     from openpyxl import load_workbook
     from client_cards import report
     data = _report_data(done=5)
@@ -543,33 +553,124 @@ def test_report_summary_split_by_audience_and_channel():
     book = load_workbook(report.build_workbook(data, department_name='Тез КЦ', date_from=day, date_to=day,
                                                channels={rules.CHANNEL_LINE: line, rules.CHANNEL_CHAT: chat}))
     sheet = book[report.SHEET_SUMMARY]
-    rows = [list(row) for row in sheet.iter_rows(min_row=4, values_only=True)]
-    assert rows[0][:7] == [None, 'Показатель', 'Всего', 'Водители', 'Клиенты', 'Третьи лица', 'Как считается']
-    assert rows[1][1] == 'Линия и чаты вместе'
-    lettered = {row[0]: row for row in rows if row[0]}
-    assert lettered['Б'][2:6] == [5, 4, 1, 0] and 'по ветке причины' in lettered['Б'][6]
-    assert lettered['А'][3:6] == ['—', '—', '—'] and lettered['К'][3:6] == [3, 1, 0]
-    assert lettered['М'][3:6] == [0.25, 0.0, '—']
-    assert lettered['Н'][3:6] == ['1 мин 30 с', '30 с', '—'] and lettered['Р'][3:6] == ['10 мин 00 с', '—', '—']
-    labels = [row[1] for row in rows]
-    line_at = labels.index(report.CHANNEL_SECTION_TITLES[rules.CHANNEL_LINE])
-    chat_at = labels.index(report.CHANNEL_SECTION_TITLES[rules.CHANNEL_CHAT])
-    assert [row[1] for row in rows[line_at + 1:line_at + 5]] == [
-        'Звонков с карточкой', 'Заполнено карточек', 'Не заполнено карточек', 'Доля заполненных']
-    assert rows[line_at + 1][2] == 5 and rows[line_at + 2][2:6] == [4, 3, 1, 0]
-    assert rows[chat_at + 1][1:3] == ['Обращений из чатов', 2] and rows[chat_at + 2][2:6] == [1, 1, 0, 0]
-    assert 'Входящих' not in [row[1] for row in rows[chat_at:]]
-    # Прочерк у неделимых строк — серым.
-    assert sheet.cell(row=6, column=4).font.color.rgb == '006B7280'
+    rows = [list(row) for row in sheet.iter_rows(values_only=True)]
+    assert rows[0][0] == 'Линия и чаты — Тез КЦ за 01.12.2026'
+    assert rows[1] == [None, 'Всего', 'Водители', 'Клиенты', 'Третьи лица']
+    by = {(row[0] or '').strip('\u2003'): row[1:] for row in rows[2:20] if row[0]}
+    assert by['Обращений'][0] == 7 and by['из чатов'][0] == 2
+    assert by['Заполнено карточек'] == [5, 4, 1, 0] and by['Не заполнено'] == [2, '—', '—', '—']
+    assert by['Разных людей'][1:] == [3, 1, 0] and by['Доля позже срока'][1:] == [0.25, 0.0, '—']
+    assert by['Время на карточку, в среднем'][1:] == ['1 мин 30 с', '30 с', '—']
+    assert by['Первый ответ отдела, в среднем'][1:] == ['10 мин', '—', '—']
+    titles = [row[0] for row in rows]
+    line_at, chat_at = titles.index('Линия — звонки'), titles.index('Чаты — переписки')
+    # Блоки — подряд, без пустых строк («убери пробелы между таблицами»).
+    assert rows[line_at - 1][0] == 'Первый ответ отдела, в среднем' and rows[line_at + 1] == rows[1]
+    assert rows[line_at + 2][:2] == ['Звонков', 5] and rows[chat_at + 2][:2] == ['Обращений', 2]
+    chat_labels = [(row[0] or '').strip('\u2003') for row in rows[chat_at:]]
+    assert 'Заполнено карточек' in chat_labels and not {'входящих звонков', 'Сохранено позже срока'} & set(chat_labels)
+    # Вид — как у владельца: жёлтый заголовок, голубая шапка, сетка, числа по центру; пояснений текстом нет.
+    assert sheet['A1'].fill.fgColor.rgb == '00FFFF00' and sheet['B2'].fill.fgColor.rgb == '00DCE6F1'
+    assert sheet['B3'].alignment.horizontal == 'center' and sheet['C3'].border.top.style == 'thin'
+    assert sheet.max_column == 5
 
-    # Один канал за период — без блоков, одной строкой: блоки повторили бы строки выше.
+    # Один канал за период — один блок: блоки каналов повторили бы его.
     data['totals'].update(chats=0)
     chat['totals'].update(calls=0, done=0, pending=0, chats=0)
     book = load_workbook(report.build_workbook(data, department_name='Тез КЦ', date_from=day, date_to=day,
                                                channels={rules.CHANNEL_LINE: line, rules.CHANNEL_CHAT: chat}))
-    labels = [row[1] for row in book[report.SHEET_SUMMARY].iter_rows(min_row=4, values_only=True)]
-    assert report.CHANNEL_SECTION_TITLES[rules.CHANNEL_LINE] not in labels and 'Линия и чаты вместе' not in labels
-    assert 'За период обращений только по каналу «Линия»: чаты — нет.' in labels
+    titles = [row[0] for row in book[report.SHEET_SUMMARY].iter_rows(values_only=True)]
+    assert titles[0] == 'Сводка — Тез КЦ за 01.12.2026' and 'Линия — звонки' not in titles
+
+
+def test_all_exports_in_owner_colours():
+    """«Сделай такую цветокоррекцию во всех досках» (владелец, 18.12.2026): на всех листах всех выгрузок вкладки
+    «Отчёт» шапка — голубая DCE6F1 с чёрным жирным текстом, прежней тёмной шапки 1F2937 нет нигде."""
+    from openpyxl import load_workbook
+    from client_cards import exports, report
+    day = datetime(2026, 12, 1).date()
+    index = _pivot_index()
+    themes, _ = rules.city_pivot([(2, 1, 'Кызылорда')], index, roots=True)
+    topics, _ = rules.city_pivot([(13, 1, 'Кызылорда')], index, roots=False)
+    data = _report_data()
+    data['days'] = [{'date': day, 'calls': 6, 'done': 5}]
+    data['operators'] = [{'id': 1, 'name': 'Анна', 'calls': 6, 'done': 5, 'pending': 1, 'late': 0, 'avg_wrapup_sec': 40}]
+    data['cities'] = [{'city': 'Кызылорда', 'count': 5}]
+    city_table = {'cities': [{'city': 'Кызылорда', 'count': 1}], 'total': 1, 'unknown': 0,
+                  'tree': [{'id': 1, 'title': 'Консультация', 'audience': 'driver', 'total': 1, 'cities': {'Кызылорда': 1},
+                            'children': []}]}
+    books = [
+        load_workbook(report.build_workbook(data, department_name='Тез КЦ', date_from=day, date_to=day,
+                                            pivots={rules.CHANNEL_LINE: {'themes': themes, 'topics': topics}},
+                                            card_list=([], {}, {}, False), reason_phones={})),
+        load_workbook(exports.build_registry_workbook([])),
+        load_workbook(exports.build_cities_workbook({'cards': city_table, 'requests': city_table}, department_name='Тез КЦ',
+                                                    date_from=day, date_to=day)),
+        load_workbook(exports.build_corrections_workbook({'operators': [], 'items': [], 'pairs': []},
+                                                         department_name='Тез КЦ', date_from=day, date_to=day)),
+    ]
+    for book in books:
+        for sheet in book.worksheets:
+            fills = {cell.fill.fgColor.rgb for cells in sheet.iter_rows() for cell in cells
+                     if cell.fill is not None and cell.fill.fill_type == 'solid'}
+            assert '001F2937' not in fills, sheet.title
+            heads = [cell for cells in sheet.iter_rows() for cell in cells
+                     if cell.fill is not None and cell.fill.fill_type == 'solid' and cell.fill.fgColor.rgb == '00DCE6F1'
+                     and cell.value]
+            if sheet.title != report.SHEET_NOTES:
+                assert heads and all(cell.font.bold for cell in heads), sheet.title
+
+def test_raw_summary_rows_one_per_reason():
+    """«Голая сводка» (владелец, 18.12.2026: «номер телефона, кто обращается, основная причина и т. д., по каждому
+    пройтись»): строка на обращение и причину, уровни причины — по колонкам; незаполненная карточка — одной строкой
+    без причины, даже если оператор уже что-то отметил; переписка — канал «Чат», входящая."""
+    from client_cards import report
+    moment = datetime(2026, 12, 18, 9, 41, 27)
+    cards = [
+        {'created_at': moment, 'phone': '77012345678', 'direction': 'in', 'status': 'done', 'account_id': 5,
+         'account_kind': 'driver', 'city': 'Кызылорда', 'operator_name': 'Анна',
+         'topics': [{'category_id': 10, 'path': ['Запрос в другие отделы', 'L2 (ООЗ)', 'Акции и цели']},
+                    {'category_id': 20, 'path': ['Жалоба']}]},
+        {'created_at': moment, 'phone': '77015550000', 'direction': 'chat', 'status': 'done', 'account_id': None,
+         'account_kind': 'none', 'city': None, 'operator_name': 'Борис',
+         'topics': [{'category_id': 30, 'path': ['Консультация', 'По регистрации']}]},
+        {'created_at': moment, 'phone': '77019990011', 'direction': 'out', 'status': 'open', 'account_id': None,
+         'account_kind': 'client', 'city': None, 'operator_name': 'Борис',
+         'topics': [{'category_id': 30, 'path': ['Консультация']}]},
+    ]
+    rows = report.raw_rows(cards, {5: {'tez_id': 70001}}, {10: 'driver', 20: 'driver', 30: 'client'})
+    assert [(row['values'], row['path']) for row in rows] == [
+        (['+7 701 234-56-78', 'Водитель'], ['Запрос в другие отделы', 'L2 (ООЗ)', 'Акции и цели']),
+        (['+7 701 234-56-78', 'Водитель'], ['Жалоба']),
+        (['+7 701 555-00-00', 'Клиент'], ['Консультация', 'По регистрации']),
+        (['+7 701 999-00-11', 'Клиент'], [report.LIST_NOT_DONE])]
+    assert rows[0]['tail'][:3] == ['Кызылорда', 'Линия', 'Входящий'] and rows[0]['tail'][5:] == [70001, 'Анна']
+    assert rows[2]['tail'][1:3] == ['Чат', 'Входящий'] and rows[2]['tail'][5] == rules.NO_ACCOUNT_LABEL
+    assert rows[3]['done'] is False and rows[3]['tail'][2] == 'Исходящий'
+    assert rows[0]['tail'][3] == moment.date() and rows[0]['tail'][4].strftime('%H:%M') == '09:41'
+    from openpyxl import load_workbook
+    day = moment.date()
+    book = load_workbook(report.build_workbook(_report_data(), department_name='Тез КЦ', date_from=day, date_to=day,
+                                               card_list=(cards, {5: {'tez_id': 70001}},
+                                                          {10: 'driver', 20: 'driver', 30: 'client'}, False)))
+    assert book.sheetnames[:2] == [report.SHEET_SUMMARY, report.SHEET_RAW]
+    sheet = book[report.SHEET_RAW]
+    assert [cell.value for cell in sheet[1]] == [
+        'Номер телефона', 'Кто обращается', 'Основная причина', 'Подтема 1-го уровня', 'Подтема 2-го уровня',
+        'Город', 'Канал', 'Направление', 'Дата', 'Время', 'ID водителя / клиента', 'Оператор']
+    assert [cell.value for cell in sheet[2]][:5] == ['+7 701 234-56-78', 'Водитель', 'Запрос в другие отделы', 'L2 (ООЗ)',
+                                                     'Акции и цели']
+    assert sheet['I2'].number_format == 'dd.mm.yyyy' and sheet['J2'].number_format == 'hh:mm'
+    assert sheet['A1'].fill.fgColor.rgb == '00DCE6F1' and sheet.auto_filter.ref == 'A1:L5' and sheet.max_row == 5
+
+def test_reason_phones_text():
+    """Номера строки «Причин» (владелец, 18.12.2026: «в листе причины нет номеров»): через запятую, повтор —
+    «×2», больше предела — «… и ещё N»."""
+    from client_cards import report
+    assert report.phones_text(['77012345678', '77019990011', '77012345678']) == '+7 701 234-56-78 ×2, +7 701 999-00-11'
+    assert report.phones_text([]) == ''
+    many = report.phones_text(['7701%07d' % index for index in range(report.PHONES_LIMIT + 5)])
+    assert many.endswith(' … и ещё 5') and many.count('+7') == report.PHONES_LIMIT
 
 def test_report_card_list_rows_have_phone():
     """«Список обращений»: номер телефона у каждого обращения, несколько причин — с новой строки,

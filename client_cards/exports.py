@@ -14,6 +14,7 @@
 """
 
 from io import BytesIO
+from statistics import median
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from openpyxl import Workbook
@@ -22,7 +23,9 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
 from . import rules
-from .report import BOLD, NOTE_FONT, PERCENT, TITLE_FONT, WRAP_TOP, _clean, _header, _widths
+from .report import (
+    BOLD, HEADER_FILL, NOTE_FONT, PERCENT, WRAP_TOP, _band, _clean, _grid, _header, _widths, scale_color,
+)
 
 DATE_FORMAT = 'dd.mm.yyyy'
 CITY_UNKNOWN = 'Город не указан'
@@ -73,12 +76,6 @@ def _save(workbook, sqrefs=None):
     return _suppress_number_as_text(stream, sqrefs) if sqrefs else stream
 
 
-def _title(sheet, text, note=''):
-    sheet.cell(row=1, column=1, value=_clean(text)).font = TITLE_FONT
-    if note:
-        sheet.cell(row=2, column=1, value=_clean(note)).font = NOTE_FONT
-
-
 # ─── «Реестр запросов» (для главы ООЗ) ───────────────────────────────────────
 
 # Колонки — те же, что в прежней выгрузке списка «Запросы», с правками владельца (18.12.2026): дата и время
@@ -87,11 +84,11 @@ def _title(sheet, text, note=''):
 # категория и тематика — разными колонками («в один столбец Финансовые запросы, рядом подтема»;
 # rules.registry_topic). Направление и источник — признаки запроса, которые в списке стоят пометкой.
 REGISTRY_COLUMNS = (
-    ('№ запроса', 10), ('Дата обращения', 11), ('Время обращения', 9), ('Кто обратился', 14),
+    ('№ запроса', 14), ('Дата обращения', 13), ('Время обращения', 12), ('Кто обратился', 15),
     ('ID водителя / клиента', 14), ('Имя', 26), ('Телефон', 16), ('Город', 15), ('Отдел', 16), ('Категория', 28),
-    ('Тематика', 34), ('Описание оператора', 56), ('Номер заказа', 14), ('Статус', 20), ('Ответственный', 26),
-    ('Оператор', 26), ('Итог / причина отмены', 40), ('Дата закрытия', 11), ('Время закрытия', 9),
-    ('Источник', 12), ('Направление', 13),
+    ('Тематика', 34), ('Описание оператора', 56), ('Номер заказа', 16), ('Статус', 20), ('Ответственный', 26),
+    ('Оператор', 26), ('Итог / причина отмены', 40), ('Дата закрытия', 13), ('Время закрытия', 12),
+    ('Источник', 13), ('Направление', 15),
 )
 _REGISTRY_TITLES = [title for title, _width in REGISTRY_COLUMNS]
 _REGISTRY_INDEX = {title: index + 1 for index, title in enumerate(_REGISTRY_TITLES)}
@@ -141,6 +138,7 @@ def build_registry_workbook(items, *, department_name='', date_from=None, date_t
                 cell.number_format = DATE_FORMAT
             elif column in _REGISTRY_TIMES and value is not None:
                 cell.number_format = TIME_FORMAT
+    _grid(sheet, 2, row_index, len(REGISTRY_COLUMNS))
     if row_index > 1:
         sheet.auto_filter.ref = 'A1:%s%d' % (get_column_letter(len(REGISTRY_COLUMNS)), row_index)
     period = (' · %s–%s' % (date_from.strftime('%d.%m.%Y'), date_to.strftime('%d.%m.%Y'))) if date_from and date_to else ''
@@ -158,10 +156,10 @@ def build_registry_workbook(items, *, department_name='', date_from=None, date_t
 
 # ─── «Тематика по городам» (для главы Тез КЦ) ────────────────────────────────
 
-# Тон ячейки — сколько обращений, как на экране (rules.heat_level): светлее — меньше, темнее — больше.
-HEAT_FILLS = {level: PatternFill('solid', fgColor=color)
-              for level, color in ((1, 'EFF6FF'), (2, 'DBEAFE'), (3, 'BFDBFE'), (4, '93C5FD'))}
-SECTION_FILL = PatternFill('solid', fgColor='F3F4F6')
+# Вид — как таблицы владельца (18.12.2026: «сделай такую цветокоррекцию во всех досках»): заголовок — жёлтой полосой,
+# шапка, ветки и «Всего» — голубым, сетка; число — в цветах трёхцветной шкалы Excel (report.scale_color): наименьшее —
+# зелёный, медиана — жёлтый, наибольшее — красный.
+SECTION_FILL = HEADER_FILL
 MUTED_FONT = Font(color='6B7280')
 
 
@@ -197,20 +195,21 @@ def city_rows(table):
 
 
 def _city_sheet(sheet, table, title, note):
-    _title(sheet, title, note)
-    sheet.cell(row=3, column=1, value=_clean(
-        'Цвет — сколько обращений: чем темнее, тем больше. Строки с подтемами сворачиваются кнопками «−» '
-        'слева.')).font = NOTE_FONT
+    """Лист «Тематика по городам»: жёлтый заголовок, сразу под ним шапка «Тематика | Всего | города…», ветки
+    «Водитель / Клиент» и итог — голубым, числа тем без подтем — в цветах шкалы; пояснения — под таблицей."""
     cities = city_columns(table)
     city_totals = {item['city']: item['count'] for item in table.get('cities') or []}
     rows = city_rows(table)
-    # Тон — у тем без подтем (у причины с подтемами число — их сумма), от самого большого из этих чисел.
-    peak = max([counts.get(city) or 0 for kind, _depth, _label, counts, _total, has_children in rows
-                if kind == 'topic' and not has_children for city in cities if city] or [0])
-    header_row = 4
+    last = len(cities) + 2
+    _band(sheet, 1, last, title)
+    header_row = 2
     _header(sheet, header_row, ['Тематика', TOTAL] + [city or CITY_UNKNOWN for city in cities])
     _widths(sheet, [56, 10] + [13] * len(cities))
     sheet.freeze_panes = sheet.cell(row=header_row + 1, column=3)
+    # Цвет — у тем без подтем (у причины с подтемами число — их сумма), по шкале из их чисел.
+    numbers = [counts.get(city) for kind, _depth, _label, counts, _total, has_children in rows
+               if kind == 'topic' and not has_children for city in cities if city and counts.get(city)]
+    scale = (min(numbers), median(numbers), max(numbers)) if numbers else None
     # Итог ветки — над её подтемами: так Excel сворачивает подтемы под строку причины.
     sheet.sheet_properties.outlinePr.summaryBelow = False
     row_index = header_row
@@ -218,7 +217,7 @@ def _city_sheet(sheet, table, title, note):
         row_index += 1
         first = sheet.cell(row=row_index, column=1, value=_clean(label if kind == 'section' else LEVEL_INDENT * depth + label))
         if kind == 'section':
-            for column in range(1, len(cities) + 3):
+            for column in range(1, last + 1):
                 sheet.cell(row=row_index, column=column).fill = SECTION_FILL
             first.font = BOLD
             continue
@@ -234,24 +233,25 @@ def _city_sheet(sheet, table, title, note):
             cell = sheet.cell(row=row_index, column=column, value=value)
             if not city:
                 cell.font = MUTED_FONT
-            elif value and not has_children:
-                level = rules.heat_level(value, peak)
-                if level:
-                    cell.fill = HEAT_FILLS[level]
+            elif value and not has_children and scale:
+                color = scale_color(value, *scale)
+                if color:
+                    cell.fill = PatternFill('solid', fgColor=color)
     row_index += 1
     sheet.cell(row=row_index, column=1, value=TOTAL).font = BOLD
     sheet.cell(row=row_index, column=2, value=table.get('total') or 0).font = BOLD
     for column, city in enumerate(cities, start=3):
         sheet.cell(row=row_index, column=column, value=city_totals.get(city) or 0).font = BOLD
-    for column in range(1, len(cities) + 3):
+    for column in range(1, last + 1):
         sheet.cell(row=row_index, column=column).fill = SECTION_FILL
+    _grid(sheet, header_row + 1, row_index, last)
+    notes = [note] if note else []
     if table.get('unknown'):
-        sheet.cell(row=row_index + 2, column=1, value=_clean(
-            'Без причины в справочнике: %d (запросы до 17.12.2026 или скрытая причина).' % table['unknown'])).font = NOTE_FONT
-    sheet.cell(row=row_index + 3, column=1, value=_clean(
-        'Число у причины с подтемами — обращения с любой её подтемой, без двойного счёта; обращение с двумя '
-        'причинами входит в строки обеих, поэтому сумма строк бывает больше итога.')).font = NOTE_FONT
-
+        notes.append('Без причины в справочнике: %d (запросы до 17.12.2026 или скрытая причина).' % table['unknown'])
+    notes.append('Число у причины с подтемами — обращения с любой её подтемой, без двойного счёта; обращение с двумя '
+                 'причинами входит в строки обеих, поэтому сумма строк бывает больше итога.')
+    for offset, text in enumerate(notes, start=2):
+        sheet.cell(row=row_index + offset, column=1, value=_clean(text)).font = NOTE_FONT
 
 def build_cities_workbook(data, *, department_name='', date_from=None, date_to=None, generated_by='',
                           generated_at=None):
@@ -289,12 +289,12 @@ def build_corrections_workbook(data, *, department_name='', date_from=None, date
 
     summary = workbook.active
     summary.title = 'По операторам'
-    _title(summary, 'Ошибки в категориях · %s %s' % (department_name, period), who)
-    _header(summary, 4, ['Оператор', 'Запросов за период', 'Исправлено', 'Доля исправленных',
+    _band(summary, 1, 7, 'Ошибки в категориях · %s %s' % (department_name, period))
+    _header(summary, 2, ['Оператор', 'Запросов за период', 'Исправлено', 'Доля исправленных',
                          'Частая ошибка: выбрал', 'Исправили на', 'Сколько раз'])
     _widths(summary, [30, 14, 13, 14, 40, 40, 12])
-    summary.freeze_panes = 'B5'
-    row_index = 4
+    summary.freeze_panes = 'B3'
+    row_index = 2
     for item in data.get('operators') or []:
         row_index += 1
         top = item.get('top_error') or {}
@@ -307,9 +307,12 @@ def build_corrections_workbook(data, *, department_name='', date_from=None, date
             cell.alignment = WRAP_TOP if column in (5, 6) else TOP
             if column == 4:
                 cell.number_format = PERCENT
+    _grid(summary, 3, row_index, 7)
     summary.cell(row=row_index + 2, column=1, value=_clean(
         'Доля — исправленные запросы оператора от всех его запросов за тот же период (C / B). Частая ошибка — '
         'пара «выбрал → исправили на», которая у оператора повторялась чаще других.')).font = NOTE_FONT
+    if who:
+        summary.cell(row=row_index + 3, column=1, value=_clean(who)).font = NOTE_FONT
 
     detail = workbook.create_sheet('Исправления')
     _header(detail, 1, ['Дата', 'Время', '№ запроса', 'Оператор', 'Где в дереве причин', 'Оператор выбрал',
@@ -331,6 +334,7 @@ def build_corrections_workbook(data, *, department_name='', date_from=None, date
                 cell.number_format = DATE_FORMAT
             elif column == 2 and value is not None:
                 cell.number_format = TIME_FORMAT
+    _grid(detail, 2, row_index, 8)
     if row_index > 1:
         detail.auto_filter.ref = 'A1:H%d' % row_index
 
@@ -346,6 +350,7 @@ def build_corrections_workbook(data, *, department_name='', date_from=None, date
                            else (person.get('name') or '—') for person in item.get('operators') or [])
         for column, value in enumerate([where, before, after, item.get('count') or 0, people], start=1):
             pairs.cell(row=row_index, column=column, value=_clean(value)).alignment = WRAP_TOP if column != 4 else TOP
+    _grid(pairs, 2, row_index, 5)
     for sheet in (summary, detail, pairs):
         for column in range(1, sheet.max_column + 1):
             sheet.column_dimensions[get_column_letter(column)].bestFit = False

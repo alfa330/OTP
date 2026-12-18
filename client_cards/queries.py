@@ -2511,6 +2511,26 @@ def city_pivots(cursor, department_id, *, date_from, date_to, direction=None, ch
     return {'themes': themes, 'topics': topics, 'themes_unknown': themes_unknown, 'topics_unknown': topics_unknown}
 
 
+def reason_phones(cursor, department_id, *, date_from, date_to, direction=None, channel=None):
+    """Номера телефонов строк листа «Причины» (владелец, 18.12.2026: «в листе причины нет номеров»):
+    {id причины: {'all': [номера карточек с ней или любой её подтемой], 'own': [номера карточек, где выбрана
+    она сама]}} — заполненные карточки периода, по порядку карточек; как reason_tree, без двойного счёта."""
+    params = {'dep': int(department_id), 'from': date_from, 'to': date_to}
+    cursor.execute("""
+        SELECT DISTINCT """ + _CHOSEN + """, c.id, c.phone
+          FROM client_cards c
+          JOIN client_card_topics t ON t.card_id = c.id
+    """ + _period_where(params, direction, channel) + " AND c.status = 'done'", params)
+    rows = [(int(node), int(card), phone or '') for node, card, phone in cursor.fetchall()]
+    phones = {card: phone for _node, card, phone in rows}
+    everyone = rules.rollup_people([(node, card) for node, card, _phone in rows], category_index(cursor, department_id))
+    own = {}
+    for node, card, _phone in rows:
+        own.setdefault(node, set()).add(card)
+    return {node: {'all': [phones[card] for card in sorted(cards)],
+                   'own': [phones[card] for card in sorted(own.get(node) or ())]}
+            for node, cards in everyone.items()}
+
 def report_card_list(cursor, department_id, *, date_from, date_to, direction=None, channel=None,
                      limit=rules.REPORT_LIST_LIMIT):
     """Лист «Список обращений» выгрузки отчёта (владелец, 18.12.2026: «в отчётах не имеется номеров

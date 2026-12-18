@@ -245,7 +245,9 @@ export function CitiesReport({ api, params, toast }) {
 // ─── «Реестр запросов» ───────────────────────────────────────────────────────
 
 const REGISTRY_PAGE = 50;
-const REGISTRY_COLUMNS = 'grid-cols-[148px_128px_minmax(104px,0.5fr)_minmax(150px,0.8fr)_minmax(170px,1fr)_minmax(240px,1.7fr)_minmax(184px,0.75fr)_64px_minmax(110px,0.55fr)_92px_56px]';
+// Наименьшие ширины — так, чтобы реестр с «Телефоном» помещался в окно владельца (≈1680 CSS px при 90 %,
+// 18.12.2026): иначе «Время» уходило за правый край. Шире окно — колонки с fr растут.
+const REGISTRY_COLUMNS = 'grid-cols-[140px_128px_minmax(90px,0.5fr)_minmax(130px,0.8fr)_minmax(160px,1fr)_minmax(180px,1.7fr)_minmax(184px,0.75fr)_52px_minmax(96px,0.55fr)_84px_48px]';
 
 const Stage = ({ item }) => {
     const tone = STAGE_TONES[item.stage];
@@ -323,7 +325,7 @@ export function RegistryReport({ api, params, toast, onOpenRequest = null }) {
                 )}
             </div>
             <div className={`${iosCard} thin-scroll overflow-x-auto`}>
-                <div className="min-w-[1500px]" role="table" aria-label="Реестр запросов">
+                <div className="min-w-[1440px]" role="table" aria-label="Реестр запросов">
                     <div role="row" className={`grid ${REGISTRY_COLUMNS} items-center gap-3 border-b border-slate-100 px-4 py-2.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400`}>
                         <span role="columnheader" className="whitespace-nowrap">Водитель / клиент</span>
                         <span role="columnheader">Телефон</span>

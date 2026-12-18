@@ -1639,7 +1639,7 @@ def test_reasons_tree_of_any_depth(world):
                                                generated_at=w.clock()))
     rows = list(book[report.SHEET_REASONS].iter_rows(values_only=True))
     assert rows[0] == (report.REASON_WHO, 'Основная причина', 'Подтема 1-го уровня', 'Подтема 2-го уровня',
-                       'Карточек', 'Доля = карточек ÷ Б')
+                       'Карточек', 'Доля от заполненных')
     assert [row[:5] for row in rows[1:8]] == [
         ('Водитель', 'Запрос', report.ALL_SUBTOPICS, None, 3),
         ('Водитель', 'Запрос', 'Проблема с заказом', report.ALL_SUBTOPICS, 3),
@@ -1649,6 +1649,20 @@ def test_reasons_tree_of_any_depth(world):
         ('Водитель', 'Запрос', 'Вопрос по оплате', None, 1),
         (None, None, None, None, None)]
     assert rows[1][5] == pytest.approx(1.0)
+    # Номера телефонов (владелец, 18.12.2026: «в листе причины нет номеров») — у каждой строки столько номеров,
+    # сколько в ней карточек: у «все подтемы» — вся ветка, у «без подтемы» — только выбравшие саму причину.
+    with w.db._get_cursor() as cursor:
+        phones = queries.reason_phones(cursor, TEZ, date_from=day, date_to=day + timedelta(days=1))
+    book = load_workbook(report.build_workbook(data, department_name='Тез КЦ', date_from=day.date(),
+                                               date_to=day.date(), reason_phones=phones))
+    rows = list(book[report.SHEET_REASONS].iter_rows(values_only=True))
+    assert rows[0][-1] == report.PHONES_TITLE
+
+    def numbers(text):
+        return sum(int(part.split(' ×')[1]) if ' ×' in part else 1 for part in (text or '').split(', ') if part)
+
+    counted = [(row[4], numbers(row[-1])) for row in rows[1:] if row[4] is not None]
+    assert counted and all(count == found for count, found in counted)
 
 
 def test_alert_goes_to_the_deepest_level_of_the_wave(world):
@@ -1945,9 +1959,10 @@ def test_journal_and_report(world):
     book = load_workbook(stream)
     assert book.sheetnames == [report.SHEET_SUMMARY, report.SHEET_REASONS, report.SHEET_CITIES,
                                report.SHEET_DAYS, report.SHEET_OPERATORS, report.SHEET_NOTES]
-    summary = {row[0]: row for row in book[report.SHEET_SUMMARY].iter_rows(min_row=5, values_only=True)}
-    assert summary['А'][2] == 7 and summary['Б'][2] == 6 and summary['В'][2] == 1
-    assert summary['Г'][1] == 'Доля заполненных = Б ÷ А' and summary['Г'][2] == pytest.approx(6 / 7)
+    summary = {(row[0] or '').strip('\u2003'): row
+               for row in book[report.SHEET_SUMMARY].iter_rows(min_row=3, values_only=True)}
+    assert summary['Звонков'][1] == 7 and summary['Заполнено карточек'][1] == 6 and summary['Не заполнено'][1] == 1
+    assert summary['Доля заполненных'][1] == pytest.approx(6 / 7)
     cities = [row for row in book[report.SHEET_CITIES].iter_rows(min_row=2, values_only=True) if row[1] is not None]
     assert sum(row[1] for row in cities) == 6 and report.CITY_UNKNOWN in [row[0] for row in cities]
     reasons = list(book[report.SHEET_REASONS].iter_rows(min_row=2, values_only=True))
@@ -2027,12 +2042,12 @@ def test_no_account_card(world):
     from openpyxl import load_workbook
     book = load_workbook(report.build_workbook(data, department_name='Тез КЦ', date_from=day_start.date(),
                                                date_to=day_start.date(), generated_at=w.clock()))
-    summary = {row[0]: row for row in book[report.SHEET_SUMMARY].iter_rows(min_row=5, values_only=True)}
-    assert summary['И'][1] == 'Обращений без аккаунта (из Б)' and summary['И'][2] == 1
-    assert summary['Ж'][2] + summary['З'][2] + summary['И'][2] == summary['Б'][2]
+    summary = {(row[0] or '').strip('\u2003'): row
+               for row in book[report.SHEET_SUMMARY].iter_rows(min_row=3, values_only=True)}
+    assert summary['Без аккаунта в Тез'][1] == 1 and summary['Заполнено карточек'][1] == 3
     cities = [row for row in book[report.SHEET_CITIES].iter_rows(min_row=2, values_only=True) if row[1] is not None]
     assert [(row[0], row[1]) for row in cities] == [('Алматы', 2), (rules.NO_ACCOUNT_LABEL, 1)]
-    assert sum(row[1] for row in cities) == summary['Б'][2]
+    assert sum(row[1] for row in cities) == summary['Заполнено карточек'][1]
 
 
 def test_service_module_exports():
@@ -2734,7 +2749,9 @@ def test_api_correct_topic_and_corrections_report(api, monkeypatch):
     detail = [cell.value for cell in book['Исправления'][2]]
     assert detail[2:] == [request_id, 'Анна Оператор', 'Заказы', 'Не приходят заказы', 'Отмена заказа', 'Ведущий Доски']
     assert book['Исправления']['A2'].number_format == 'dd.mm.yyyy' and book['Исправления']['B2'].number_format == 'hh:mm'
-    assert [cell.value for cell in book['По операторам'][5]][4:] == ['Не приходят заказы', 'Отмена заказа', 1]
+    # Заголовок — жёлтой полосой сразу над шапкой (вид таблиц владельца, 18.12.2026): шапка — 2-я строка, данные — с 3-й.
+    assert book['По операторам']['A1'].fill.fgColor.rgb == '00FFFF00' and book['По операторам']['A2'].value == 'Оператор'
+    assert [cell.value for cell in book['По операторам'][3]][4:] == ['Не приходят заказы', 'Отмена заказа', 1]
 
 
 def test_api_report_export_city_themes_and_card_list(api):
@@ -2762,17 +2779,31 @@ def test_api_report_export_city_themes_and_card_list(api):
     status, response = api.get('/report/export?from=2026-11-12&to=2026-11-12', user=HEAD)
     assert status == 200 and response.mimetype == XLSX
     book = load_workbook(BytesIO(response.get_data()))
-    assert book.sheetnames == [report.SHEET_SUMMARY, report.SHEET_CITY_THEMES, report.SHEET_REASONS,
+    # Чатов за день не было — лист сводных один, линии.
+    assert book.sheetnames == [report.SHEET_SUMMARY, report.SHEET_RAW, 'Темы по городам · линия', report.SHEET_REASONS,
                                report.SHEET_CITIES, report.SHEET_DAYS, report.SHEET_OPERATORS, report.SHEET_LIST,
                                report.SHEET_NOTES]
+    # «Голая сводка» — строка на обращение и причину: номер, кто, основная причина и подтема по колонкам.
+    raw = [list(row) for row in book[report.SHEET_RAW].iter_rows(values_only=True)]
+    assert raw[0][:4] == ['Номер телефона', 'Кто обращается', 'Основная причина', 'Подтема 1-го уровня']
+    assert raw[1][:4] == ['+7 701 234-56-78', 'Водитель', 'Заказы', 'Не приходят заказы']
+    assert [row[:3] for row in raw[4:6]] == [['+7 701 999-00-11', 'Водитель', 'Выплаты'],
+                                            ['+7 701 555-00-00', None, report.LIST_NOT_DONE]]
     rows = [[cell for cell in row if cell is not None]
-            for row in book[report.SHEET_CITY_THEMES].iter_rows(values_only=True)]
-    at = rows.index(['Основные темы — водители'])
-    assert rows[at + 1] == ['Основная тема', 'Алматы', 'Астана', rules.NO_ACCOUNT_LABEL, 'Итог']
-    assert rows[at + 2:at + 5] == [['Заказы', 2, 1, 3], ['Выплаты', 1, 1], ['Общий итог', 2, 1, 1, 4]]
-    at = rows.index(['Тематика запросов — водители'])
-    assert rows[at + 1] == ['Тематика запроса', 'Алматы', 'Астана', 'Итог']
-    assert rows[at + 2:at + 4] == [['Не приходят заказы', 2, 1, 3], ['Общий итог', 2, 1, 3]]
+            for row in book['Темы по городам · линия'].iter_rows(values_only=True)]
+    assert rows[:9] == [
+        ['Основные темы (водители) за 12.11.2026'],
+        ['Алматы', 'Астана', rules.NO_ACCOUNT_LABEL, 'Итог'],
+        ['Заказы', 2, 1, 3], ['Выплаты', 1, 1], ['Общий итог', 2, 1, 1, 4],
+        ['Тематика запросов (водители)'],
+        ['Алматы', 'Астана', 'Итог'],
+        ['Не приходят заказы', 2, 1, 3], ['Общий итог', 2, 1, 3]]
+    # «Причины» — с номерами телефонов у каждой строки (владелец: «в листе причины нет номеров»).
+    reasons = [list(row) for row in book[report.SHEET_REASONS].iter_rows(values_only=True)]
+    assert reasons[0][-1] == report.PHONES_TITLE
+    by_reason = {(row[1], row[2]): row[-1] for row in reasons[1:] if row[1]}
+    assert by_reason[('Заказы', report.ALL_SUBTOPICS)] == '+7 701 234-56-78 ×3'
+    assert by_reason[('Выплаты', None)] == '+7 701 999-00-11'
 
     sheet = book[report.SHEET_LIST]
     assert [cell.value for cell in sheet[1]] == [title for title, _width in report.LIST_COLUMNS]
@@ -2788,7 +2819,7 @@ def test_api_report_export_city_themes_and_card_list(api):
     # «Какие звонки» — и на эти листы: исходящих за день не было.
     status, response = api.get('/report/export?from=2026-11-12&to=2026-11-12&direction=out', user=HEAD)
     book = load_workbook(BytesIO(response.get_data()))
-    assert book[report.SHEET_CITY_THEMES]['A4'].value == 'За период заполненных карточек и запросов нет.'
+    assert book[report.SHEET_CITY_THEMES]['A1'].value == 'За период заполненных карточек и запросов нет.'
     assert book[report.SHEET_LIST].max_row <= 3 and book[report.SHEET_LIST]['C2'].value is None
 
 def test_api_topics_by_city_and_requests_export(api):
@@ -2819,10 +2850,12 @@ def test_api_topics_by_city_and_requests_export(api):
     assert book.sheetnames == ['Обращения', 'Запросы']
     sheet = book['Обращения']
     # «Всего» — сразу за темой, города — от частых к редким; подтема — отступом в тексте.
-    assert [sheet.cell(row=4, column=column).value for column in (1, 2, 3, 4)] == ['Тематика', 'Всего', 'Алматы', 'Астана']
-    assert [sheet.cell(row=5, column=column).value for column in (1, 2, 3, 4)] == ['Заказы', 3, 2, 1]
-    assert sheet.cell(row=6, column=1).value == exports.LEVEL_INDENT + 'Не приходят заказы'
-    assert sheet.row_dimensions[6].outlineLevel == 1
+    # Заголовок — жёлтой полосой, сразу под ним шапка (вид таблиц владельца, 18.12.2026).
+    assert sheet['A1'].fill.fgColor.rgb == '00FFFF00' and sheet['A2'].fill.fgColor.rgb == '00DCE6F1'
+    assert [sheet.cell(row=2, column=column).value for column in (1, 2, 3, 4)] == ['Тематика', 'Всего', 'Алматы', 'Астана']
+    assert [sheet.cell(row=3, column=column).value for column in (1, 2, 3, 4)] == ['Заказы', 3, 2, 1]
+    assert sheet.cell(row=4, column=1).value == exports.LEVEL_INDENT + 'Не приходят заказы'
+    assert sheet.row_dimensions[4].outlineLevel == 1
     # Выгрузка списка «Запросы» — в колонках «Реестра запросов»: ведущему доску — все запросы отдела; оператору — нельзя.
     status, response = api.get('/requests/export', user=BOARDER)
     assert status == 200 and response.mimetype == XLSX
@@ -3600,9 +3633,9 @@ def test_chat_cards_count_once_started(world):
     assert (totals['calls'], totals['done'], totals['pending']) == (2, 2, 0)
     assert (totals['incoming'], totals['outgoing'], totals['chats']) == (1, 0, 1)
     assert data['days'] == [{'date': day_start.date(), 'calls': 2, 'done': 2}]
-    rows = {row[0]: row for row in report.summary_rows(data)}
-    assert rows['А'][1] == 'Обращений с карточкой (звонки и чаты)' and rows['Ё'][2] == 1
-    assert rows['Д'][2] + rows['Е'][2] + rows['Ё'][2] == rows['А'][2]
+    rows = {label.strip('\u2003'): value for label, value, _format, _key in report.summary_rows(data)}
+    assert rows['Обращений'] == 2 and rows['из чатов'] == 1
+    assert rows['входящих звонков'] + rows['исходящих звонков'] + rows['из чатов'] == rows['Обращений']
     book = load_workbook(report.build_workbook(data, department_name='Тез КЦ', date_from=day_start.date(),
                                                date_to=day_start.date()))
     assert next(book[report.SHEET_OPERATORS].iter_rows(max_row=1, values_only=True))[:2] == ('Оператор', 'Обращений')
@@ -3615,8 +3648,8 @@ def test_chat_cards_count_once_started(world):
     # Период без чатов — отчёт выглядит, как раньше.
     with w.db._get_cursor() as cursor:
         before = queries.report(cursor, TEZ, date_from=day_start - timedelta(days=5), date_to=day_start)
-    rows = {row[0]: row for row in report.summary_rows(before)}
-    assert 'Ё' not in rows and rows['А'][1] == 'Состоявшихся звонков с карточкой'
+    rows = {label.strip('\u2003'): value for label, value, _format, _key in report.summary_rows(before)}
+    assert 'из чатов' not in rows and 'Обращений' not in rows and 'Звонков' in rows
 
 
 
@@ -3671,36 +3704,37 @@ def test_report_channels_and_audiences(api):
     status, response = api.get('/report/export?from=2026-11-12&to=2026-11-12', user=HEAD)
     assert status == 200
     book = load_workbook(BytesIO(response.get_data()))
-    summary = [list(row) for row in book[report.SHEET_SUMMARY].iter_rows(min_row=4, values_only=True)]
-    assert summary[0][:6] == [None, 'Показатель', 'Всего', 'Водители', 'Клиенты', 'Третьи лица']
-    labels = [row[1] for row in summary]
-    assert labels[1] == 'Линия и чаты вместе'
-    lettered = {row[0]: row for row in summary if row[0]}
-    assert lettered['Б'][2:6] == [4, 3, 0, 1] and lettered['А'][3:6] == ['—', '—', '—']
-    assert lettered['О'][2:6] == [1, 1, 0, 0]
-    line_at, chat_at = labels.index(report.CHANNEL_SECTION_TITLES['line']), labels.index(report.CHANNEL_SECTION_TITLES['chat'])
+    summary = [list(row) for row in book[report.SHEET_SUMMARY].iter_rows(values_only=True)]
+    assert summary[0][0] == 'Линия и чаты — Тез КЦ за 12.11.2026'
+    assert summary[1] == [None, 'Всего', 'Водители', 'Клиенты', 'Третьи лица']
+    labels = [(row[0] or '').strip('\u2003') for row in summary]
+    end = labels.index('', 2)  # первый блок — до пустой строки
+    first = {label: row[1:] for label, row in zip(labels[2:end], summary[2:end])}
+    assert first['Заполнено карточек'] == [4, 3, 0, 1] and first['Обращений'] == [4, '—', '—', '—']
+    assert first['Запросов в отделы'] == [1, 1, 0, 0] and first['из чатов'][0] == 1
+    line_at, chat_at = labels.index('Линия — звонки'), labels.index('Чаты — переписки')
     assert line_at < chat_at
-    assert summary[line_at + 1][1:3] == ['Звонков с карточкой', 3] and summary[line_at + 2][1:6] == [
-        'Заполнено карточек', 3, 2, 0, 1]
-    assert summary[chat_at + 1][1:3] == ['Обращений из чатов', 1] and summary[chat_at + 2][2:6] == [1, 1, 0, 0]
+    assert summary[line_at + 2][:2] == ['Звонков', 3] and summary[line_at + 5] == ['Заполнено карточек', 3, 2, 0, 1]
+    assert summary[chat_at + 2][:2] == ['Обращений', 1] and summary[chat_at + 3] == ['Заполнено карточек', 1, 1, 0, 0]
     # У переписки нет конца звонка: срока и времени на карточку в блоке чатов нет.
-    chat_labels = [row[1] for row in summary[chat_at + 1:]]
-    assert 'Сохранено позже срока' not in chat_labels and 'Среднее время на карточку после звонка' not in chat_labels
-    themes = [[cell for cell in row if cell is not None] for row in book[report.SHEET_CITY_THEMES].iter_rows(values_only=True)]
-    line_section = themes.index([report.CHANNEL_SECTION_TITLES['line']])
-    chat_section = themes.index([report.CHANNEL_SECTION_TITLES['chat']])
-    assert line_section < chat_section
-    assert ['Основные темы — третьи лица'] in themes[line_section:chat_section]
-    topic_at = themes.index(['Тематика запросов — водители'])
-    assert topic_at > chat_section and themes[topic_at + 2] == ['Не приходят заказы', 1, 1]
+    assert not {'Сохранено позже срока', 'Время на карточку, в среднем'} & set(labels[chat_at:])
+    # Сводные — лист на канал; у линии — и третьи лица, у чатов — тематика запроса из переписки.
+    assert [name for name in book.sheetnames if name.startswith(report.SHEET_CITY_THEMES)] == [
+        'Темы по городам · линия', 'Темы по городам · чаты']
+    line_rows = [[cell for cell in row if cell is not None] for row in book['Темы по городам · линия'].iter_rows(values_only=True)]
+    assert ['Основные темы (третьи лица) за 12.11.2026'] in line_rows
+    chat_rows = [[cell for cell in row if cell is not None] for row in book['Темы по городам · чаты'].iter_rows(values_only=True)]
+    at = chat_rows.index(['Тематика запросов (водители)'])
+    assert chat_rows[at + 2] == ['Не приходят заказы', 1, 1]
 
-    # Выгрузка одного канала — в названии файла и без блоков каналов.
+    # Выгрузка одного канала — в названии файла и одним блоком.
     status, response = api.get('/report/export?from=2026-11-12&to=2026-11-12&channel=chat', user=HEAD)
     assert 'Тез КЦ · чаты 12.11.2026' in unquote(response.headers['Content-Disposition'])
-    summary = [list(row) for row in load_workbook(BytesIO(response.get_data()))[report.SHEET_SUMMARY].iter_rows(
-        min_row=5, values_only=True)]
-    assert summary[0][0] == 'А' and summary[0][2] == 1
-    assert report.CHANNEL_SECTION_TITLES['line'] not in [row[1] for row in summary]
+    book = load_workbook(BytesIO(response.get_data()))
+    summary = [list(row) for row in book[report.SHEET_SUMMARY].iter_rows(values_only=True)]
+    assert summary[0][0] == 'Сводка — Тез КЦ · чаты за 12.11.2026' and summary[2][:2] == ['Обращений', 1]
+    assert 'Линия — звонки' not in [row[0] for row in summary]
+    assert [name for name in book.sheetnames if name.startswith(report.SHEET_CITY_THEMES)] == ['Темы по городам · чаты']
 
 def test_request_from_chat_card_is_whatsapp_not_a_call(world):
     """Запрос из карточки переписки: в базе и в API партнёра источник — 'card', а группа отдела, выгрузка
