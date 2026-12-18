@@ -527,6 +527,7 @@ export default function CriteriaReviewPanel({
         ? ['active', 'canary'].includes(ragNow.mode) && ragNow.auto_activation !== false
         : ['active', 'canary'].includes(call?.evaluation?.rollout_mode);
     const scaleChanged = Boolean(call?.scale_changed);
+    const scaleMoved = scaleChanged && call?.scale_moved?.from && call?.scale_moved?.to ? call.scale_moved : null;
     const inJournal = Boolean(lastSaved?.counted_in_quality);
     // Ушедшая в журнал оценка правится только переоценкой, а её из карточки делает
     // админ или глава отдела — как в самом журнале.
@@ -793,8 +794,14 @@ export default function CriteriaReviewPanel({
                 <div className="mb-2.5 flex items-start gap-2 rounded-2xl bg-amber-50 px-3.5 py-2.5 text-[12.5px] text-amber-800 ring-1 ring-amber-100" role="alert">
                     <RotateCcw size={14} className="mt-0.5 shrink-0" />
                     <span>
-                        Шкала сотрудника изменилась после этой оценки ИИ — свою оценку и журнал можно
-                        заполнить после «Переоценить».{aiPending ? ' Подтвердить или исправить ИИ можно и сейчас.'
+                        {/* Шкала уехала на другое направление (сотрудника перевели, звонку
+                            задали свою шкалу) — называем обе: «изменилась» о переводе молчит. */}
+                        {scaleMoved
+                            ? `ИИ оценивал по шкале «${scaleMoved.from}», а действующая шкала — «${scaleMoved.to}»: `
+                              + 'свою оценку и журнал можно заполнить после «Переоценить».'
+                            : 'Шкала сотрудника изменилась после этой оценки ИИ — свою оценку и журнал можно '
+                              + 'заполнить после «Переоценить».'}
+                        {aiPending ? ' Подтвердить или исправить ИИ можно и сейчас.'
                             : hasTranscript ? ' Исправить ИИ можно и сейчас.' : ''}
                     </span>
                 </div>

@@ -1865,8 +1865,19 @@ def _attach_scale(payload: dict) -> None:
     def verdict_shape(c):
         return (bool(c.get("is_critical")), human_review_mod.has_deficiency(c))
 
+    # Шкала субъекта могла уехать на другое направление после прогона (сотрудника
+    # перевели, звонку задали свою шкалу): критерии карточки со СВОЕЙ шкалой сходятся,
+    # а «Моя оценка» сохраняется по действующей и ответила бы 409 scale_changed — уже
+    # после того, как человек проставил все критерии (imported_call-23569, 18.12.2026:
+    # оценка ИИ по «Поток», а оператора днём перевели в «Основа ОП»). Вес и описание
+    # остаются от своей шкалы: по ним карточку и читают до «Переоценить».
+    current = payload.get("scale_direction_id")
+    moved = current is not None and int(current) != int(direction["id"])
+    payload["scale_moved"] = ({"from": direction.get("name"), "to": payload.get("scale_direction")}
+                              if moved else None)
     payload["scale_changed"] = (
-        len(direction["criteria"]) != len(criteria)
+        moved
+        or len(direction["criteria"]) != len(criteria)
         or any(by_idx.get(c.get("idx"), {}).get("name") not in (None, c.get("name"))
                for c in criteria)
         or any("is_critical" in c and c.get("idx") in by_idx
@@ -2899,6 +2910,7 @@ def _evaluate_and_cache(call_id: int, model: str, refresh: bool,
             if legacy_fixed or not _cache_get(call_id, model, subject_kind):
                 _cache_put(call_id, model, cached, subject_kind=subject_kind)
             cached["rag_now"] = _rag_now(rollout)
+            _attach_current_scale(cached, direction)
             return cached
 
     # Пометка для ревьюера: звонок уже оценивался, но пригодного immutable-прогона
@@ -3042,7 +3054,20 @@ def _evaluate_and_cache(call_id: int, model: str, refresh: bool,
     payload["audio_url"] = _signed_url(audio_path)
     payload["eligibility"] = subjects_mod.eligibility(subject)["detail"]
     payload["rag_now"] = _rag_now(rollout)
+    _attach_current_scale(payload, direction)
     return payload
+
+
+def _attach_current_scale(card: dict, direction: dict) -> None:
+    """Действующая шкала субъекта — по ней сохраняется «Моя оценка»
+    (subjects.scale_direction_id, канонический id).
+
+    Карточка из прежнего прогона несёт шкалу, по которой оценивал ИИ, а действующая
+    могла с тех пор уехать на другое направление: сотрудника перевели, звонку задали
+    свою шкалу. Сверку с ней делает _attach_scale. Как rag_now — «на сейчас»: ни в
+    immutable-прогон, ни в проекцию ai_review_cache не пишется."""
+    card["scale_direction_id"] = int(direction["id"])
+    card["scale_direction"] = direction.get("name")
 
 
 def _rag_now(rollout: dict) -> dict:

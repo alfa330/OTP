@@ -645,7 +645,8 @@ class CardFlowTests(unittest.TestCase):
     CRITS = [{"idx": 0, "criterion_id": "c0", "name": "Приветствие", "source": "transcript",
               "ai": "Correct", "conf": 0.9, "evidence": "Здравствуйте, я Тимур", "comment": ""}]
 
-    def _open(self, *, refresh, has_run, mean_conf=0.88, second_pass_row=None, duration_ms=52000):
+    def _open(self, *, refresh, has_run, mean_conf=0.88, second_pass_row=None, duration_ms=52000,
+              run_direction=None):
         kind = config.SUBJECT_IMPORTED_CALL
         store = _Store({(kind, 7, "soniox"): _soniox_record(mean_conf, duration_ms)})
         if second_pass_row:
@@ -659,7 +660,8 @@ class CardFlowTests(unittest.TestCase):
         self.mocks = {"transcribe": transcribe, "evaluate": evaluate, "cache_put": cache_put}
         run = {"id": "run-1", "is_latest": True, "evaluation_fingerprint": "fp",
                "transcript_cache_id": second_pass_row["id"] if second_pass_row else 11,
-               "payload": {"id": 7, "subject_kind": kind, "criteria": list(self.CRITS)}}
+               "payload": {"id": 7, "subject_kind": kind, "criteria": list(self.CRITS),
+                           **({"direction_id": run_direction} if run_direction else {})}}
         subject = {"id": 7, "kind": kind, "audio_path": "bucket/uploads/a.wav", "direction_id": 73,
                    "operator": "Алия", "datetime": None, "direction": "Основа ОП"}
         conn = mock.MagicMock()
@@ -698,7 +700,7 @@ class CardFlowTests(unittest.TestCase):
             mock.patch.object(api.runtime_store, "save_evaluation_run", saved),
             mock.patch.object(api.runtime_store, "distributed_call_lock", return_value=nullcontext(True)),
             mock.patch.object(api.criteria_mod, "load_direction",
-                              return_value={"id": 73, "criteria": [], "scale_hash": "s"}),
+                              return_value={"id": 73, "name": "Основа ОП", "criteria": [], "scale_hash": "s"}),
             mock.patch.object(api.cc, "apply_to_direction"),
             mock.patch.object(api, "_direction_department_code", return_value="op"),
             mock.patch.object(api.config, "connect_rw", return_value=conn),
@@ -732,6 +734,20 @@ class CardFlowTests(unittest.TestCase):
         self.assertFalse(payload["_stale"])               # отпечаток прежний: оценка не «устарела»
         self.assertIsNone(payload["asr"])
         self.assertEqual(payload["asr_mean_conf"], 0.88)
+
+    def test_card_carries_the_scale_my_review_is_saved_by(self):
+        # imported_call-23569 (18.12.2026): ИИ оценил по «Поток» (74), днём оператора перевели в
+        # «Основа ОП» (73). Действующую шкалу карточка получает той же функцией, что и
+        # сохранение «Моей оценки», — по ней _attach_scale закрывает панель заранее.
+        payload, _, evaluate, _ = self._open(refresh=False, has_run=True, run_direction=74)
+        evaluate.assert_not_called()
+        self.assertEqual(payload["direction_id"], 74)
+        self.assertEqual((payload["scale_direction_id"], payload["scale_direction"]), (73, "Основа ОП"))
+        fresh, _, evaluate, saved = self._open(refresh=True, has_run=True, run_direction=74)
+        evaluate.assert_called_once()
+        self.assertEqual((fresh["direction_id"], fresh["scale_direction_id"]), (73, 73))
+        # «На сейчас», как rag_now: в immutable-прогон не пишется.
+        self.assertNotIn("scale_direction_id", saved.call_args.kwargs["payload"])
 
     def test_card_of_a_run_made_on_the_second_pass_shows_it_without_a_new_call(self):
         # Звонок уже оценён по расшифровке Gemini: карточка открывается из кэша, показывает

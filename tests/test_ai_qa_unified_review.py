@@ -154,6 +154,49 @@ class ScaleShapeTests(unittest.TestCase):
         live = {"idx": 0, "name": "Лояльность", "is_critical": True, "deficiency": None, "weight": None}
         payload = self._attach([{"idx": 0, "name": "Лояльность"}], [live])
         self.assertFalse(payload["scale_changed"])
+        self.assertIsNone(payload["scale_moved"])
+
+
+class ScaleMovedTests(unittest.TestCase):
+    """Шкала субъекта уехала на другое направление после прогона (imported_call-23569,
+    18.12.2026): ИИ оценил звонок по «Поток», днём оператора перевели в «Основа ОП».
+    Критерии карточки со своей шкалой сходятся, а «Моя оценка» сохраняется по
+    действующей и отвечала 409 — уже после того, как человек проставил все критерии."""
+
+    POTOK = [{"idx": 0, "name": "Приветствие", "is_critical": False, "deficiency": None, "weight": 7,
+              "description": "по скрипту Потока"}]
+    OSNOVA = [{"idx": 0, "name": "Приветствие", "is_critical": False, "deficiency": None, "weight": 4,
+               "description": "по скрипту Основы"},
+              {"idx": 1, "name": "Сделка состоялась", "is_critical": False, "deficiency": None, "weight": 10}]
+
+    def _attach(self, payload):
+        scales = {74: {"id": 74, "name": "Поток", "criteria": self.POTOK},
+                  73: {"id": 73, "name": "Основа ОП", "criteria": self.OSNOVA}}
+        payload.setdefault("criteria", [{"idx": 0, "name": "Приветствие", "is_critical": False,
+                                         "deficiency": None}])
+        with mock.patch.object(api.criteria_mod, "load_direction", side_effect=lambda d: scales[int(d)]):
+            api._attach_scale(payload)
+        return payload
+
+    def test_scale_moved_to_another_direction_closes_my_review(self):
+        payload = self._attach({"direction_id": 74, "scale_direction_id": 73, "scale_direction": "Основа ОП"})
+        self.assertTrue(payload["scale_changed"])
+        self.assertEqual(payload["scale_moved"], {"from": "Поток", "to": "Основа ОП"})
+        # Карточку до «Переоценить» читают по её собственной шкале — вес и текст оттуда.
+        self.assertEqual(payload["criteria"][0]["weight"], 7)
+        self.assertEqual(payload["criteria"][0]["description"], "по скрипту Потока")
+        self.assertEqual(payload["scale_size"], 1)
+
+    def test_same_scale_stays_open(self):
+        payload = self._attach({"direction_id": 74, "scale_direction_id": 74, "scale_direction": "Поток"})
+        self.assertFalse(payload["scale_changed"])
+        self.assertIsNone(payload["scale_moved"])
+
+    def test_card_without_current_scale_is_compared_as_before(self):
+        # human_review_state и старые клиенты: действующей шкалы в карточке нет.
+        payload = self._attach({"direction_id": 74})
+        self.assertFalse(payload["scale_changed"])
+        self.assertIsNone(payload["scale_moved"])
 
 
 class VerdictFromAiTests(unittest.TestCase):

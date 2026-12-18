@@ -381,6 +381,9 @@ node-тест `tests/ai_qa_filters.test.mjs` сверяет, что обе ст�
                 retrieval_ms, stale, rollout_mode, rag_enabled },
   _cached, _stale, _previous_evaluation_stale,
   _evaluation_run_id, _scale_revision_id, _evaluation_fingerprint,
+  // действующая шкала субъекта — по ней сохраняется «Моя оценка» (subjects.scale_direction_id);
+  // у карточки прежнего прогона она может не совпасть с direction_id (см. scale_moved)
+  scale_direction_id, scale_direction,
 
   // только 'call'
   audio_url, languages: { ru: 62, kk: 38 }, asr_mean_conf,
@@ -478,7 +481,12 @@ node-тест `tests/ai_qa_filters.test.mjs` сверяет, что обе ст�
 объясняется правилом для ИИ (поле комментария закрыто). Карточка со шкалой, изменившейся
 после прогона (`scale_changed` — другое число или имена критериев, а также сменившиеся
 критичность или недочёт: они задают кнопки), свою оценку не сохраняет (баллы в журнал
-ложатся позиционно), а подтвердить или исправить ИИ позволяет.
+ложатся позиционно), а подтвердить или исправить ИИ позволяет. Изменившаяся — и шкала,
+уехавшая на другое направление: сотрудника перевели или звонку задали свою шкалу
+(`scale_moved: { from, to }` — имена шкалы прогона и действующей). Ручка «Моей оценки» сверяет
+направление карточки с действующей шкалой (`409 scale_changed`), поэтому карточка сверяет так
+же и закрывает панель сразу, а не после заполнения всех критериев (imported_call-23569:
+оценка ИИ по «Поток», оператора перевели в «Основа ОП»).
 
 Вердикт модели вне схемы (GLM писал `Error` по критическим критериям — кнопки его не
 знали, а балл ИИ не обнулялся) нормализуется в `evaluator._collect_verdicts`: `Error` —
@@ -497,7 +505,7 @@ immutable-прогон не трогается. `_ai_score` и причины о
 - Карточка (`GET /api/ai-qa/call/:id`) дополнительно несёт `human_review: { call_id, evaluator,
   evaluator_id, datetime, score, is_mine }`, `my_review` (форма `human_review.serialise`),
   `ai_review: { outcome, reviewed_at, reviewer } | null` (разобран ли прогон — `_attach_ai_review`),
-  `criteria[].weight/description` из живой шкалы, `scale_size`, `scale_changed`,
+  `criteria[].weight/description` из живой шкалы, `scale_size`, `scale_changed`, `scale_moved`,
   `previous_scale_review: { call_id, score, evaluator, datetime } | null` — строка журнала по
   прежней версии шкалы (см. ниже).
 - Оценка человека ложится на оценку ИИ, только если поставлена по тем же критериям в том же
