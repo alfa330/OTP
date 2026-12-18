@@ -360,6 +360,23 @@ class WebhookSecretTests(unittest.TestCase):
         self.assertEqual(reads, ['old-secret', 'new-secret'])
 
 
+class WebhookSecretRaceTests(unittest.TestCase):
+    def test_a_neighbour_refresh_during_the_check_is_not_a_miss(self):
+        """Два пробных POST ChatApp в одну миллисекунду: первый перечитал секрет, второй сверялся ещё со
+        старым и увидел «свежий» кэш — он должен сверить и новое значение, а не ответить 404."""
+        from tez_chats import routes
+
+        cache = routes._SecretCache(clock=lambda: 100.0)
+        cache.value, cache.at = 'new-secret', 100.0       # соседний запрос только что перечитал
+
+        def stale_get(_db):
+            return 'old-secret'                           # а этот успел взять прежнее значение
+
+        cache.get = stale_get
+        self.assertTrue(cache.matches(object(), 'new-secret'))
+        self.assertFalse(cache.matches(object(), 'other'))
+
+
 class AttributionTests(unittest.TestCase):
     def test_icore_reply_becomes_the_operators_manual_reply(self):
         class Cursor(FakeCursor):

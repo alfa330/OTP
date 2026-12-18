@@ -63,7 +63,12 @@ class _SecretCache:
         if value and hmac.compare_digest(token, value):
             return True
         with self.lock:
+            current = self.value
             fresh = self.at is not None and self.clock() - self.at < SECRET_REFRESH_ON_MISS_SECONDS
+        # Соседний запрос мог перечитать секрет, пока мы сверялись со старым: «свежий» кэш — уже новое
+        # значение (18.12.2026: два пробных POST ChatApp в одну миллисекунду — 200 и 404).
+        if current and current != value and hmac.compare_digest(token, current):
+            return True
         if fresh:
             return False
         self.reset()
