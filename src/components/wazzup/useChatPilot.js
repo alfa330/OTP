@@ -22,7 +22,9 @@ export default function useChatPilot({ apiBaseUrl, mayProcess, account, active, 
     const resume = useRef({ epoch: null, seq: null });
     // mayProcess is the caller's hint about who can process chats at all; it only
     // spares everyone else the capability request. The server's answer decides.
-    const eligible = Boolean(mayProcess) && account === 'op';
+    // Режим обработки — у «Верификаторов» ('op') и у «Чатов Тез» ('tez'), у каждого свой поток
+    // (chatPilot.js: PROCESSING_ACCOUNTS; без импорта — тесты исполняют хук своими зависимостями).
+    const eligible = Boolean(mayProcess) && (account === 'op' || account === 'tez');
     useEffect(() => {
         const change = () => setVisible(!document.hidden);
         document.addEventListener('visibilitychange', change);
@@ -33,12 +35,12 @@ export default function useChatPilot({ apiBaseUrl, mayProcess, account, active, 
         if (!eligible) return undefined;
         const controller = new AbortController();
         axios.get(`${apiBaseUrl}/api/wazzup/pilot`, {
-            params: { account: 'op' }, headers: latest.current.headers(), signal: controller.signal, timeout: 15000,
+            params: { account }, headers: latest.current.headers(), signal: controller.signal, timeout: 15000,
         }).then(({ data }) => setCapability(data)).catch((error) => {
             if (!controller.signal.aborted) setConnection('unavailable');
         });
         return () => controller.abort();
-    }, [eligible, apiBaseUrl]);
+    }, [eligible, apiBaseUrl, account]);
 
     const enabled = eligible && Boolean(capability?.enabled);
     useEffect(() => {
@@ -105,7 +107,7 @@ export default function useChatPilot({ apiBaseUrl, mayProcess, account, active, 
             try {
                 if (check) {
                     const { data } = await axios.get(`${apiBaseUrl}/api/wazzup/pilot`, {
-                        params: { account: 'op' }, headers: latest.current.headers(), signal: controller.signal, timeout: 15000,
+                        params: { account }, headers: latest.current.headers(), signal: controller.signal, timeout: 15000,
                     });
                     if (!data.enabled) { denied = true; setCapability(data); return; }
                 }
@@ -114,7 +116,7 @@ export default function useChatPilot({ apiBaseUrl, mayProcess, account, active, 
                 const { epoch, seq } = resume.current;
                 const from = epoch && Number.isInteger(seq) ? { 'Last-Event-ID': `${epoch}:${seq}` } : {};
                 const subset = only ? `&only=${encodeURIComponent(only)}` : '';
-                const response = await fetch(`${apiBaseUrl}/api/wazzup/pilot/stream?account=op${subset}`, {
+                const response = await fetch(`${apiBaseUrl}/api/wazzup/pilot/stream?account=${account}${subset}`, {
                     headers: { ...latest.current.headers(), Accept: 'text/event-stream', ...from },
                     credentials: 'include', signal: controller.signal, cache: 'no-store',
                 });
@@ -167,8 +169,8 @@ export default function useChatPilot({ apiBaseUrl, mayProcess, account, active, 
                                 const fallback = latest.current.onChanges?.(payload.changes || []);
                                 if (fallback?.notes) enqueue('notes');
                                 if (fallback ? fallback.list : payload.changes?.some((event) => event.affectsList !== false)) enqueue('list');
-                                const key = pilotChatKey('op', latest.current.selected);
-                                if (fallback ? fallback.thread : payload.changes?.some((event) => pilotChatKey('op', event) === key)) {
+                                const key = pilotChatKey(account, latest.current.selected);
+                                if (fallback ? fallback.thread : payload.changes?.some((event) => pilotChatKey(account, event) === key)) {
                                     enqueue('thread');
                                 }
                             }
@@ -213,6 +215,6 @@ export default function useChatPilot({ apiBaseUrl, mayProcess, account, active, 
             }
             Object.values(lanes).forEach((lane) => clearTimeout(lane.timer));
         };
-    }, [enabled, active, visible, apiBaseUrl, only]);
+    }, [enabled, active, visible, apiBaseUrl, only, account]);
     return { enabled, capability, connection: !active || !visible ? 'paused' : connection };
 }

@@ -58,13 +58,22 @@ MODE_FULL = 'full'
 MODE_OPERATOR = 'operator'
 MODE_POTOK = 'potok'
 MODE_CRM = 'crm'
+# «Чаты Тез» (владелец, 18.12.2026: «полностью как в разделе архивные чаты»): рядовой оператор Тез КЦ
+# пишет водителям в аккаунте 'tez' — после обычного QR портала, как верификатор у «Верификаторов».
+# Смотрят переписку без QR глобальные админы, глава Тез КЦ и СВ Тез КЦ (как «Чаты ChatApp»); пишет
+# из них, как и в «Архивных чатах», только супер-админ.
+MODE_TEZ = 'tez'
+TEZ_ACCOUNT = 'tez'
+TEZ_DEPARTMENT_CODE = 'tez'
 # Номер CRM «Потока» — его события iCORE пересылает в CRM (syntony.py), в него и пишут из окна CRM.
 CRM_CHANNEL_IDS = POTOK_CHANNEL_IDS
-# Режимы, в которых раздел открывается за QR и только в аккаунте «op».
-GATED_MODES = frozenset({MODE_OPERATOR, MODE_POTOK, MODE_CRM})
-# Чьи ответы засчитываются в показатели (свой id автора): операторы — верификатор и «Поток».
+# Режимы, в которых раздел открывается за QR и только в своём аккаунте (MODE_ACCOUNTS).
+GATED_MODES = frozenset({MODE_OPERATOR, MODE_POTOK, MODE_CRM, MODE_TEZ})
+# Аккаунт, которым ограничен режим за QR: верификатор, «Поток» и окно CRM — «op», оператор Тез — 'tez'.
+MODE_ACCOUNTS = {MODE_OPERATOR: 'op', MODE_POTOK: 'op', MODE_CRM: 'op', MODE_TEZ: TEZ_ACCOUNT}
+# Чьи ответы засчитываются в показатели (свой id автора): операторы — верификатор, «Поток» и оператор Тез.
 # Пишущий из окна CRM без своего права в разделе, как и супер-админ, в них не входит.
-CREDITED_MODES = frozenset({MODE_OPERATOR, MODE_POTOK})
+CREDITED_MODES = frozenset({MODE_OPERATOR, MODE_POTOK, MODE_TEZ})
 
 QR_PREFIX = 'OTPW:'
 QR_TTL_SECONDS = 300
@@ -221,6 +230,54 @@ def load_operator_state(cursor, user_id, session_id, day, sales_department_id):
     potok = is_potok_operator(row[0], row[2], row[3], row[1])
     return {'verifier': verifier, 'potok': potok,
             'unlocked': bool((verifier or potok) and session and row[4])}
+
+
+# ── «Чаты Тез» ───────────────────────────────────────────────────────────────
+
+def is_tez_operator(role, department_code, status=None):
+    """Рядовой оператор Тез КЦ — тот, кто пишет водителям в «Чатах Тез» (после QR). Стажёра нет —
+    как и у верификатора, переписку с клиентами от имени компании он не ведёт."""
+    return (normalize(role) in OPERATOR_ROLES
+            and normalize(department_code) == TEZ_DEPARTMENT_CODE
+            and not is_dismissed(status))
+
+
+_TEZ_STATE_SQL = """
+    SELECT LOWER(COALESCE(u.role, '')),
+           LOWER(COALESCE(u.status, '')),
+           CASE WHEN u.department_id = %(tez_department_id)s THEN %(tez_code)s
+                ELSE LOWER(COALESCE(dep.code, '')) END,
+           EXISTS (
+               SELECT 1
+                 FROM user_sessions s
+                WHERE s.session_id = %(session_id)s::uuid
+                  AND s.user_id = u.id
+                  AND s.revoked_at IS NULL
+                  AND s.expires_at > (CURRENT_TIMESTAMP AT TIME ZONE 'UTC')
+                  AND s.sensitive_data_unlocked
+           )
+      FROM users u
+      LEFT JOIN departments dep ON dep.id = u.department_id
+     WHERE u.id = %(user_id)s
+"""
+
+
+def load_tez_operator_state(cursor, user_id, session_id, tez_department_id=None):
+    """{'operator': bool, 'unlocked': bool} — оператор ли Тез КЦ и подтверждена ли сессия обычным QR
+    портала (sensitive_data_unlocked — тот же признак, что открывает «Вики», «Запросы КЦ» и карточку
+    клиента в телефоне). Отдел узнаём и по id: код в справочнике заполнен не везде."""
+    session = clean_session_id(session_id)
+    cursor.execute(_TEZ_STATE_SQL, {
+        'user_id': int(user_id),
+        'session_id': session or '00000000-0000-0000-0000-000000000000',
+        'tez_department_id': int(tez_department_id) if tez_department_id is not None else -1,
+        'tez_code': TEZ_DEPARTMENT_CODE,
+    })
+    row = cursor.fetchone()
+    if not row:
+        return {'operator': False, 'unlocked': False}
+    operator = is_tez_operator(row[0], row[2], row[1])
+    return {'operator': operator, 'unlocked': bool(operator and session and row[3])}
 
 
 # ── Окно CRM ─────────────────────────────────────────────────────────────────

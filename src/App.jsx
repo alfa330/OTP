@@ -348,6 +348,8 @@ const WazzupShiftKeeper = lazyWithRetry(() => import('./components/wazzup/Wazzup
 // тоже отдельным куском: он нужен только тем, кто обрабатывает чаты.
 const WazzupWaitingKeeper = lazyWithRetry(() => import('./components/wazzup/WazzupWaitingKeeper'));
 const ChatAppChatsView = lazyWithRetry(() => import('./components/chatapp/ChatAppChatsView'));
+// «Чаты Тез»: справа у чата — карточка клиента «Запросов КЦ» по его номеру.
+const ChatClientCard = lazyWithRetry(() => import('./components/client_cards/ChatClientCard'));
 const GroupLateBotView = lazyWithRetry(() => import('./components/group_late/GroupLateBotView'));
 const CrmTicketsView = lazyWithRetry(() => import('./components/crm/CrmTicketsView'));
 const ComplaintsView = lazyWithRetry(() => import('./components/complaints/ComplaintsView'));
@@ -716,6 +718,8 @@ const SIDEBAR_SECTION_DEPARTMENTS = {
     // круг доступа при этом не менялся, см. canAccessVerifierChatsForUser.
     wazzup_chats: ['op', 'marketing'],
     chatapp_chats: ['tez'],
+    // «Чаты Тез» (18.12.2026) — переписка ChatApp отдела Тез КЦ в iCORE.
+    tez_chats: ['tez'],
     driver_chats: ['szov'],
     olx_leads: ['op', 'marketing'],
     olx_ads: ['op', 'marketing'],
@@ -2645,6 +2649,16 @@ const canAccessChatAppForUser = (userLike) => (
     canManageChatAppForUser(userLike) || marketingGrantAllows(userLike, 'chatapp')
 );
 
+/* «Чаты Тез» (владелец, 18.12.2026: «перевести чаты с chatapp в айкор полностью как в разделе
+   архивные чаты»): переписка ChatApp отдела Тез КЦ — тот же экран, что «Архивные чаты», аккаунт 'tez'.
+   Пишет рядовой оператор Тез КЦ — флаг сервера tez_chat_operator, раздел за обычным QR портала;
+   смотрят супер-админ, глобальные админы, глава и СВ Тез КЦ — флаг сервера tez_chats_viewer
+   (_tez_chats_viewer: тот же круг, что ведёт «Чаты ChatApp», без наблюдателя «Маркетинга»). Только по
+   флагам: фронт уходит на сайт раньше сервера, а прежний сервер их не отдаёт — раздела до него не видно. */
+const isTezChatOperator = (userLike) => Boolean(userLike?.tez_chat_operator ?? userLike?.tezChatOperator);
+const isTezChatViewer = (userLike) => Boolean(userLike?.tez_chats_viewer ?? userLike?.tezChatsViewer);
+const canAccessTezChatsForUser = (userLike) => isTezChatOperator(userLike) || isTezChatViewer(userLike);
+
 // Раздел «Бот опозданий» — управление Telegram-ботом контроля Workpace. Отделы там
 // свои, из Workpace, и с нашими не сопоставлены, поэтому целиком раздел открыт только
 // глобальным админам, как и админские команды бота. Главам отделов из списка ниже он
@@ -3739,7 +3753,7 @@ const buildAppViewUrl = (nextView) => {
         }
         /* Та же история с меткой чата Wazzup: без снятия Ctrl-клик по любому
            пункту меню унёс бы чужой chat= в новую вкладку. */
-        if (nextView !== 'wazzup_chats') {
+        if (nextView !== 'wazzup_chats' && nextView !== 'tez_chats') {
             url.searchParams.delete(WAZZUP_CHAT_QUERY_PARAM);
             url.searchParams.delete(WAZZUP_ACCOUNT_QUERY_PARAM);
         }
@@ -3830,7 +3844,7 @@ const syncAppViewWithUrl = (nextView) => {
            «не wazzup_chats»: снятие без него стёрло бы диплинк сразу после
            входа в раздел, ещё до того, как раздел его отработал, и
            перезагрузка теряла бы открытый чат. */
-        if (nextView !== 'wazzup_chats') {
+        if (nextView !== 'wazzup_chats' && nextView !== 'tez_chats') {
             url.searchParams.delete(WAZZUP_CHAT_QUERY_PARAM);
             url.searchParams.delete(WAZZUP_ACCOUNT_QUERY_PARAM);
         }
@@ -46239,6 +46253,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
             const canAccessVerifierChatsSection = canAccessVerifierChatsForUser(user) && traineeViewsAllow(user, 'wazzup_chats');
             const isMarketingObserverUser = isMarketingObserver(user);
             const canAccessChatAppSection = canAccessChatAppForUser(user) && traineeViewsAllow(user, 'chatapp_chats');
+            const canAccessTezChatsSection = canAccessTezChatsForUser(user) && traineeViewsAllow(user, 'tez_chats');
             // Только чтение: раздел выдан должностью в «Маркетинге», а не ролью в ТЭЗ.
             const chatAppReadOnly = canAccessChatAppSection && !canManageChatAppForUser(user);
             const canAccessGroupLateBotSection = canAccessGroupLateBotForUser(user) && traineeViewsAllow(user, 'group_late_bot');
@@ -46629,6 +46644,8 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                сообщения). Ведут его раздел и WazzupWaitingKeeper
                (chatWaitingBadge.js); у кого обработки чатов нет — всегда ноль. */
             const wazzupWaitingCount = useChatWaitingCount();
+            // «Чаты Тез» — свой счётчик ждущих ответа (chatWaitingBadge.js, аккаунт 'tez').
+            const tezWaitingCount = useChatWaitingCount('tez');
             const [crmRealtimePulse, setCrmRealtimePulse] = useState(0);
             const [crmFocusRequest, setCrmFocusRequest] = useState(null);
             /* «Жалобы» — тот же механизм, что у «Обращений». Бейдж — ответы и
@@ -46681,6 +46698,9 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                открывал бы тот же чат. */
             const [wazzupInitialChat, setWazzupInitialChat] = useState(null);
             const clearWazzupInitialChat = useCallback(() => setWazzupInitialChat(null), []);
+            // Ссылка на чат «Чатов Тез» (?view=tez_chats&chat=<линия>/<номер>) — тем же механизмом.
+            const [tezInitialChat, setTezInitialChat] = useState(null);
+            const clearTezInitialChat = useCallback(() => setTezInitialChat(null), []);
             /* Окно чатов в CRM: CRM узнаёт, что нужен вход или что учётке чаты не
                открыты; номер из адреса окна (?chat=<номер>) — та же команда «открыть
                чат», что и от кнопки CRM, а не поиск ссылки: номеру, которому ещё не
@@ -50416,6 +50436,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                     (requestedViewFromUrl !== 'ai_qa' || canAccessAiQaSection) &&
                     (requestedViewFromUrl !== 'wazzup_chats' || canAccessVerifierChatsSection) &&
                     (requestedViewFromUrl !== 'chatapp_chats' || canAccessChatAppSection) &&
+                    (requestedViewFromUrl !== 'tez_chats' || canAccessTezChatsSection) &&
                     (requestedViewFromUrl !== 'group_late_bot' || canAccessGroupLateBotSection) &&
                     (requestedViewFromUrl !== 'szov_wallboard' || canAccessSzovWallboardSection) &&
                     (requestedViewFromUrl !== 'tez_wallboard' || canAccessTezWallboardSection) &&
@@ -50481,7 +50502,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 else if (isDepartmentHead(user) && departmentRestrictsViews(user)) redirectToView(departmentAllowsView(user, 'manage_operators') ? 'manage_users' : firstAllowedView(user, []) || 'salary');
                 else if (isSupervisorRole(user?.role)) redirectToView('operators');
                 else redirectToView('hours');
-            }, [user, user?.id, user?.role, isAdminLikeRole, isPlainTrainer, canAccessLmsSection, canAccessResourceFteSection, canAccessOpResourceFteSection, canAccessAiQaSection, canAccessVerifierChatsSection, canAccessChatAppSection, canAccessGroupLateBotSection, canAccessSzovWallboardSection, canAccessTezWallboardSection, canAccessOpWallboardSection, canAccessFourYouSection, canAccessFleetEdm, canAccessOktellGuard, canAccessTezAutodialSection, canAccessDriverActivationSection, canAccessDriverMailings, canAccessTouchesSection, canAccessPaymentsSection, canAccessProductionSection, requestedProductionTaskFromLocation, canAccessTwofaSection, canAccessSyntonySection, canAccessSyntonyLeads, canOpenSyntonyChats, canAccessRentalSection, canAccessHiringSection, canAccessClientCardsSection, canAccessDressCodeSection, canAccessSecretSantaSection, canAccessHrOfficeSection, canAccessMailSection, canAccessFixedAssetsSection, canAccessComplaintsSection, canAccessCrmSection, canAccessLibrarySection, canAccessDisciplineSection, requestedViewFromLocation]);
+            }, [user, user?.id, user?.role, isAdminLikeRole, isPlainTrainer, canAccessLmsSection, canAccessResourceFteSection, canAccessOpResourceFteSection, canAccessAiQaSection, canAccessVerifierChatsSection, canAccessChatAppSection, canAccessTezChatsSection, canAccessGroupLateBotSection, canAccessSzovWallboardSection, canAccessTezWallboardSection, canAccessOpWallboardSection, canAccessFourYouSection, canAccessFleetEdm, canAccessOktellGuard, canAccessTezAutodialSection, canAccessDriverActivationSection, canAccessDriverMailings, canAccessTouchesSection, canAccessPaymentsSection, canAccessProductionSection, requestedProductionTaskFromLocation, canAccessTwofaSection, canAccessSyntonySection, canAccessSyntonyLeads, canOpenSyntonyChats, canAccessRentalSection, canAccessHiringSection, canAccessClientCardsSection, canAccessDressCodeSection, canAccessSecretSantaSection, canAccessHrOfficeSection, canAccessMailSection, canAccessFixedAssetsSection, canAccessComplaintsSection, canAccessCrmSection, canAccessLibrarySection, canAccessDisciplineSection, requestedViewFromLocation]);
 
             useEffect(() => {
                 if (!user?.id || requestedViewFromLocation !== 'tasks') return;
@@ -50549,6 +50570,11 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                     || !requestedWazzupChatFromLocation) return;
                 setWazzupInitialChat(requestedWazzupChatFromLocation);
             }, [user?.id, requestedViewFromLocation, requestedWazzupChatFromLocation]);
+            useEffect(() => {
+                if (!user?.id || requestedViewFromLocation !== 'tez_chats'
+                    || !requestedWazzupChatFromLocation) return;
+                setTezInitialChat(requestedWazzupChatFromLocation);
+            }, [user?.id, requestedViewFromLocation, requestedWazzupChatFromLocation]);
 
             useEffect(() => {
                 // Do not touch view while authentication is still initializing
@@ -50598,6 +50624,11 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                     else redirectToView('hours');
                 }
                 if (view === 'chatapp_chats' && !canAccessChatAppSection) {
+                    if (isAdminLikeRole) redirectToView('sv_list');
+                    else if (isSupervisorRole(user?.role)) redirectToView('operators');
+                    else redirectToView('hours');
+                }
+                if (view === 'tez_chats' && !canAccessTezChatsSection) {
                     if (isAdminLikeRole) redirectToView('sv_list');
                     else if (isSupervisorRole(user?.role)) redirectToView('operators');
                     else redirectToView('hours');
@@ -50748,7 +50779,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                     else if (isPlainTrainer) redirectToView('surveys');
                     else redirectToView('hours');
                 }
-            }, [isAuthInitializing, user, user?.role, isAdminLikeRole, isPlainTrainer, view, canAccessLmsSection, canAccessResourceFteSection, canAccessOpResourceFteSection, canAccessAiQaSection, canAccessVerifierChatsSection, canAccessChatAppSection, canAccessGroupLateBotSection, canAccessSzovWallboardSection, canAccessTezWallboardSection, canAccessOpWallboardSection, canAccessBaigaSection, canAccessTwofaSection, canAccessSyntonySection, canAccessSyntonyLeads, canOpenSyntonyChats, canAccessRentalSection, canAccessHiringSection, canAccessClientCardsSection, canAccessDressCodeSection, canAccessSecretSantaSection, canAccessHrOfficeSection, canAccessMailSection, canAccessFixedAssetsSection, isSuperAdmin, canAccessFourYouSection]);
+            }, [isAuthInitializing, user, user?.role, isAdminLikeRole, isPlainTrainer, view, canAccessLmsSection, canAccessResourceFteSection, canAccessOpResourceFteSection, canAccessAiQaSection, canAccessVerifierChatsSection, canAccessChatAppSection, canAccessTezChatsSection, canAccessGroupLateBotSection, canAccessSzovWallboardSection, canAccessTezWallboardSection, canAccessOpWallboardSection, canAccessBaigaSection, canAccessTwofaSection, canAccessSyntonySection, canAccessSyntonyLeads, canOpenSyntonyChats, canAccessRentalSection, canAccessHiringSection, canAccessClientCardsSection, canAccessDressCodeSection, canAccessSecretSantaSection, canAccessHrOfficeSection, canAccessMailSection, canAccessFixedAssetsSection, isSuperAdmin, canAccessFourYouSection]);
 
             useEffect(() => {
                 // Only mirror `view` into the URL after authentication has
@@ -56968,6 +56999,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 if (view === 'ai_qa' && canAccessAiQaSection) return;
                 if (view === 'wazzup_chats' && canAccessVerifierChatsSection) return;
                 if (view === 'chatapp_chats' && canAccessChatAppSection) return;
+                if (view === 'tez_chats' && canAccessTezChatsSection) return;
                 // «Табло СЗоВ» гейтится своим предикатом (глава/СВ СЗоВ), а не allowlist'ом отдела.
                 if (view === 'szov_wallboard' && canAccessSzovWallboardSection) return;
                 if (view === 'tez_wallboard' && canAccessTezWallboardSection) return;
@@ -57096,7 +57128,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 // Перенаправляем на первый разрешённый раздел роли (для sv это manage_operators, для оператора — salary).
                 const fallback = firstAllowedView(user, []) || 'salary';
                 if (fallback && fallback !== view) redirectToView(fallback);
-            }, [user?.id, user?.role, user?.department_code, user?.departmentCode, user?.headed_department_id, user?.headedDepartmentId, isAdminLikeRole, isDepartmentHeadUser, canUseAdminEmployeeAccounting, canAccessAiQaSection, canAccessVerifierChatsSection, canAccessChatAppSection, canAccessSzovWallboardSection, canAccessTezWallboardSection, canAccessOpWallboardSection, canAccessGroupLateBotSection, canAccessCrmSection, canAccessComplaintsSection, canAccessShuttleSection, canAccessParcelsSection, canAccessWaterSection, canAccessDisciplineSection, canAccessThermoboxesSection, canAccessTestNumbersSection, canAccessBaigaSection, canAccessSignLinksSection, canAccessOlxLeadsSection, canAccessOlxAdsSection, canAccessTouchesSection, canAccessOpFunnelSection, canAccessLibrarySection, canAccessSipSettingsFleet, canAccessSipSettingsTez, canAccessPaymentsSection, canAccessProductionSection, canAccessTwofaSection, canAccessSyntonySection, canAccessSyntonyLeads, canOpenSyntonyChats, canAccessRentalSection, canAccessHiringSection, canAccessClientCardsSection, canAccessDressCodeSection, canAccessSecretSantaSection, canAccessHrOfficeSection, canAccessMailSection, canAccessFixedAssetsSection, isEmployeeAccountingManager, workSchedulesViewOnly, wikiSectionEnabled, view]);
+            }, [user?.id, user?.role, user?.department_code, user?.departmentCode, user?.headed_department_id, user?.headedDepartmentId, isAdminLikeRole, isDepartmentHeadUser, canUseAdminEmployeeAccounting, canAccessAiQaSection, canAccessVerifierChatsSection, canAccessChatAppSection, canAccessTezChatsSection, canAccessSzovWallboardSection, canAccessTezWallboardSection, canAccessOpWallboardSection, canAccessGroupLateBotSection, canAccessCrmSection, canAccessComplaintsSection, canAccessShuttleSection, canAccessParcelsSection, canAccessWaterSection, canAccessDisciplineSection, canAccessThermoboxesSection, canAccessTestNumbersSection, canAccessBaigaSection, canAccessSignLinksSection, canAccessOlxLeadsSection, canAccessOlxAdsSection, canAccessTouchesSection, canAccessOpFunnelSection, canAccessLibrarySection, canAccessSipSettingsFleet, canAccessSipSettingsTez, canAccessPaymentsSection, canAccessProductionSection, canAccessTwofaSection, canAccessSyntonySection, canAccessSyntonyLeads, canOpenSyntonyChats, canAccessRentalSection, canAccessHiringSection, canAccessClientCardsSection, canAccessDressCodeSection, canAccessSecretSantaSection, canAccessHrOfficeSection, canAccessMailSection, canAccessFixedAssetsSection, isEmployeeAccountingManager, workSchedulesViewOnly, wikiSectionEnabled, view]);
 
             /* Временный просмотр всех графиков сняли (WORK_SCHEDULE_VIEW_ONLY_USER_IDS), а
                адрес раздела остался в ссылке или истории — уводим в «Графики работы» роли
@@ -57330,6 +57362,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                который однажды кликнули. */
             useEffect(() => {
                 if (view !== 'wazzup_chats') setWazzupInitialChat(null);
+                if (view !== 'tez_chats') setTezInitialChat(null);
             }, [view]);
 
             /* Задачам — тот же сброс, что и вики. Дедупликация фокус-запроса
@@ -57890,6 +57923,28 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 );
                 const wazzupChatsSidebarTitle = wazzupWaitingCount > 0
                     ? `Чаты, ждущие ответа: ${wazzupWaitingCount}` : undefined;
+                /* «Чаты Тез» (18.12.2026): переписка ChatApp отдела Тез КЦ — тот же счётчик чатов, ждущих
+                   ответа, но свой (аккаунт 'tez'). */
+                const renderTezChatsSidebarInner = () => (
+                    <>
+                        <FaIcon className="fas fa-headset"></FaIcon>
+                        {tezWaitingCount > 0 && (
+                            <span className="sidebar-surveys-collapsed-badge inline-flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full bg-orange-500 text-white text-[10px] font-semibold leading-none">
+                                {waitingBadgeLabel(tezWaitingCount)}
+                            </span>
+                        )}
+                        <span className="sidebar-text inline-flex items-center gap-2">
+                            <span>Чаты Тез</span>
+                            {tezWaitingCount > 0 && (
+                                <span className="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full bg-orange-500 text-white text-[10px] font-semibold leading-none">
+                                    {waitingBadgeLabel(tezWaitingCount)}
+                                </span>
+                            )}
+                        </span>
+                    </>
+                );
+                const tezChatsSidebarTitle = tezWaitingCount > 0
+                    ? `Чаты Тез, ждущие ответа: ${tezWaitingCount}` : undefined;
                 const renderEventsSidebarItemInner = () => (
                     <li>
                         <button
@@ -59145,6 +59200,19 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                                     </li>
                                                 </SidebarDeptScope>
                                             )}
+                                            {canAccessTezChatsSection && (
+                                                <SidebarDeptScope section="tez_chats" activeCode={activeDeptCode}>
+                                                    <li>
+                                                        <button
+                                                            onClick={(e) => handleSidebarViewNavigation(e, 'tez_chats')}
+                                                            title={tezChatsSidebarTitle}
+                                                            className={`relative w-full text-left py-3 px-4 rounded-lg hover:bg-blue-700 transition-all duration-200 flex items-center gap-3 ${view === 'tez_chats' ? 'bg-blue-700' : ''}`}
+                                                        >
+                                                            {renderTezChatsSidebarInner()}
+                                                        </button>
+                                                    </li>
+                                                </SidebarDeptScope>
+                                            )}
 
                                             {renderDividerIfInner(
                                                 canAccessSzovWallboardSection && deptAllowsInner('szov_wallboard'),
@@ -59441,6 +59509,19 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                                     className={`w-full text-left py-3 px-4 rounded-lg hover:bg-blue-700 transition-all duration-200 flex items-center gap-3 ${view === 'chatapp_chats' ? 'bg-blue-700' : ''}`}
                                                 >
                                                     <FaIcon className="fas fa-comment-dots"></FaIcon> <span className="sidebar-text">Чаты ChatApp</span>
+                                                </button>
+                                            </li>
+                                            )}
+                                            {/* «Чаты Тез» — СВ и глава Тез КЦ (смотрят переписку); админы — в своей ветке выше,
+                                                рядовые операторы Тез КЦ — в общей части меню ниже. */}
+                                            {canAccessTezChatsSection && (
+                                            <li>
+                                                <button
+                                                    onClick={(e) => handleSidebarViewNavigation(e, 'tez_chats')}
+                                                    title={tezChatsSidebarTitle}
+                                                    className={`relative w-full text-left py-3 px-4 rounded-lg hover:bg-blue-700 transition-all duration-200 flex items-center gap-3 ${view === 'tez_chats' ? 'bg-blue-700' : ''}`}
+                                                >
+                                                    {renderTezChatsSidebarInner()}
                                                 </button>
                                             </li>
                                             )}
@@ -59765,6 +59846,20 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                                 className={`relative w-full text-left py-3 px-4 rounded-lg hover:bg-blue-700 transition-all duration-200 flex items-center gap-3 ${view === 'wazzup_chats' ? 'bg-blue-700' : ''}`}
                                             >
                                                 {renderWazzupChatsSidebarInner()}
+                                            </button>
+                                        </li>
+                                    )}
+                                    {/* «Чаты Тез» рядовому оператору Тез КЦ (флаг tez_chat_operator): админы, глава и СВ
+                                        Тез КЦ видят пункт в своих ветках выше. */}
+                                    {canAccessTezChatsSection && !isAdminLikeRole && !isDepartmentManager && (
+                                        <li>
+                                            <button
+                                                type="button"
+                                                onClick={(e) => handleSidebarViewNavigation(e, 'tez_chats')}
+                                                title={tezChatsSidebarTitle}
+                                                className={`relative w-full text-left py-3 px-4 rounded-lg hover:bg-blue-700 transition-all duration-200 flex items-center gap-3 ${view === 'tez_chats' ? 'bg-blue-700' : ''}`}
+                                            >
+                                                {renderTezChatsSidebarInner()}
                                             </button>
                                         </li>
                                     )}
@@ -60664,6 +60759,9 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                 fourYouUnreadCount,
                 crmUnreadCount,
                 wazzupWaitingCount,
+                // «Чаты Тез»: пункт меню и его счётчик ждущих ответа.
+                tezWaitingCount,
+                canAccessTezChatsSection,
                 canAccessCrmSection,
                 complaintsBadgeCount,
                 canAccessComplaintsSection,
@@ -61075,7 +61173,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                         className={`main-content w-full ${
                             isCallEvaluationView
                                 ? 'p-0 h-screen overflow-hidden'
-                                : view === 'wazzup_chats'
+                                : (view === 'wazzup_chats' || view === 'tez_chats')
                                     ? 'wz-main-content p-0 bg-white h-full min-h-0 min-w-0 overflow-hidden'
                                 : syntonyViewReady
                                     ? 'p-0 bg-white h-full min-h-0 min-w-0 overflow-hidden'
@@ -61162,6 +61260,32 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                     withAccessTokenHeader={withAccessTokenHeader}
                                     initialChat={wazzupInitialChat}
                                     onInitialChatConsumed={clearWazzupInitialChat}
+                                />
+                            </Suspense>
+                        )}
+                        {/* «Чаты Тез» (владелец, 18.12.2026): переписка ChatApp отдела Тез КЦ тем же экраном,
+                            аккаунт 'tez'. Справа у чата — карточка клиента «Запросов КЦ» по его номеру: тем,
+                            кто пишет (оператор Тез КЦ, супер-админ); смотрящим она не заводит обращений. */}
+                        {view === "tez_chats" && canAccessTezChatsSection && (
+                            <Suspense fallback={<div className="flex min-h-[240px] items-center justify-center text-sm text-slate-500">Загрузка чатов…</div>}>
+                                <WazzupChatsView
+                                    user={user}
+                                    showToast={showToast}
+                                    apiBaseUrl={API_BASE_URL}
+                                    withAccessTokenHeader={withAccessTokenHeader}
+                                    accountScope="tez"
+                                    view="tez_chats"
+                                    title="Чаты Тез"
+                                    subtitle="Переписка ChatApp: «Тех отдел» и «Отдел продаж»; история хранится 45 дней"
+                                    initialChat={tezInitialChat}
+                                    onInitialChatConsumed={clearTezInitialChat}
+                                    sidePanel={(isTezChatOperator(user) || normalizeRole(user?.role) === 'super_admin')
+                                        ? ({ chat, account, onClose }) => (
+                                            <Suspense fallback={null}>
+                                                <ChatClientCard apiBaseUrl={API_BASE_URL} headers={withAccessTokenHeader}
+                                                    chat={chat} account={account} showToast={showToast} onClose={onClose} />
+                                            </Suspense>
+                                        ) : null}
                                 />
                             </Suspense>
                         )}
@@ -68408,6 +68532,21 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                 mayProcess
                                 operator={isWazzupChatOperator(user) || isWazzupChatPotok(user)}
                                 userId={user.id}
+                            />
+                        </Suspense>
+                    )}
+                    {/* «Чаты Тез»: свой счётчик ждущих ответа в меню — оператору Тез КЦ (после QR) и супер-админу. */}
+                    {user && (isTezChatOperator(user) || normalizeRole(user.role) === 'super_admin')
+                        && canAccessTezChatsForUser(user) && (
+                        <Suspense fallback={null}>
+                            <WazzupWaitingKeeper
+                                key={`tez:${user.id}`}
+                                apiBaseUrl={API_BASE_URL}
+                                withAccessTokenHeader={withAccessTokenHeader}
+                                mayProcess
+                                operator={isTezChatOperator(user)}
+                                userId={user.id}
+                                account="tez"
                             />
                         </Suspense>
                     )}

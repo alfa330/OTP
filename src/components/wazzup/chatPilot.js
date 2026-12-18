@@ -36,7 +36,12 @@ export const GLOBAL_CHANNEL_IDS = new Set([
 export const pilotChatKey = (account, chat) => chat
     ? JSON.stringify([account, chat.channelId, chat.chatId]) : '';
 
-export const pilotDraftStorageKey = (chat) => `icore.wazzup.pilot.draft.${pilotChatKey('op', chat)}`;
+/* Аккаунты с режимом обработки (wazzup/accounts.py: PROCESSING_ACCOUNTS): «Верификаторы» и
+   «Чаты Тез» (ChatApp, 18.12.2026). Писать, «ждут ответа», заметки и «печатает» есть только у них. */
+export const PROCESSING_ACCOUNTS = Object.freeze(['op', 'tez']);
+export const isProcessingAccount = (account) => PROCESSING_ACCOUNTS.includes(account);
+
+export const pilotDraftStorageKey = (chat, account = 'op') => `icore.wazzup.pilot.draft.${pilotChatKey(account, chat)}`;
 
 export const newClientMessageId = () => {
     if (globalThis.crypto?.randomUUID) return globalThis.crypto.randomUUID();

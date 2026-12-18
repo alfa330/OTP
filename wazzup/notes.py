@@ -4,6 +4,8 @@ from datetime import datetime
 
 from flask import jsonify, request
 
+from .accounts import PROCESSING_ACCOUNTS, clean_channel_id
+
 MAX_TEXT = 4000
 PAGE_SIZE = 200
 NOTE_COLUMNS = 'id,created_at,text,author_name,author_id'
@@ -24,23 +26,23 @@ def _json(status=200, **values):
 
 def register_note_routes(bp, actor, require_api_key, preflight, db, excluded_channels=()):
     def scope(values):
-        if values.get('account') != 'op':
-            return None, _json(403, error='Комментарии доступны в чатах Верификаторов')
+        account = values.get('account')
+        if account not in PROCESSING_ACCOUNTS:
+            return None, _json(403, error='Комментарии доступны в чатах обработки')
         channel, chat = values.get('channelId'), values.get('chatId')
         if (not isinstance(channel, str) or not isinstance(chat, str)
                 or not chat.strip() or len(chat) > 100):
             return None, _json(400, error='Укажите канал и чат')
-        try:
-            channel = str(uuid.UUID(channel))
-        except (ValueError, TypeError, AttributeError):
+        channel = clean_channel_id(account, channel)
+        if channel is None:
             return None, _json(400, error='Некорректный канал')
         if channel in excluded_channels:
             return None, _json(403, error='Этот канал обрабатывается отдельно')
-        return (channel, chat), None
+        return (account, channel, chat), None
 
-    def exists(cursor, channel, chat):
-        cursor.execute("SELECT 1 FROM wazzup_chats WHERE account='op' "
-                       "AND channel_id=%s AND chat_id=%s", (channel, chat))
+    def exists(cursor, account, channel, chat):
+        cursor.execute("SELECT 1 FROM wazzup_chats WHERE account=%s "
+                       "AND channel_id=%s AND chat_id=%s", (account, channel, chat))
         return cursor.fetchone() is not None
 
     @bp.route('/notes', methods=['GET', 'POST', 'OPTIONS'])
@@ -59,7 +61,7 @@ def register_note_routes(bp, actor, require_api_key, preflight, db, excluded_cha
         context, error = scope(values)
         if error:
             return error
-        channel, chat = context
+        account, channel, chat = context
 
         if request.method == 'GET':
             before_id = values.get('beforeId')
@@ -69,20 +71,20 @@ def register_note_routes(bp, actor, require_api_key, preflight, db, excluded_cha
                 except (ValueError, TypeError, AttributeError):
                     return _json(400, error='Некорректная страница комментариев')
             with db._get_cursor() as cursor:
-                if not exists(cursor, channel, chat):
+                if not exists(cursor, account, channel, chat):
                     return _json(404, error='Чат не найден')
                 before = None
                 if before_id:
-                    cursor.execute("SELECT created_at,id FROM wazzup_chat_notes WHERE account='op' "
-                                   "AND channel_id=%s AND chat_id=%s AND id=%s", (channel, chat, before_id))
+                    cursor.execute("SELECT created_at,id FROM wazzup_chat_notes WHERE account=%s "
+                                   "AND channel_id=%s AND chat_id=%s AND id=%s", (account, channel, chat, before_id))
                     before = cursor.fetchone()
                     if before is None:
                         return _json(404, error='Комментарий для этой страницы не найден')
-                cursor.execute("SELECT " + NOTE_COLUMNS + " FROM wazzup_chat_notes WHERE account='op' "
+                cursor.execute("SELECT " + NOTE_COLUMNS + " FROM wazzup_chat_notes WHERE account=%s "
                                "AND channel_id=%s AND chat_id=%s "
                                + ("AND (created_at,id)<(%s,%s) " if before else '')
                                + "ORDER BY created_at DESC,id DESC LIMIT %s",
-                               (channel, chat) + (tuple(before) if before else ()) + (PAGE_SIZE + 1,))
+                               (account, channel, chat) + (tuple(before) if before else ()) + (PAGE_SIZE + 1,))
                 rows = cursor.fetchall()
             has_more = len(rows) > PAGE_SIZE
             items = [note_item(row) for row in reversed(rows[:PAGE_SIZE])]
@@ -99,13 +101,13 @@ def register_note_routes(bp, actor, require_api_key, preflight, db, excluded_cha
         # Claim the UUID in one transaction before notifying other viewers. A
         # timeout/retry cannot create a duplicate or change its original author.
         with db._get_cursor() as cursor:
-            if not exists(cursor, channel, chat):
+            if not exists(cursor, account, channel, chat):
                 return _json(404, error='Чат не найден')
             cursor.execute("INSERT INTO wazzup_chat_notes "
                            "(id,account,channel_id,chat_id,client_note_id,author_id,author_name,text) "
-                           "VALUES(%s,'op',%s,%s,%s,%s,%s,%s) "
+                           "VALUES(%s,%s,%s,%s,%s,%s,%s,%s) "
                            "ON CONFLICT(author_id,client_note_id) DO NOTHING RETURNING " + NOTE_COLUMNS,
-                           (str(uuid.uuid4()), channel, chat, client_id, user[0],
+                           (str(uuid.uuid4()), account, channel, chat, client_id, user[0],
                             str(user[2] or user[7] or 'Оператор'), text))
             row = cursor.fetchone()
             if row is not None:
@@ -115,7 +117,7 @@ def register_note_routes(bp, actor, require_api_key, preflight, db, excluded_cha
                                "FROM wazzup_chat_notes WHERE author_id=%s AND client_note_id=%s",
                                (user[0], client_id))
                 row = cursor.fetchone()
-                if row is None or tuple(row[5:8]) != ('op', channel, chat) or row[2] != text:
+                if row is None or tuple(row[5:8]) != (account, channel, chat) or row[2] != text:
                     return _json(409, error='Этот идентификатор уже использован для другого комментария',
                                  code='REQUEST_CONFLICT')
                 result, status = note_item(row), 200

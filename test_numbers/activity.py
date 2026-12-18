@@ -60,7 +60,7 @@ SOURCES = {
     'chatapp': {'kind': 'chat', 'label': 'WhatsApp · Тез КЦ'},
 }
 
-_WAZZUP_ACCOUNTS = {'op': 'Верификаторы', 'potok': 'Поток'}
+_WAZZUP_ACCOUNTS = {'op': 'Верификаторы', 'potok': 'Поток', 'tez': 'Чаты Тез'}
 
 # Итог звонка Binotel приходит кодом вендора — на экран словами.
 _BINOTEL_RESULTS = {

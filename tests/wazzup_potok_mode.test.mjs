@@ -32,7 +32,8 @@ test('окно CRM (владелец, 23.10.2026): кто пишет там бе
 
 test('раздел: у «Потока» нет карточек водителя и их вкладки', () => {
     assert.match(view, /const driverCardEnabled = account === 'op' && !potok &&/);
-    assert.match(view, /\{operator && !potok && \(/);
+    // «Чаты Тез» (18.12.2026, scoped) карточек водителя тоже не показывает.
+    assert.match(view, /\{operator && !potok && !scoped && \(/);
     assert.match(view, /\{account === 'op' && !potok && \(\s*<div className="wazzup-scrollbar min-h-0 flex-1 overflow-y-auto p-4 sm:p-6"\s*style=\{\{ display: mainTab === 'cards'/);
 });
 

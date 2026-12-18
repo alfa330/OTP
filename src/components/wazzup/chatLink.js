@@ -22,6 +22,10 @@
 import { stripTechnicalQueryParams } from '../../utils/urlHygiene.js';
 
 export const WAZZUP_CHATS_VIEW = 'wazzup_chats';
+/* «Чаты Тез» (18.12.2026) — тот же экран со своим пунктом меню и своим аккаунтом ('tez'). Аккаунт
+   задаёт сам раздел, поэтому в адресе его нет: ?view=tez_chats&chat=<линия>/<номер>. */
+export const TEZ_CHATS_VIEW = 'tez_chats';
+const SCOPED_VIEWS = [TEZ_CHATS_VIEW];
 export const APP_VIEW_QUERY_PARAM = 'view';
 export const WAZZUP_CHAT_QUERY_PARAM = 'chat';
 /* Аккаунт Wazzup (wazzup/accounts.py на бэкенде): раздел смотрит в два —
@@ -166,7 +170,7 @@ export const pickWazzupChatByPhone = (items, phone) => matchWazzupChatsByPhone(i
 const FOREIGN_QUERY_PARAMS = ['task_id', 'task', 'ticket_id', 'article'];
 
 /** Ссылка на чат, которую можно скопировать и отправить. '' — если пара битая. */
-export const buildWazzupChatLink = (chat, account = WAZZUP_DEFAULT_ACCOUNT) => {
+export const buildWazzupChatLink = (chat, account = WAZZUP_DEFAULT_ACCOUNT, view = WAZZUP_CHATS_VIEW) => {
     if (typeof window === 'undefined') return '';
     const target = formatWazzupChatTarget(chat);
     if (!target) return '';
@@ -175,9 +179,10 @@ export const buildWazzupChatLink = (chat, account = WAZZUP_DEFAULT_ACCOUNT) => {
         // Метки перезагрузки в ссылку не переносим — см. utils/urlHygiene.js.
         stripTechnicalQueryParams(url);
         FOREIGN_QUERY_PARAMS.forEach((name) => url.searchParams.delete(name));
-        url.searchParams.set(APP_VIEW_QUERY_PARAM, WAZZUP_CHATS_VIEW);
+        url.searchParams.set(APP_VIEW_QUERY_PARAM, view);
         url.searchParams.set(WAZZUP_CHAT_QUERY_PARAM, target);
-        setAccountParam(url, account);
+        if (SCOPED_VIEWS.includes(view)) url.searchParams.delete(WAZZUP_ACCOUNT_QUERY_PARAM);
+        else setAccountParam(url, account);
         return url.toString();
     } catch (error) {
         return '';
@@ -190,21 +195,23 @@ export const buildWazzupChatLink = (chat, account = WAZZUP_DEFAULT_ACCOUNT) => {
  * должно уводить туда, откуда человек пришёл в портал, а не отматывать
  * открытые чаты по одному.
  */
-export const syncWazzupChatDeepLink = (chat, account = WAZZUP_DEFAULT_ACCOUNT) => {
+export const syncWazzupChatDeepLink = (chat, account = WAZZUP_DEFAULT_ACCOUNT, view = WAZZUP_CHATS_VIEW) => {
     if (typeof window === 'undefined') return;
     try {
         const url = new URL(window.location.href);
         stripTechnicalQueryParams(url);
         const target = formatWazzupChatTarget(chat);
         if (target) {
-            url.searchParams.set(APP_VIEW_QUERY_PARAM, WAZZUP_CHATS_VIEW);
+            url.searchParams.set(APP_VIEW_QUERY_PARAM, view);
             url.searchParams.set(WAZZUP_CHAT_QUERY_PARAM, target);
         } else {
             url.searchParams.delete(WAZZUP_CHAT_QUERY_PARAM);
         }
         /* Аккаунт в адресе держим и без открытого чата: перезагрузка на
-           «Потоке» обязана вернуть «Поток», а не Верификаторов. */
-        setAccountParam(url, account);
+           «Потоке» обязана вернуть «Поток», а не Верификаторов. У раздела со своим
+           аккаунтом («Чаты Тез») его задаёт сам раздел. */
+        if (SCOPED_VIEWS.includes(view)) url.searchParams.delete(WAZZUP_ACCOUNT_QUERY_PARAM);
+        else setAccountParam(url, account);
         window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`);
     } catch (error) {
         // В урезанных браузерных контекстах адресная строка недоступна — не беда.

@@ -49,7 +49,8 @@ class UploadCursor(MemoryCursor):
         self.rows = []
         self.db.statements.append((sql, values))
         if sql.startswith('INSERT INTO wazzup_pilot_uploads'):
-            identifier, cid, chat, uid, client_id, name, mime, kind, size, digest, bucket, path = values
+            # Аккаунт — параметром (18.12.2026: вложения есть и у «Чатов Тез»).
+            identifier, _account, cid, chat, uid, client_id, name, mime, kind, size, digest, bucket, path = values
             key = (uid, client_id)
             if key not in self.db.uploads:
                 self.db.uploads[key] = dict(id=identifier, channel_id=cid, chat_id=chat, user_id=uid,
@@ -59,11 +60,11 @@ class UploadCursor(MemoryCursor):
                 self.row = (identifier,)
         elif sql.startswith(uploads._SELECT.strip()):
             if 'AND id=%s' in sql:
-                identifier, uid, cid, chat = values
+                _account, identifier, uid, cid, chat = values
                 item = next((v for v in self.db.uploads.values() if
                     (v['id'], v['user_id'], v['channel_id'], v['chat_id']) == (identifier, uid, cid, chat)), None)
             else:
-                item = self.db.uploads.get(tuple(values))
+                item = self.db.uploads.get(tuple(values[1:]))
             self.row = tuple(item[k] for k in uploads._FIELDS) if item else None
         elif sql.startswith('SELECT id,bucket,blob_path'):
             self.rows = [(v['id'], v['bucket'], v['blob_path']) for v in self.db.uploads.values()
@@ -74,7 +75,7 @@ class UploadCursor(MemoryCursor):
                 if (item['id'], item['bucket'], item['blob_path']) == values:
                     item['deleted_at'] = datetime.now(timezone.utc)
         elif sql.startswith('UPDATE wazzup_pilot_uploads SET link_hash=%s,'):
-            digest, minutes, identifier = values
+            digest, minutes, _account, identifier = values
             for item in self.db.uploads.values():
                 if item['id'] == identifier:
                     item['link_hash'] = digest

@@ -21,6 +21,7 @@ from flask import Response, g, jsonify, request
 from PIL import Image, UnidentifiedImageError
 from werkzeug.exceptions import RequestEntityTooLarge
 
+from . import accounts
 from .attachments import AttachmentError, _rate
 
 MAX_FILE = 10 * 1024 * 1024
@@ -43,7 +44,7 @@ _cleanup_running = threading.Lock()
 _cleanup_after = 0
 _FIELDS = ('id', 'channel_id', 'chat_id', 'user_id', 'original_name', 'content_type',
            'message_type', 'file_size', 'sha256', 'bucket', 'blob_path', 'expires_at', 'deleted_at')
-_SELECT = 'SELECT ' + ','.join(_FIELDS) + " FROM wazzup_pilot_uploads WHERE account='op' "
+_SELECT = 'SELECT ' + ','.join(_FIELDS) + " FROM wazzup_pilot_uploads WHERE account=%s "
 
 # Extension and actual bytes must agree. The browser's MIME is not trusted.
 _TYPES = {
@@ -88,11 +89,11 @@ def _available(item):
         raise UploadError('Срок хранения вложения истёк. Выберите файл ещё раз.', 410, 'ATTACHMENT_EXPIRED')
 
 
-def resolve_upload(db, user_id, channel_id, chat_id, attachment_id):
+def resolve_upload(db, user_id, channel_id, chat_id, attachment_id, account='op'):
     """Validate the immutable file before claiming a NEW outbox entry."""
     with db._get_cursor() as cursor:
         cursor.execute(_SELECT + 'AND id=%s AND user_id=%s AND channel_id=%s AND chat_id=%s',
-                       (attachment_id, user_id, channel_id, chat_id))
+                       (account, attachment_id, user_id, channel_id, chat_id))
         row = cursor.fetchone()
     if not row:
         raise UploadError('Вложение не найдено в этом чате. Выберите файл ещё раз.', 404, 'ATTACHMENT_NOT_FOUND')
@@ -130,14 +131,14 @@ def _link_digest(token):
     return hashlib.sha256(token.encode('ascii')).hexdigest()
 
 
-def issue_link(cursor, item, base):
+def issue_link(cursor, item, base, account='op'):
     """Called in the transaction that claims the outbox entry, so the link works
     before the vendor POST. Only the token's hash is kept: do not persist the
     link itself in chat history, drafts, logs or errors."""
     token = secrets.token_urlsafe(32)
     cursor.execute("UPDATE wazzup_pilot_uploads SET link_hash=%s,"
-                   "link_expires_at=now() + %s * interval '1 minute' WHERE account='op' AND id=%s",
-                   (_link_digest(token), LINK_MINUTES, item['id']))
+                   "link_expires_at=now() + %s * interval '1 minute' WHERE account=%s AND id=%s",
+                   (_link_digest(token), LINK_MINUTES, account, item['id']))
     return base + '/files/' + token + '/' + link_name(item['original_name'])
 
 
@@ -212,7 +213,7 @@ def cleanup_expired(db, gcs):
         started = time.monotonic()
         with db._get_cursor() as cursor:
             cursor.execute("SELECT id,bucket,blob_path FROM wazzup_pilot_uploads "
-                           "WHERE account='op' AND expires_at < now() - interval '5 minutes' AND deleted_at IS NULL "
+                           "WHERE expires_at < now() - interval '5 minutes' AND deleted_at IS NULL "
                            'ORDER BY expires_at LIMIT 32')
             rows = cursor.fetchall()
         if not rows:
@@ -285,10 +286,18 @@ def register_upload_routes(bp, actor, require_api_key, preflight, db, excluded_c
             parser.max_form_parts = 6
             _, form, incoming_files = parser.parse(request.stream, request.mimetype,
                                                   request.content_length, request.mimetype_params)
-            if form.get('account') != 'op':
+            account = form.get('account')
+            if account not in accounts.PROCESSING_ACCOUNTS:
                 raise UploadError('Недоступный аккаунт', 403)
             try:
-                cid = str(uuid.UUID(form.get('channelId', '')))
+                if accounts.is_chatapp(account):
+                    # «Тез»: канал — линия ChatApp 'ca-<id>-<тип>' (tez_chats/bridge.py).
+                    from tez_chats import bridge as tez_bridge
+                    cid = str(form.get('channelId', ''))
+                    if not tez_bridge.is_channel(cid):
+                        raise ValueError('channel')
+                else:
+                    cid = str(uuid.UUID(form.get('channelId', '')))
                 upload_id = str(uuid.UUID(form.get('clientUploadId', '')))
             except (ValueError, TypeError, AttributeError):
                 raise UploadError('Некорректный идентификатор вложения или канала') from None
@@ -308,19 +317,19 @@ def register_upload_routes(bp, actor, require_api_key, preflight, db, excluded_c
             data = file.read(MAX_FILE + 1)
             prepared = prepare_file(data, file.filename)
             with db._get_cursor() as cursor:
-                cursor.execute(_SELECT + 'AND user_id=%s AND client_upload_id=%s', (user[0], upload_id))
+                cursor.execute(_SELECT + 'AND user_id=%s AND client_upload_id=%s', (account, user[0], upload_id))
                 row = cursor.fetchone()
             if row:
                 item = dict(zip(_FIELDS, row))
                 _check_replay(item, prepared, cid, chat)
                 _available(item)
                 return jsonify(attachment=public_item(item)), 200, {'Cache-Control': 'private, no-store'}
-            channel = next((c for c in channels('op') if c.get('channelId') == cid), None)
+            channel = next((c for c in channels(account) if c.get('channelId') == cid), None)
             if not channel or channel.get('state') != 'active' or channel.get('transport') not in ('whatsapp', 'wapi'):
                 raise UploadError('Выберите активный канал WhatsApp')
             with db._get_cursor() as cursor:
-                cursor.execute("SELECT chat_type FROM wazzup_chats WHERE account='op' AND channel_id=%s AND chat_id=%s",
-                               (cid, chat))
+                cursor.execute("SELECT chat_type FROM wazzup_chats WHERE account=%s AND channel_id=%s AND chat_id=%s",
+                               (account, cid, chat))
                 known = cursor.fetchone()
             if not known or known[0] != 'whatsapp':
                 raise UploadError('Выберите существующий личный чат WhatsApp')
@@ -342,13 +351,13 @@ def register_upload_routes(bp, actor, require_api_key, preflight, db, excluded_c
                 cursor.execute("""INSERT INTO wazzup_pilot_uploads
                     (id,account,channel_id,chat_id,user_id,client_upload_id,original_name,
                      content_type,message_type,file_size,sha256,bucket,blob_path)
-                    VALUES (%s,'op',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                     ON CONFLICT(user_id,client_upload_id) DO NOTHING RETURNING id""",
-                    (identifier, cid, chat, user[0], upload_id, prepared['original_name'],
+                    (identifier, account, cid, chat, user[0], upload_id, prepared['original_name'],
                      prepared['content_type'], prepared['message_type'], prepared['file_size'],
                      prepared['sha256'], bucket, path))
                 claimed = cursor.fetchone()
-                cursor.execute(_SELECT + 'AND user_id=%s AND client_upload_id=%s', (user[0], upload_id))
+                cursor.execute(_SELECT + 'AND user_id=%s AND client_upload_id=%s', (account, user[0], upload_id))
                 item = dict(zip(_FIELDS, cursor.fetchone()))
             if not claimed:
                 uploaded = blob  # This concurrent retry lost to an existing row.
@@ -384,7 +393,7 @@ def register_upload_routes(bp, actor, require_api_key, preflight, db, excluded_c
         if _LINK_TOKEN.fullmatch(token):
             with db._get_cursor() as cursor:
                 cursor.execute("SELECT bucket,blob_path,content_type,file_size FROM wazzup_pilot_uploads "
-                               "WHERE account='op' AND link_hash=%s AND link_expires_at > now() "
+                               "WHERE link_hash=%s AND link_expires_at > now() "
                                "AND deleted_at IS NULL", (_link_digest(token),))
                 row = cursor.fetchone()
         if not row:
@@ -397,10 +406,9 @@ def register_upload_routes(bp, actor, require_api_key, preflight, db, excluded_c
             response.headers['Content-Length'] = str(size)
         else:
             try:
-                response = Response(gcs['client']().bucket(bucket).blob(path).download_as_bytes(timeout=20),
-                                    content_type=mime)
+                response = Response(_read_object(gcs, bucket, path), content_type=mime)
             except Exception as error:
-                gone = getattr(error, 'code', None) == 404
+                gone = getattr(error, 'code', None) == 404 or type(error).__name__ == 'Missing'
                 logging.warning('Wazzup pilot file fetch failed status=%d error_type=%s',
                                 404 if gone else 503, type(error).__name__)
                 return Response('Not found' if gone else 'Unavailable', status=404 if gone else 503,
@@ -413,6 +421,31 @@ def register_upload_routes(bp, actor, require_api_key, preflight, db, excluded_c
         g.allow_public_cache = True
         response.headers['Cache-Control'] = 'private, max-age=300'
         return response
+
+
+def _read_object(gcs, bucket, path):
+    """Байты вложения (до 10 МБ). Сначала — чтение частями (gcs['reader'], монолит даёт
+    common/gcs_reader.open_range): на проде (Yandex Cloud) соединение с Google застревает посреди файла
+    до минуты, а поставщик (Wazzup, ChatApp) качает файл, пока отвечает на нашу отправку, и столько не
+    ждёт. Читателя нет или Google отказал — прежний клиент хранилища."""
+    reader = gcs.get('reader') if isinstance(gcs, dict) else None
+    remote = None
+    if callable(reader):
+        try:
+            remote = reader(bucket, path)
+        except Exception as error:  # noqa: BLE001
+            if type(error).__name__ == 'Missing':
+                raise
+            remote = None
+    if remote is not None:
+        try:
+            return b''.join(remote)
+        finally:
+            try:
+                remote.close()
+            except Exception:  # noqa: BLE001
+                pass
+    return gcs['client']().bucket(bucket).blob(path).download_as_bytes(timeout=20)
 
 
 def _check_replay(item, prepared, channel_id, chat_id):

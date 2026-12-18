@@ -55,8 +55,11 @@ def author_key(account, author_id=None, author_name=None):
     автора нет, только имя; чтобы привязка одного человека не разъезжалась
     между историей и возможным вебхуком, у такого аккаунта ключ ВСЕГДА
     строится из нормализованного имени: 'potok:жолмаганбет ардак'.
-    None — автора нет (входящее или безымянная отправка через API)."""
-    if account == 'op':
+    None — автора нет (входящее или безымянная отправка через API).
+
+    У «Тез» (ChatApp) ключ уже собран мостом tez_chats/bridge.py: 'ca:<id сотрудника ChatApp>' или
+    'icore:<id>' для отправок iCORE — берём как есть, как у «op»."""
+    if account in ('op', 'tez'):
         return str(author_id) if author_id is not None else None
     name = normalize_name(author_name)
     return f'{account}:{name}' if name else None

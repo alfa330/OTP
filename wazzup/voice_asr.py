@@ -120,12 +120,10 @@ class VoiceError(Exception):
 
 
 def allowed_url(url):
-    try:
-        parsed = urlsplit(url)
-        return (parsed.scheme == 'https' and parsed.hostname == 'store.wazzup24.com'
-                and parsed.port in (None, 443) and not parsed.username and not parsed.password)
-    except (ValueError, TypeError):
-        return False
+    """Хранилище Wazzup или CDN ChatApp («Чаты Тез», 18.12.2026) — те же хосты, что у просмотра
+    вложений (wazzup/attachments.py)."""
+    from .attachments import _allowed_url
+    return _allowed_url(url)
 
 
 def download(url, *, session_factory=requests.Session, clock=time.monotonic):

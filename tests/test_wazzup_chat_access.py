@@ -306,6 +306,14 @@ def _user_tuple(user_id):
     return tuple(row)
 
 
+# Режимы аккаунта «Тез» — их считает _tez_chat_access_state (свои тесты — test_tez_chats_access.py).
+TEZ_STATES = {
+    20: {'user_id': 20, 'mode': 'tez', 'locked': False, 'can_process': True, 'channels': None, 'account': 'tez'},
+    21: {'user_id': 21, 'mode': 'tez', 'locked': True, 'can_process': False, 'channels': None, 'account': 'tez'},
+    2: {'user_id': 2, 'mode': 'full', 'locked': False, 'can_process': False, 'channels': None, 'account': 'tez'},
+}
+
+
 class ChatAccessWiringTests(unittest.TestCase):
     def setUp(self):
         self.state_calls = []
@@ -340,10 +348,18 @@ class ChatAccessWiringTests(unittest.TestCase):
         wazzup_access = SimpleNamespace(
             MODE_FULL=access.MODE_FULL, MODE_OPERATOR=access.MODE_OPERATOR,
             MODE_POTOK=access.MODE_POTOK, MODE_CRM=access.MODE_CRM, GATED_MODES=access.GATED_MODES,
+            MODE_TEZ=access.MODE_TEZ, TEZ_ACCOUNT=access.TEZ_ACCOUNT, MODE_ACCOUNTS=access.MODE_ACCOUNTS,
             POTOK_CHANNEL_IDS=access.POTOK_CHANNEL_IDS, CRM_CHANNEL_IDS=access.CRM_CHANNEL_IDS,
             processes_without_gate=access.processes_without_gate,
             crm_window_applies=access.crm_window_applies,
             load_operator_state=load_operator_state, load_crm_window_state=load_crm_window_state)
+        self.tez_calls = []
+
+        def tez_state(user_id):
+            # «Чаты Тез» (18.12.2026): свои правила — здесь только то, что они спрашиваются отдельно.
+            test.tez_calls.append(user_id)
+            return TEZ_STATES.get(user_id, {'user_id': user_id, 'mode': None, 'locked': False,
+                                            'can_process': False, 'channels': None, 'account': 'tez'})
         self.g = SimpleNamespace(user_id=None)
         self.namespace = {
             'g': self.g, 'db': _Db(), 'wazzup_access': wazzup_access,
@@ -359,6 +375,8 @@ class ChatAccessWiringTests(unittest.TestCase):
                 (self.g.user_id, None) if self.g.user_id in FULL_AUDIENCE
                 else (None, ({'error': 'forbidden'}, 403))),
             '_wazzup_account_arg': lambda: self.account,
+            '_wazzup_request_account': lambda: self.account,
+            '_tez_chat_access_state': tez_state,
         }
         _load(('_wazzup_chat_access', '_wazzup_chat_reader_guard'), self.namespace)
 
@@ -445,6 +463,40 @@ class ChatAccessWiringTests(unittest.TestCase):
                 self.assertEqual(guard(), (None, ({'error': 'forbidden'}, 403)), (gated, account))
             self._as(2)
             self.assertEqual(guard(), (2, None), account)
+
+    # ── «Чаты Тез» (владелец, 18.12.2026) ──
+
+    def test_tez_account_has_its_own_rule_and_never_leaks_into_op(self):
+        """Аккаунт 'tez' считается своим правилом; верификатор и «Поток» его не видят, а оператор
+        Тез не видит «op» и «Поток» — ни списком, ни ручками."""
+        guard = self.namespace['_wazzup_chat_reader_guard']
+        forbidden = (None, ({'error': 'forbidden'}, 403))
+        self.account = 'tez'
+        self._as(20)
+        self.assertEqual(guard(), (20, None))
+        self._as(21)
+        requester, error = guard()
+        self.assertIsNone(requester)
+        self.assertEqual((error[1], error[0]['code']), (403, 'CHAT_ACCESS_LOCKED'))
+        for op_people in (5, 10, 3, 4):
+            self._as(op_people)
+            self.assertEqual(guard(), forbidden, op_people)
+        self.assertEqual(self.state_calls, [], 'правило верификатора у «Тез» не спрашивается')
+        # Оператор Тез в аккаунтах Wazzup: режима нет — отказ.
+        for account in ('op', 'potok'):
+            self.account = account
+            self._as(20)
+            self.assertEqual(guard(), forbidden, account)
+
+    def test_tez_and_op_rules_are_computed_once_each_per_request(self):
+        self._as(2)
+        self.account = 'tez'
+        for _ in range(3):
+            self.namespace['_wazzup_chat_access']()
+            self.namespace['_wazzup_chat_reader_guard']()
+        self.account = 'op'
+        self.namespace['_wazzup_chat_access']()
+        self.assertEqual(self.tez_calls, [2])
 
     # ── окно CRM (владелец, 23.10.2026: «дать доступ писать через crm всем кто есть в crm») ──
 

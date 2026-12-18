@@ -224,8 +224,9 @@ test('ссылка-по-номеру после разрешения переп�
 
 test('App.jsx снимает метку чата при уходе из раздела — в обоих местах', () => {
   const source = readFileSync(new URL('../src/App.jsx', import.meta.url), 'utf8');
+  // С 18.12.2026 метку держит и «Чаты Тез» (?view=tez_chats&chat=…) — тот же экран со своим аккаунтом.
   const guards = source.match(
-    /if\s*\(nextView\s*!==\s*'wazzup_chats'\)\s*\{\r?\n\s*url\.searchParams\.delete\(WAZZUP_CHAT_QUERY_PARAM\);/g
+    /if\s*\(nextView\s*!==\s*'wazzup_chats'(?:\s*&&\s*nextView\s*!==\s*'tez_chats')?\)\s*\{\r?\n\s*url\.searchParams\.delete\(WAZZUP_CHAT_QUERY_PARAM\);/g
   );
   assert.equal(guards?.length, 2, 'нужны buildAppViewUrl и syncAppViewWithUrl');
 });

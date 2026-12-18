@@ -55,17 +55,21 @@ const snapshot = () => state;
 
 const errorText = (error, fallback) => error?.response?.data?.error || fallback;
 
+/* Аккаунт раздела: «Верификаторы» ('op') или «Чаты Тез» ('tez', 18.12.2026) — у них разные правила
+   доступа на сервере (wazzup/access.py), и замок с QR спрашивается про свой аккаунт. Для «op» адрес
+   прежний (без account): так же его зовёт WazzupShiftKeeper вкладок, открытых до выкладки. */
 const request = (method, path, body) => axios({
     method,
     url: `${api.apiBaseUrl}/api/wazzup/workspace${path}`,
-    data: body,
+    params: method === 'get' && api.account !== 'op' ? { account: api.account } : undefined,
+    data: method === 'get' ? body : (api.account !== 'op' ? { ...(body || {}), account: api.account } : body),
     headers: api.headers(),
     timeout: 20000,
 });
 
-export const configureWorkspace = ({ apiBaseUrl, headers, ownerId }) => {
-    if (api && (api.ownerId !== ownerId || api.apiBaseUrl !== apiBaseUrl)) resetWorkspace();
-    api = { apiBaseUrl, ownerId, headers: () => (typeof headers === 'function' ? headers() : {}) || {} };
+export const configureWorkspace = ({ apiBaseUrl, headers, ownerId, account = 'op' }) => {
+    if (api && (api.ownerId !== ownerId || api.apiBaseUrl !== apiBaseUrl || api.account !== account)) resetWorkspace();
+    api = { apiBaseUrl, ownerId, account, headers: () => (typeof headers === 'function' ? headers() : {}) || {} };
 };
 
 export const resetWorkspace = () => {
@@ -183,7 +187,7 @@ export const requestWorkspaceQr = async () => {
     return data;
 };
 
-export const useWorkspace = (ownerId) => {
+export const useWorkspace = (ownerId, account = 'op') => {
     const value = useSyncExternalStore(subscribe, snapshot, snapshot);
-    return ownerId !== undefined && ownerId !== api?.ownerId ? EMPTY : value;
+    return (ownerId !== undefined && ownerId !== api?.ownerId) || (api && api.account !== account) ? EMPTY : value;
 };

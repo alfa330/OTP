@@ -22,7 +22,7 @@ mkdirSync(cache, { recursive: true });
 const output = join(cache, 'wazzup-chat-restore.mjs');
 await build({ stdin: { contents: `
     import { findWazzupChatExact, matchWazzupChatsByPhone, normalizeWazzupAccount } from './chatLink';
-    import { mergePilotMessages, pilotChatKey } from './chatPilot';
+    import { isProcessingAccount, mergePilotMessages, pilotChatKey } from './chatPilot';
     import { mergeChatRow } from './chatListOrder';
     const h=()=>globalThis.__chatRestore;
     const useState=(...args)=>h().useState(...args), useRef=(...args)=>h().useRef(...args), useEffect=(...args)=>h().useEffect(...args);
@@ -30,6 +30,8 @@ await build({ stdin: { contents: `
     const latestInboundTime=()=>null, requestAnimationFrame=()=>{}, PAGE_SIZE=30, THREAD_PAGE=50;
     const wazzupChatUrl=(target,accounts,account)=>account+':'+target.channelId+'/'+target.chatId;
     export default function Restore({initialChat, operator=false, apiBaseUrl='/synthetic'}) {
+        // Раздел «Архивные чаты» — без своего аккаунта (у «Чатов Тез» он 'tez', accountScope).
+        const scoped=false, accountScope=null;
         const [account,setAccount]=useState(operator?'op':normalizeWazzupAccount(initialChat?.account));
         const accountRef=useRef(account); accountRef.current=account;
         const [channels,setChannels]=useState(null), [chats,setChats]=useState(null), [chatsTotal,setChatsTotal]=useState(0);

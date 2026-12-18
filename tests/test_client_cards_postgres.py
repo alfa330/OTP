@@ -3264,6 +3264,8 @@ def test_api_outgoing_direction_is_separate(api):
     anna = w.ctx(ANNA)
     # Сайт показывает фильтр и причины исходящих только у сервера, который их понимает.
     assert api.get('', user=HEAD)[1]['directions'] == ['in', 'out']
+    # Пункт «WhatsApp» фильтра «Источник» сайт показывает по этому полю (сервер его понимает).
+    assert api.get('', user=HEAD)[1]['request_sources'] == ['card', 'tez_chat', 'whatsapp']
     # Своё дерево исходящих: основная причина с направлением, подтема берёт его у причины над собой.
     status, body = api.post('/categories', user=HEAD, json={'title': 'Напоминание', 'direction': 'out'})
     assert status == 201
@@ -3338,3 +3340,163 @@ def test_api_outgoing_direction_is_separate(api):
     assert (sheet['G1'].value, sheet['K1'].value, sheet['L1'].value) == ('№ запроса', 'Направление', 'Источник')
     calls = {sheet.cell(row=row, column=7).value: sheet.cell(row=row, column=11).value for row in (2, 3)}
     assert calls == {in_request['id']: 'Входящий', out_request['id']: 'Исходящий'}
+
+# ─── Обращение по переписке («Чаты Тез») ─────────────────────────────────────
+
+CHAT_A = 'tez:ca-72861-caWhatsApp:' + PHONE
+CHAT_B = 'tez:ca-72861-caWhatsApp:' + OTHER_PHONE
+
+
+def test_chat_card_follows_the_open_chat(world):
+    """«Чаты Тез» (18.12.2026): открытый чат заводит карточку обращения по номеру собеседника. Пустую
+    карточку переход в другой чат гасит, начатая остаётся и находится снова."""
+    w = world
+    anna = w.ctx(ANNA)
+    first = w.svc.open_chat(anna, phone='+7 701 234-56-78', chat_key=CHAT_A)['card']
+    assert first['direction'] == rules.DIRECTION_CHAT and first['phone'] == PHONE
+    assert (first['answered_at'], first['ended_at'], first['wrapup_sec']) == (w.clock(), None, 0)
+    assert first['call_key'].startswith('chat:' + CHAT_A + ':')
+    assert rules.card_state(first, w.clock()) == rules.STATE_CHAT
+    w.clock.tick(minutes=1)
+    assert w.svc.open_chat(anna, phone=PHONE, chat_key=CHAT_A)['card']['id'] == first['id']
+    second = w.svc.open_chat(anna, phone=OTHER_PHONE, chat_key=CHAT_B)['card']
+    assert second['id'] != first['id']
+    w.svc.save_card(anna, second['id'], {'comment': 'Спросил про выплату, уточняю'})
+    back = w.svc.open_chat(anna, phone=PHONE, chat_key=CHAT_A)['card']
+    assert back['id'] not in (first['id'], second['id'])
+    assert w.svc.open_chat(anna, phone=OTHER_PHONE, chat_key=CHAT_B)['card']['id'] == second['id']
+    with w.db._get_cursor() as cursor:
+        statuses = {card_id: queries.get_card(cursor, card_id)['status']
+                    for card_id in (first['id'], second['id'], back['id'])}
+    assert statuses == {first['id']: rules.STATUS_VOID, second['id']: rules.STATUS_OPEN,
+                        back['id']: rules.STATUS_VOID}
+    # У другого оператора тот же чат — своя карточка.
+    assert w.svc.open_chat(w.ctx(BORIS), phone=OTHER_PHONE, chat_key=CHAT_B)['card']['id'] != second['id']
+    # Черновиков телефона переписка не пополняет; звонковых событий и записи разговора у неё нет.
+    assert [card['id'] for card in w.svc.pending(anna)[0]] == []
+    with pytest.raises(CardError) as error:
+        w.svc.call_event(anna, second['id'], 'ended')
+    assert error.value.code == 'CARD_BAD_EVENT'
+    w.clock.tick(hours=rules.CALL_MAX_HOURS + 1)
+    with pytest.raises(CardError) as error:
+        w.svc.card_record(anna, second['id'])
+    assert error.value.code == 'RECORD_NONE' and w.records.asked == []
+    assert w.svc.card_detail(anna, second['id'])['can_listen'] is False
+    # Телефон «чат» направлением звонка не заводит.
+    assert w.svc.open_call(anna, phone=PHONE, direction='chat', call_key='c-1')['card']['direction'] == 'in'
+    for kwargs, code in (({'phone': '105', 'chat_key': CHAT_A}, 'CARD_BAD_PHONE'),
+                         ({'phone': PHONE, 'chat_key': '  '}, 'CARD_BAD_CHAT')):
+        with pytest.raises(CardError) as error:
+            w.svc.open_chat(anna, **kwargs)
+        assert error.value.code == code
+    with pytest.raises(CardError) as error:
+        w.svc.open_chat(w.ctx(SALES), phone=PHONE, chat_key=CHAT_A)
+    assert (error.value.code, error.value.status) == ('CARD_DISABLED', 403)
+
+
+def test_chat_cards_count_once_started(world):
+    """Нетронутая карточка чата — не обращение: её нет в журнале, «Обращениях» и отчёте. Начатая — есть,
+    и отчёт тогда говорит «обращений» и делит их на звонки и чаты (А = Д + Е + Ё)."""
+    w = world
+    anna = w.ctx(ANNA)
+    _calls(w, ANNA, 1, topic=w.no_orders, start_key=0)
+    chat_card = w.svc.open_chat(anna, phone=PHONE, chat_key=CHAT_A)['card']['id']
+    _fill(w, anna, chat_card)
+    w.svc.complete_card(anna, chat_card)
+    untouched = w.svc.open_chat(anna, phone=OTHER_PHONE, chat_key=CHAT_B)['card']['id']
+    day_start = datetime(2026, 11, 12)
+    period = dict(date_from=day_start, date_to=day_start + timedelta(days=1))
+
+    def snapshot():
+        with w.db._get_cursor() as cursor:
+            journal = [card['id'] for card in queries.journal(cursor, TEZ, **period)[0]]
+            history = [card['id'] for card in queries.history(cursor, TEZ, phone=OTHER_PHONE)[0]]
+            return journal, history, queries.report(cursor, TEZ, **period)
+
+    journal, history, data = snapshot()
+    assert chat_card in journal and untouched not in journal and history == []
+    with w.db._get_cursor() as cursor:
+        inbound = [card['id'] for card in queries.journal(cursor, TEZ, direction=rules.DIRECTION_IN, **period)[0]]
+        outbound = [card['id'] for card in queries.journal(cursor, TEZ, direction=rules.DIRECTION_OUT, **period)[0]]
+        inbound_report = queries.report(cursor, TEZ, direction=rules.DIRECTION_IN, **period)
+    # Обращение из чата — входящее: «Входящие» его показывают, «Исходящие» — нет.
+    assert chat_card in inbound and chat_card not in outbound
+    assert (inbound_report['totals']['calls'], inbound_report['totals']['chats']) == (2, 1)
+    totals = data['totals']
+    assert (totals['calls'], totals['done'], totals['pending']) == (2, 2, 0)
+    assert (totals['incoming'], totals['outgoing'], totals['chats']) == (1, 0, 1)
+    assert data['days'] == [{'date': day_start.date(), 'calls': 2, 'done': 2}]
+    rows = {row[0]: row for row in report.summary_rows(data)}
+    assert rows['А'][1] == 'Обращений с карточкой (звонки и чаты)' and rows['Ё'][2] == 1
+    assert rows['Д'][2] + rows['Е'][2] + rows['Ё'][2] == rows['А'][2]
+    book = load_workbook(report.build_workbook(data, department_name='Тез КЦ', date_from=day_start.date(),
+                                               date_to=day_start.date()))
+    assert next(book[report.SHEET_OPERATORS].iter_rows(max_row=1, values_only=True))[:2] == ('Оператор', 'Обращений')
+
+    w.svc.save_card(anna, untouched, {'comment': 'Пишет, что не может войти'})
+    journal, history, data = snapshot()
+    assert untouched in journal and history == [untouched]
+    assert (data['totals']['calls'], data['totals']['pending'], data['totals']['chats']) == (3, 1, 2)
+
+    # Период без чатов — отчёт выглядит, как раньше.
+    with w.db._get_cursor() as cursor:
+        before = queries.report(cursor, TEZ, date_from=day_start - timedelta(days=5), date_to=day_start)
+    rows = {row[0]: row for row in report.summary_rows(before)}
+    assert 'Ё' not in rows and rows['А'][1] == 'Состоявшихся звонков с карточкой'
+
+
+
+def test_request_from_chat_card_is_whatsapp_not_a_call(world):
+    """Запрос из карточки переписки: в базе и в API партнёра источник — 'card', а группа отдела, выгрузка
+    и фильтр списка называют его «WhatsApp», не «Звонок» и не «Чат Тез»."""
+    w = world
+    anna = w.ctx(ANNA)
+    chat_card = w.svc.open_chat(anna, phone=PHONE, chat_key=CHAT_A)['card']['id']
+    _fill(w, anna, chat_card)
+    from_chat, error = _request(w, anna, chat_card)
+    assert error is None and from_chat['request']['source'] == rules.SOURCE_CARD
+    # Клиент написал сам — запрос входящий (фильтр «Входящие», без пометки «Исход»).
+    assert from_chat['request']['direction'] == rules.DIRECTION_IN
+    assert '<b>Источник:</b> WhatsApp' in w.outbox.messages[-1]['text']
+    from_call, error = _request(w, anna, _ready_card(w, anna, key='src-1'))
+    assert error is None
+    assert 'Источник' not in w.outbox.messages[-1]['text']
+    chat_id, call_id = from_chat['request']['id'], from_call['request']['id']
+    head = w.ctx(HEAD)
+
+    def listed(source):
+        rows, _more, _names = w.svc.list_requests(head, department_id=TEZ, filters={'source': source})
+        return {row['id'] for row in rows} & {chat_id, call_id}
+
+    assert listed(rules.SOURCE_WHATSAPP) == {chat_id}
+    assert listed(rules.SOURCE_CARD) == {call_id}
+    assert listed(rules.SOURCE_TEZ_CHAT) == set()
+    items, _truncated = w.svc.requests_registry(head, TEZ)
+    assert {item['id']: item['card_direction'] for item in items if item['id'] in (chat_id, call_id)} == {
+        chat_id: rules.DIRECTION_CHAT, call_id: rules.DIRECTION_IN}
+    sheet = load_workbook(exports.build_registry_workbook(items)).active
+    header = next(row for row in sheet.iter_rows(values_only=True) if row and 'Источник' in row)
+    column, number = header.index('Источник'), header.index('№ запроса')
+    by_id = {row[number]: row[column] for row in sheet.iter_rows(values_only=True)
+             if row and isinstance(row[number], int)}
+    assert (by_id.get(chat_id), by_id.get(call_id)) == ('WhatsApp', 'Звонок')
+
+def test_api_chat_card(api):
+    w = api.w
+    status, bundle = api.post('/phone/chats', json={'phone': '+7 701 234-56-78', 'chat_key': CHAT_A})
+    assert status == 200
+    card = bundle['card']
+    assert (card['direction'], card['direction_label'], card['state']) == ('chat', 'Чат', 'chat')
+    assert bundle['completion_error'].startswith('Выберите аккаунт')
+    assert api.post('/phone/chats', json={'phone': PHONE, 'chat_key': CHAT_A})[1]['card']['id'] == card['id']
+    status, body = api.post('/phone/chats', json={'phone': PHONE})
+    assert (status, body['code']) == (400, 'CARD_BAD_CHAT')
+    status, body = api.post('/cards/%d/event' % card['id'], json={'event': 'ended'})
+    assert (status, body['code']) == (400, 'CARD_BAD_EVENT')
+    status, body = api.post('/phone/chats', user=SALES, json={'phone': PHONE, 'chat_key': CHAT_A})
+    assert status == 403
+    api.state['locked'].add(ANNA)
+    status, body = api.post('/phone/chats', json={'phone': PHONE, 'chat_key': CHAT_A})
+    assert (status, body['code']) == (403, 'SENSITIVE_ACCESS_REQUIRED')
+    api.state['locked'].clear()
+    assert w.outbox.messages == []

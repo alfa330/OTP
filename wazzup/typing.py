@@ -7,6 +7,8 @@ import uuid
 
 from flask import jsonify, request
 
+from .accounts import PROCESSING_ACCOUNTS, clean_channel_id
+
 TTL_MS = 8000
 MIN_HEARTBEAT_SECONDS = 2
 RETENTION_SECONDS = 60
@@ -78,7 +80,8 @@ class TypingLimiter:
 
 def normalize_event(event, now_ms=None):
     """Whitelist transient fields; malformed notifications cannot break LISTEN."""
-    if not isinstance(event, dict) or event.get('kind') != 'typing' or event.get('account') != 'op':
+    if (not isinstance(event, dict) or event.get('kind') != 'typing'
+            or event.get('account') not in PROCESSING_ACCOUNTS):
         return None
     if type(event.get('typing')) is not bool:
         return None
@@ -86,15 +89,16 @@ def normalize_event(event, now_ms=None):
         value = event.get(field)
         if not isinstance(value, str) or not value.strip() or len(value) > limit or '\x00' in value:
             return None
-    for field in ('channelId', 'clientId'):
-        value = event.get(field)
-        if not isinstance(value, str) or len(value) != 36:
+    if clean_channel_id(event['account'], event.get('channelId')) != event.get('channelId'):
+        return None
+    value = event.get('clientId')
+    if not isinstance(value, str) or len(value) != 36:
+        return None
+    try:
+        if str(uuid.UUID(value)) != value:
             return None
-        try:
-            if str(uuid.UUID(value)) != value:
-                return None
-        except ValueError:
-            return None
+    except ValueError:
+        return None
     emitted, expires = event.get('emittedAt'), event.get('expiresAt')
     if type(emitted) is not int or type(expires) is not int:
         return None
@@ -130,19 +134,22 @@ def register_typing_routes(bp, actor, require_api_key, preflight, db, excluded_c
         body = request.get_json(silent=True)
         if not isinstance(body, dict):
             return jsonify(error='Некорректный запрос'), 400
-        if body.get('account') != 'op':
-            return jsonify(error='Индикатор набора доступен в чатах Верификаторов'), 403
+        account = body.get('account')
+        if account not in PROCESSING_ACCOUNTS:
+            return jsonify(error='Индикатор набора доступен в чатах обработки'), 403
         cid, chat, client_id = body.get('channelId'), body.get('chatId'), body.get('clientId')
         sequence = body.get('sequence')
         if (type(body.get('typing')) is not bool or not isinstance(chat, str)
                 or not chat.strip() or len(chat) > 100 or '\x00' in chat
-                or not isinstance(cid, str) or len(cid) != 36
+                or not isinstance(cid, str) or len(cid) > 100
                 or not isinstance(client_id, str) or len(client_id) != 36
                 or (sequence is not None and (type(sequence) is not int or not 0 <= sequence <= MAX_SEQUENCE))):
             return jsonify(error='Некорректный индикатор набора'), 400
         try:
-            cid, client_id = str(uuid.UUID(cid)), str(uuid.UUID(client_id))
+            cid, client_id = clean_channel_id(account, cid), str(uuid.UUID(client_id))
         except ValueError:
+            return jsonify(error='Некорректный канал или клиент'), 400
+        if cid is None:
             return jsonify(error='Некорректный канал или клиент'), 400
         if cid in excluded_channels:
             return jsonify(error='Этот канал обрабатывается отдельно'), 403
@@ -151,7 +158,7 @@ def register_typing_routes(bp, actor, require_api_key, preflight, db, excluded_c
         if reservation is None:
             return '', 204, {'Cache-Control': 'no-store'}
         emitted = int(time.time() * 1000)
-        event = dict(kind='typing', account='op', channelId=cid, chatId=chat,
+        event = dict(kind='typing', account=account, channelId=cid, chatId=chat,
                      userId=user_id, authorName=str(user[2] or user[7] or 'Оператор')[:200],
                      clientId=client_id, typing=body['typing'], emittedAt=emitted,
                      expiresAt=emitted + TTL_MS)
@@ -165,9 +172,9 @@ def register_typing_routes(bp, actor, require_api_key, preflight, db, excluded_c
         from .realtime import CHANNEL
         try:
             with db._get_cursor() as cursor:
-                cursor.execute("SELECT pg_notify(%s,%s) FROM wazzup_chats WHERE account='op' "
+                cursor.execute("SELECT pg_notify(%s,%s) FROM wazzup_chats WHERE account=%s "
                                "AND channel_id=%s AND chat_id=%s AND chat_type='whatsapp' LIMIT 1",
-                               (CHANNEL, json.dumps(event, ensure_ascii=False), cid, chat))
+                               (CHANNEL, json.dumps(event, ensure_ascii=False), account, cid, chat))
                 exists = cursor.fetchone() is not None
             if not exists:
                 limiter.cancel(user_id, client_id, reservation)

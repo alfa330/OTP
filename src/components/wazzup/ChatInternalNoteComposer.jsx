@@ -3,7 +3,7 @@ import axios from 'axios';
 import { Check, Loader2, MessageSquareText, X } from 'lucide-react';
 import { internalNotesKey } from './useInternalNotes';
 
-const storageKeyFor = (chat) => `icore.wazzup.internal-note.${internalNotesKey(chat)}`;
+const storageKeyFor = (chat, account = 'op') => `icore.wazzup.internal-note.${internalNotesKey(chat, account)}`;
 const readDraft = (key) => {
     try {
         const draft = JSON.parse(sessionStorage.getItem(key) || 'null');
@@ -33,8 +33,8 @@ const newNoteId = () => {
     return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 };
 
-export function InternalNoteDraft({ apiBaseUrl, headers, chat, onSaved, onCancel }) {
-    const storageKey = storageKeyFor(chat);
+export function InternalNoteDraft({ apiBaseUrl, headers, chat, onSaved, onCancel, account = 'op' }) {
+    const storageKey = storageKeyFor(chat, account);
     const [saved] = useState(() => readDraft(storageKey));
     const [text, setText] = useState(saved.text);
     const [busy, setBusy] = useState(false);
@@ -75,14 +75,14 @@ export function InternalNoteDraft({ apiBaseUrl, headers, chat, onSaved, onCancel
         const checkingPrevious = Boolean(payload);
         if (!payload) {
             try {
-                payload = { account: 'op', channelId: chat.channelId, chatId: chat.chatId,
+                payload = { account, channelId: chat.channelId, chatId: chat.chatId,
                     text: text.trim(), clientNoteId: newNoteId() };
             } catch {
                 setError('Не удалось подготовить комментарий. Откройте iCORE по защищённому адресу HTTPS.');
                 return;
             }
         }
-        if (payload.account !== 'op' || payload.channelId !== chat.channelId || payload.chatId !== chat.chatId) {
+        if (payload.account !== account || payload.channelId !== chat.channelId || payload.chatId !== chat.chatId) {
             setError('Сохранённый комментарий относится к другому чату. Обновите страницу.');
             return;
         }
@@ -164,5 +164,5 @@ export function InternalNoteDraft({ apiBaseUrl, headers, chat, onSaved, onCancel
 }
 
 export default function ChatInternalNoteComposer(props) {
-    return <InternalNoteDraft key={internalNotesKey(props.chat)} {...props} />;
+    return <InternalNoteDraft key={internalNotesKey(props.chat, props.account || 'op')} {...props} />;
 }

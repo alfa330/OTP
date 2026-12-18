@@ -319,23 +319,44 @@ def render_template_preview(account, channel_id, text):
 
 def register_template_routes(bp, actor, require_api_key, preflight, db,
                              excluded_channels=EXCLUDED_CHANNELS):
+    def request_account():
+        """Аккаунт запроса: ?account= (GET, DELETE) или поле тела (POST, PATCH); пусто — «op»."""
+        account = request.args.get('account')
+        if account is None and request.method in ('POST', 'PATCH'):
+            body = request.get_json(silent=True)
+            account = body.get('account') if isinstance(body, dict) else None
+        return account or 'op'
+
     def context():
+        # Аккаунт адреса (?account=): чужой — 403. Аккаунт тела POST и PATCH сверяет validated_body (400).
         user, error = actor()
         if error:
             return None, error
-        if request.args.get('account', 'op') != 'op':
-            return None, (jsonify(error='Шаблоны доступны только для Верификаторов'), 403)
+        if request.args.get('account', 'op') not in accounts.PROCESSING_ACCOUNTS:
+            return None, (jsonify(error='Шаблоны доступны только в чатах обработки'), 403)
         return user, None
 
     def validated_body():
         body = request.get_json(silent=True)
-        if not isinstance(body, dict) or body.get('account', 'op') != 'op':
+        if not isinstance(body, dict) or body.get('account', 'op') not in accounts.PROCESSING_ACCOUNTS:
             return None
         title, text = body.get('title'), body.get('text')
         if (not isinstance(title, str) or not 1 <= len(title.strip()) <= MAX_TITLE
                 or not isinstance(text, str) or not 1 <= len(text.strip()) <= MAX_TEXT):
             return None
         return title.strip(), text.strip()
+
+    def vendor_templates(account, channel_id):
+        """Шаблоны WABA поставщика: Wazzup у «op», одобренные шаблоны линии ChatApp у «Тез»."""
+        if accounts.is_chatapp(account):
+            if not channel_id:
+                return dict(items=[], stale=False, sourceWarnings=[])
+            from tez_chats import send as tez_send
+            from tez_chats import sync as tez_sync
+            if not tez_sync.is_configured():
+                return dict(items=[], stale=False, sourceWarnings=['Нет доступа к ChatApp — шаблоны WABA недоступны.'])
+            return tez_send.list_templates(tez_sync.source(db).client, channel_id)
+        return dict(list_templates(account, channel_id, excluded_channels=excluded_channels))
 
     @bp.route('/templates', methods=['GET', 'POST', 'OPTIONS'])
     @require_api_key
@@ -345,23 +366,26 @@ def register_template_routes(bp, actor, require_api_key, preflight, db,
         user, error = context()
         if error:
             return error
+        account = request_account()
         if request.method == 'GET':
             channel_id = request.args.get('channelId') or None
             if channel_id:
-                try:
-                    channel_id = str(uuid.UUID(channel_id))
-                except ValueError:
+                channel_id = accounts.clean_channel_id(account, channel_id)
+                if channel_id is None:
                     return jsonify(error='Некорректный канал'), 400
                 if channel_id in excluded_channels:
                     return jsonify(error='Этот канал исключён из обработки'), 403
             with db._get_cursor() as cur:
                 cur.execute("SELECT id,title,body FROM wazzup_quick_templates "
-                            "WHERE account='op' ORDER BY lower(title),id")
+                            "WHERE account=%s ORDER BY lower(title),id", (account,))
                 local = [_local_item(row) for row in cur.fetchall()]
-                cur.execute("SELECT id,title,body,attachment_count FROM wazzup_imported_templates "
-                            "WHERE account='op' ORDER BY lower(title),id")
-                imported = [_imported_item(row) for row in cur.fetchall()]
-            result = dict(list_templates('op', channel_id, excluded_channels=excluded_channels))
+                imported = []
+                if account == 'op':
+                    # Импортированные ответы окна Wazzup — каталог «Верификаторов».
+                    cur.execute("SELECT id,title,body,attachment_count FROM wazzup_imported_templates "
+                                "WHERE account='op' ORDER BY lower(title),id")
+                    imported = [_imported_item(row) for row in cur.fetchall()]
+            result = vendor_templates(account, channel_id)
             result['items'] = local + imported + result['items']
             result['canManage'] = True
             return jsonify(result)
@@ -370,13 +394,13 @@ def register_template_routes(bp, actor, require_api_key, preflight, db,
             return jsonify(error='Укажите название до 100 символов и текст до 4096 символов'), 400
         with db._get_cursor() as cur:
             # Serialize the bounded catalogue's capacity check across workers.
-            cur.execute("SELECT pg_advisory_xact_lock(hashtext('wazzup-quick-templates'),hashtext('op'))")
-            cur.execute("SELECT COUNT(*) FROM wazzup_quick_templates WHERE account='op'")
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext('wazzup-quick-templates'),hashtext(%s))", (account,))
+            cur.execute("SELECT COUNT(*) FROM wazzup_quick_templates WHERE account=%s", (account,))
             if cur.fetchone()[0] >= MAX_LOCAL:
                 return jsonify(error='Достигнут лимит 250 быстрых ответов'), 409
             cur.execute("INSERT INTO wazzup_quick_templates(id,account,title,body,created_by,updated_by) "
-                        "VALUES(%s,'op',%s,%s,%s,%s) RETURNING id,title,body",
-                        (str(uuid.uuid4()), *body, user[0], user[0]))
+                        "VALUES(%s,%s,%s,%s,%s,%s) RETURNING id,title,body",
+                        (str(uuid.uuid4()), account, *body, user[0], user[0]))
             item = _local_item(cur.fetchone())
         return jsonify(item=item), 201
 
@@ -436,10 +460,11 @@ def register_template_routes(bp, actor, require_api_key, preflight, db,
             template_id = str(uuid.UUID(template_id))
         except ValueError:
             return jsonify(error='Шаблон не найден'), 404
+        account = request_account()
         if request.method == 'DELETE':
             with db._get_cursor() as cur:
-                cur.execute("DELETE FROM wazzup_quick_templates WHERE account='op' AND id=%s RETURNING id",
-                            (template_id,))
+                cur.execute("DELETE FROM wazzup_quick_templates WHERE account=%s AND id=%s RETURNING id",
+                            (account, template_id))
                 found = cur.fetchone()
             if not found:
                 return jsonify(error='Шаблон не найден'), 404
@@ -449,8 +474,8 @@ def register_template_routes(bp, actor, require_api_key, preflight, db,
             return jsonify(error='Укажите название до 100 символов и текст до 4096 символов'), 400
         with db._get_cursor() as cur:
             cur.execute("UPDATE wazzup_quick_templates SET title=%s,body=%s,updated_by=%s,updated_at=NOW() "
-                        "WHERE account='op' AND id=%s RETURNING id,title,body",
-                        (*body, user[0], template_id))
+                        "WHERE account=%s AND id=%s RETURNING id,title,body",
+                        (*body, user[0], account, template_id))
             row = cur.fetchone()
         if not row:
             return jsonify(error='Шаблон не найден'), 404

@@ -145,7 +145,7 @@ async function downloadAttachment(get, signal) {
 // (attachmentCache.js): reopening an attachment neither downloads it again nor
 // repeats the paid recognition.
 export default function ChatAttachmentViewer({ apiBaseUrl, headers, chat, message, items = [], onSelect, onClose,
-    onDetachedChange, cache = attachmentCache }) {
+    onDetachedChange, cache = attachmentCache, account = 'op' }) {
     // Moving this host preserves the actual video, PDF canvas, selection and
     // React subtree. Changing createPortal's target would remount them all.
     const homeDocument = useRef(document);
@@ -233,7 +233,7 @@ export default function ChatAttachmentViewer({ apiBaseUrl, headers, chat, messag
         latest.current.onClose();
     }, []);
     closeViewer.current = close;
-    const ids = { account: 'op', channelId: chat.channelId, chatId: chat.chatId, messageId: message.messageId };
+    const ids = { account, channelId: chat.channelId, chatId: chat.chatId, messageId: message.messageId };
     const cancelExtraction = useCallback(() => {
         extraction.current?.controller.abort();
         extraction.current?.render?.cancel();

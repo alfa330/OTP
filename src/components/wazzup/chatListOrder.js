@@ -21,9 +21,9 @@ export const chatMatchesFilter = (chat, { channelId = '', search = '' } = {}) =>
 };
 
 // Сколько сообщений чата ждут ответа: живой счётчик, до его снимка — строка сервера.
-export function waitingCount(chat, unread) {
+export function waitingCount(chat, unread, account = 'op') {
     if (!unread || !chat) return 0;
-    const live = unread.items?.[pilotChatKey('op', chat)];
+    const live = unread.items?.[pilotChatKey(account, chat)];
     if (live) return live.unreadCount || 0;
     return unread.ready ? 0 : chat.unreadCount || 0;
 }
@@ -48,18 +48,18 @@ export function mergeChatRow(previous, next) {
 }
 
 // События доставки (statusOnly) — к строкам, чьё последнее сообщение они касаются.
-export function applyDeliveryToRows(rows, events) {
+export function applyDeliveryToRows(rows, events, account = 'op') {
     if (!rows?.length) return rows;
     const latest = new Map();
     for (const event of events || []) {
         if (event?.statusOnly !== true || !event.status || !event.messageId) continue;
-        const key = `${pilotChatKey('op', event)}:${event.messageId}`;
+        const key = `${pilotChatKey(account, event)}:${event.messageId}`;
         latest.set(key, laterStatus(latest.get(key), event.status));
     }
     if (!latest.size) return rows;
     let changed = false;
     const next = rows.map((row) => {
-        const status = latest.get(`${pilotChatKey('op', row)}:${row.lastMessageId}`);
+        const status = latest.get(`${pilotChatKey(account, row)}:${row.lastMessageId}`);
         const merged = status ? laterStatus(row.lastMessageStatus, status) : row.lastMessageStatus;
         if (merged === row.lastMessageStatus) return row;
         changed = true;
@@ -69,13 +69,13 @@ export function applyDeliveryToRows(rows, events) {
 }
 
 /* chats — загруженные строки (по времени), null — список ещё грузится.
-   unread — общий счётчик аккаунта «op» ({ items, ready }); без него порядок
-   сервера не трогается. unreadOnly — только ждущие ответа. */
-export function orderChatList(chats, unread, { unreadOnly = false, channelId = '', search = '' } = {}) {
+   unread — общий счётчик аккаунта обработки ({ items, ready }; «op» или «Тез» — account); без него
+   порядок сервера не трогается. unreadOnly — только ждущие ответа. */
+export function orderChatList(chats, unread, { unreadOnly = false, channelId = '', search = '', account = 'op' } = {}) {
     if (!unread) return chats;
     const waiting = new Map();
     for (const chat of chats || []) {
-        if (waitingCount(chat, unread) > 0) waiting.set(pilotChatKey('op', chat), chat);
+        if (waitingCount(chat, unread, account) > 0) waiting.set(pilotChatKey(account, chat), chat);
     }
     for (const [key, item] of Object.entries(unread.items || {})) {
         if (item.unreadCount > 0 && !waiting.has(key) && item.chat && chatMatchesFilter(item.chat, { channelId, search })) {
@@ -85,5 +85,5 @@ export function orderChatList(chats, unread, { unreadOnly = false, channelId = '
     const top = [...waiting.values()].sort(byRecency);
     if (unreadOnly) return top;
     if (chats === null) return null;
-    return [...top, ...chats.filter((chat) => !waiting.has(pilotChatKey('op', chat)))];
+    return [...top, ...chats.filter((chat) => !waiting.has(pilotChatKey(account, chat)))];
 }

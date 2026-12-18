@@ -33,9 +33,14 @@ class PotokChannelTests(unittest.TestCase):
         self.assertEqual({HELP}, access.POTOK_CHANNEL_IDS)
         # Окно CRM (владелец, 23.10.2026) пишет в тот же номер — номер CRM «Потока».
         self.assertEqual({HELP}, access.CRM_CHANNEL_IDS)
-        self.assertEqual({access.MODE_OPERATOR, access.MODE_POTOK, access.MODE_CRM}, access.GATED_MODES)
+        # С 18.12.2026 за QR и оператор «Чатов Тез» — только в своём аккаунте (MODE_ACCOUNTS).
+        self.assertEqual({access.MODE_OPERATOR, access.MODE_POTOK, access.MODE_CRM, access.MODE_TEZ},
+                         access.GATED_MODES)
+        self.assertEqual({access.MODE_OPERATOR: 'op', access.MODE_POTOK: 'op', access.MODE_CRM: 'op',
+                          access.MODE_TEZ: 'tez'}, access.MODE_ACCOUNTS)
         # В показатели входят ответы операторов; окна CRM без своего права — нет.
-        self.assertEqual({access.MODE_OPERATOR, access.MODE_POTOK}, access.CREDITED_MODES)
+        # Оператор «Чатов Тез» (18.12.2026) — тоже оператор: его ответ засчитывается ему.
+        self.assertEqual({access.MODE_OPERATOR, access.MODE_POTOK, access.MODE_TEZ}, access.CREDITED_MODES)
 
 
 class PotokPilotTests(unittest.TestCase):
@@ -137,10 +142,10 @@ class PotokUnreadTests(unittest.TestCase):
     def test_waiting_counter_counts_only_own_channel(self):
         sql, params = self.snapshot(access.POTOK_CHANNEL_IDS)
         self.assertIn('AND s.channel_id = ANY(%s)', sql)
-        self.assertEqual(('', [HELP]), params)
+        self.assertEqual(('op', '', [HELP]), params)
         sql, params = self.snapshot(None)
         self.assertNotIn('ANY', sql)
-        self.assertEqual(('',), params)
+        self.assertEqual(('op', ''), params)
 
 
 class PotokQueryTests(unittest.TestCase):

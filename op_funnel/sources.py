@@ -696,6 +696,8 @@ def wazzup_daily(cursor, day_from, day_to, operator_map=None):
                         - %(cutoff)s * INTERVAL '1 hour')::date AS local_day
             FROM wazzup_messages m, bounds b
             WHERE m.dt >= b.from_ts AND m.dt < b.to_ts
+              -- «Чаты Тез» (account 'tez', переписка ChatApp Тез КЦ, 18.12.2026) — не отдел продаж.
+              AND m.account <> 'tez'
               -- Переписка с номерами реестра тестовых (test_numbers) — не работа.
               AND """ + test_keys.sql_not_test(test_keys.wazzup_phone_sql('m'), digits=True) + """
         ),
@@ -895,6 +897,8 @@ def wazzup_authors_seen(cursor, day_from, day_to):
         SELECT DISTINCT m.author_id, MAX(m.author_name) AS author_name
         FROM wazzup_messages m
         WHERE m.is_echo = TRUE AND m.author_id IS NOT NULL
+          -- «Чаты Тез» (account 'tez') — не отдел продаж: их авторов в сопоставлении воронки нет.
+          AND m.account <> 'tez'
           AND m.dt >= %(day_from)s::date::timestamp AT TIME ZONE 'Asia/Almaty'
           AND m.dt < ((%(day_to)s::date + 1)::timestamp AT TIME ZONE 'Asia/Almaty')
         GROUP BY m.author_id

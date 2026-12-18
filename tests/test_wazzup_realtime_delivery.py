@@ -45,9 +45,17 @@ class Archive:
             ('op', 'channel', 'chat', 'whatsapp', 'Test name', '70000000000',
              '2026-10-06T10:00:00+00:00', 'Complete message', True, 12, 7, 5))
 
+    HYDRATE_KEYS = '(m.account, m.message_id) IN (SELECT a, i FROM unnest(%s::text[], %s::text[]) AS k(a, i))'
+
     def execute(self, sql, params):
-        self.calls.append((sql, params))
-        if 'm.message_id=ANY(%s)' in sql:
+        # Пачка ключей (аккаунт, id) — с 18.12.2026: id сообщения уникален только внутри аккаунта.
+        self.calls.append((sql, (params[1],) + tuple(params[2:]) if self.HYDRATE_KEYS in sql else params))
+        if self.HYDRATE_KEYS in sql:
+            accounts, ids = params[0], params[1]
+            sql = sql.replace(self.HYDRATE_KEYS, '(m.account, m.message_id) IN (VALUES '
+                              + ','.join('(?,?)' for _ in ids) + ')')
+            params = [value for pair in zip(accounts, ids) for value in pair]
+        elif 'm.message_id=ANY(%s)' in sql:
             ids = params[0]
             sql = sql.replace('m.message_id=ANY(%s)', 'm.message_id IN (' + ','.join('?' * len(ids)) + ')')
             params = ids

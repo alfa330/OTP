@@ -7,6 +7,8 @@ import time
 
 from flask import jsonify, request
 
+from .accounts import PROCESSING_ACCOUNTS
+
 _slots = threading.BoundedSemaphore(2)
 _lock = threading.Lock()
 _requests = collections.OrderedDict()
@@ -163,7 +165,7 @@ def register_assist_routes(bp, actor, require_api_key, preflight, generate=None)
         if error:
             return error
         body = request.get_json(silent=True)
-        if not isinstance(body, dict) or body.get('account') != 'op':
+        if not isinstance(body, dict) or body.get('account') not in PROCESSING_ACCOUNTS:
             return jsonify(error='Недоступный аккаунт'), 403
         action, text = body.get('action'), body.get('text')
         if (not isinstance(action, str) or action not in _ACTIONS or not isinstance(text, str)

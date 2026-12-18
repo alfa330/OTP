@@ -1,6 +1,6 @@
 import { useMemo, useSyncExternalStore } from 'react';
 import axios from 'axios';
-import { classifyPilotSendFailure, newClientMessageId, pilotChatKey } from './chatPilot.js';
+import { classifyPilotSendFailure, isProcessingAccount, newClientMessageId, pilotChatKey } from './chatPilot.js';
 
 /* Исходящие сообщения режима обработки чатов — одна очередь на вкладку.
  *
@@ -51,7 +51,7 @@ function load(now = Date.now()) {
         const saved = JSON.parse(globalThis.sessionStorage?.getItem(STORAGE_KEY) || '[]');
         if (!Array.isArray(saved)) return [];
         const age = (item) => now - (Date.parse(item.createdAt) || 0);
-        return saved.filter((item) => item?.clientMessageId && item.account === 'op' && item.channelId && item.chatId
+        return saved.filter((item) => item?.clientMessageId && isProcessingAccount(item.account) && item.channelId && item.chatId
             && !(PROBLEM.has(item.state) && age(item) > PROBLEM_TTL_MS))
             .map((item) => {
                 if (!SENDING.has(item.state)) return item;
@@ -146,7 +146,9 @@ export function configureSendQueue({ apiBaseUrl, headers, ownerId, authorName = 
 
 export function enqueueMessage(message) {
     if (!api || api.ownerId == null || !message?.clientMessageId || find(message.clientMessageId)) return null;
-    const item = { ...message, account: 'op', ownerId: api.ownerId, apiBaseUrl: api.apiBaseUrl,
+    // Аккаунт — чат какого раздела: «Верификаторы» ('op') или «Чаты Тез» ('tez').
+    const account = isProcessingAccount(message.account) ? message.account : 'op';
+    const item = { ...message, account, ownerId: api.ownerId, apiBaseUrl: api.apiBaseUrl,
         createdAt: new Date().toISOString(), state: 'queued', error: '' };
     emit([...items, item]);
     pump(chatKeyOf(item));
@@ -167,7 +169,7 @@ function pump(chatKey) {
 async function deliver(item) {
     const id = item.clientMessageId;
     const payload = {
-        account: 'op', channelId: item.channelId, chatId: item.chatId, text: item.text, clientMessageId: id,
+        account: item.account || 'op', channelId: item.channelId, chatId: item.chatId, text: item.text, clientMessageId: id,
         ...(item.attachmentId ? { attachmentId: item.attachmentId } : {}),
         ...(item.replyToMessageId ? { replyToMessageId: item.replyToMessageId } : {}),
         // Чат начат кнопкой «+»: его ещё нет, первое сообщение его и заведёт (newChat.js).
@@ -224,7 +226,7 @@ async function checkMessage(item) {
     update(id, { checkInFlight: true, candidates: [] });
     try {
         const { data } = await axios.post(`${api.apiBaseUrl}/api/wazzup/pilot/send/check`, {
-            account: 'op', channelId: item.channelId, chatId: item.chatId, clientMessageId: id,
+            account: item.account || 'op', channelId: item.channelId, chatId: item.chatId, clientMessageId: id,
         }, { headers: api.headers(), timeout: 15000 });
         if (!owned(find(id)) || find(id).state !== 'unknown') return;
         if (data?.state === 'sent' && data.messageId) {
@@ -234,7 +236,7 @@ async function checkMessage(item) {
             update(id, { state: data?.state === 'failed' ? 'failed' : 'unknown',
                 checkInFlight: false, checkedAt: data?.checkedAt,
                 candidates: Array.isArray(data?.candidates) ? data.candidates : [],
-                error: data?.error || 'Подтверждение пока не получено. Проверьте чат в Wazzup.' });
+                error: data?.error || 'Подтверждение пока не получено. Проверьте переписку перед новой отправкой.' });
         }
     } catch {
         if (owned(find(id)) && find(id).state === 'unknown') {

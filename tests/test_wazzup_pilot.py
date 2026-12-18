@@ -70,24 +70,28 @@ class MemoryCursor:
         elif sql.startswith('SELECT chat_type FROM wazzup_chats'):
             self.row = ('whatsapp',)
         elif sql.startswith('INSERT INTO wazzup_pilot_outbox'):
-            request_id, channel, chat, text, user_id, _name, reply_to, attachment_id, author_id = values
+            # Аккаунт — параметром (18.12.2026: обработка есть и у «Чатов Тез»).
+            request_id, account, channel, chat, text, user_id, _name, reply_to, attachment_id, author_id = values
             if request_id not in self.db.outbox:
-                self.db.outbox[request_id] = ['op', channel, chat, text, user_id,
+                self.db.outbox[request_id] = [account, channel, chat, text, user_id,
                                               'sending', None, None, None, reply_to, attachment_id]
                 self.db.outbox_authors[request_id] = author_id
                 self.row = (request_id,)
         elif sql.startswith('INSERT INTO wazzup_operator_map'):
-            author_id, name, user_id, _updated_by = values
+            author_id, name, user_id, _updated_by, _account = values
             self.db.author_map.setdefault(author_id, (name, user_id))
         elif sql.startswith('UPDATE wazzup_messages SET author_id='):
-            author_id, name, message_id = values
+            author_id, name, _account, message_id = values
             self.db.messages[message_id].update(authorId=author_id, authorName=name)
         elif sql.startswith('UPDATE wazzup_pilot_outbox SET state='):
             state, message_id, code, explanation, request_id = values
             self.db.outbox[request_id][5:9] = [state, message_id, code, explanation]
-        elif sql.startswith("SELECT 1 FROM wazzup_messages WHERE account='op'"):
-            item = self.db.messages.get(values[2])
-            self.row = (1,) if item and item.get('account') == 'op' and item.get('channelId') == values[0] and item.get('chatId') == values[1] and not item.get('isDeleted') else None
+        elif sql.startswith("SELECT 1 FROM wazzup_messages WHERE account=%s AND channel_id"):
+            item = self.db.messages.get(values[3])
+            self.row = (1,) if item and item.get('account') == values[0] and item.get('channelId') == values[1] and item.get('chatId') == values[2] and not item.get('isDeleted') else None
+        elif sql.startswith('SELECT 1 FROM wazzup_messages WHERE message_id=%s AND account=%s'):
+            item = self.db.messages.get(values[0])
+            self.row = (1,) if item and item.get('account', 'op') == values[1] else None
         elif sql.startswith('SELECT 1 FROM wazzup_messages'):
             self.row = (1,) if values[0] in self.db.messages else None
         elif sql.startswith('SELECT status_key, event_at, client_event_id, state_note FROM operator_status_events'):

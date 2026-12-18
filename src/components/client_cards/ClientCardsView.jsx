@@ -208,6 +208,7 @@ export default function ClientCardsView({ apiBaseUrl, withAccessTokenHeader, sho
                               seesAll={boot.sees_all_requests ?? true} myQueueIds={boot.my_queue_ids || []}
                               canExport={Boolean(boot.can_export)}
                               sourceFilter={Object.prototype.hasOwnProperty.call(boot, 'tez_links')}
+                              sources={boot.request_sources || null}
                               directions={directionsOn}
                               focusRequestId={focus} onFocusHandled={clearFocus} onOpenCard={setCardId}
                               onUnread={(count) => setBoot((prev) => (prev && prev.unread_requests !== count

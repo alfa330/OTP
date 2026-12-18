@@ -285,12 +285,19 @@ class AiQaAccessControlTests(unittest.TestCase):
             for node in source_cache.parse(self.api_source).body
             if isinstance(node, ast.FunctionDef)
             and node.name in (section_names | reader_names | ai_qa_only_names
-                              | {"_wazzup_chat_access"})
+                              | {"_wazzup_chat_access", "_wazzup_full_guard"})
         }
+        # «Чаты Тез» (18.12.2026): показатели и привязка авторов — и у аккаунта 'tez'. Ручка зовёт общий
+        # гард аккаунта, а он для прежних аккаунтов — тот же _verifier_chats_guard(), не его копия.
+        full_guard = functions["_wazzup_full_guard"]
+        self.assertIn("return _verifier_chats_guard()", full_guard)
+        self.assertIn("_tez_chats_viewer(requester_id)", full_guard)
         for function_name in section_names:
             with self.subTest(function_name=function_name):
-                self.assertIn("_verifier_chats_guard()", functions[function_name])
-                self.assertNotIn("_wazzup_chat_reader_guard()", functions[function_name])
+                source = functions[function_name]
+                self.assertTrue("_verifier_chats_guard()" in source or "_wazzup_full_guard(account)" in source,
+                                function_name)
+                self.assertNotIn("_wazzup_chat_reader_guard()", source)
         for function_name in reader_names:
             with self.subTest(function_name=function_name):
                 self.assertIn("_wazzup_chat_reader_guard()", functions[function_name])

@@ -3,7 +3,7 @@ import axios from 'axios';
 import { newClientMessageId } from './chatPilot.js';
 import { createChatTypingSender } from './chatTypingSender.js';
 
-export default function useChatTypingSender({ apiBaseUrl, headers, chat, enabled }) {
+export default function useChatTypingSender({ apiBaseUrl, headers, chat, enabled, account = 'op' }) {
     const senderRef = useRef(null);
     const latestHeaders = useRef(headers);
     latestHeaders.current = headers;
@@ -15,7 +15,7 @@ export default function useChatTypingSender({ apiBaseUrl, headers, chat, enabled
         const clientId = newClientMessageId();
         const sender = createChatTypingSender({
             send: (state) => axios.post(`${apiBaseUrl}/api/wazzup/pilot/typing`, {
-                account: 'op', channelId, chatId, clientId, ...state,
+                account, channelId, chatId, clientId, ...state,
             }, {
                 headers: typeof latestHeaders.current === 'function' ? latestHeaders.current() : latestHeaders.current,
                 timeout: 2500,
@@ -34,7 +34,7 @@ export default function useChatTypingSender({ apiBaseUrl, headers, chat, enabled
             senderRef.current = null;
             sender.destroy();
         };
-    }, [apiBaseUrl, channelId, chatId, enabled]);
+    }, [apiBaseUrl, channelId, chatId, enabled, account]);
 
     // Only explicit edits call activity. Opening a saved draft is not typing.
     return {

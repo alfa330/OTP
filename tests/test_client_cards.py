@@ -130,7 +130,27 @@ def test_card_state_follows_its_timestamps():
     # Телефон не донёс конец звонка — карточка не числится «в разговоре» вечно.
     assert rules.card_state(_card(answered_at=NOW), NOW + timedelta(hours=5)) == rules.STATE_OVERDUE
     assert set(rules.STATE_LABELS) == {rules.STATE_RINGING, rules.STATE_TALKING, rules.STATE_WRAPUP,
-                                       rules.STATE_OVERDUE, rules.STATE_DONE, rules.STATE_VOID}
+                                       rules.STATE_OVERDUE, rules.STATE_DONE, rules.STATE_VOID,
+                                       rules.STATE_CHAT}
+
+
+def test_chat_card_has_no_call_states():
+    """Обращение по переписке «Чатов Тез» (18.12.2026): ни гудков, ни постобработки, ни «не заполнена»
+    по часам звонка — «Переписка», пока оператор не сохранит."""
+    chat = _card(direction=rules.DIRECTION_CHAT, answered_at=NOW)
+    assert rules.card_state(chat, NOW + timedelta(hours=30)) == rules.STATE_CHAT
+    assert rules.STATE_LABELS[rules.STATE_CHAT] == 'Переписка'
+    assert rules.card_state(dict(chat, status=rules.STATUS_DONE), NOW) == rules.STATE_DONE
+    assert rules.card_state(dict(chat, status=rules.STATUS_VOID), NOW) == rules.STATE_VOID
+    assert rules.DIRECTION_LABELS[rules.DIRECTION_CHAT] == 'Чат'
+    # Не третье значение фильтра «Входящие / Исходящие»: клиент написал сам — обращение входящее.
+    assert rules.DIRECTION_CHAT not in rules.DIRECTIONS and rules.DIRECTION_CHAT not in rules.CALL_DIRECTIONS
+    assert rules.normalize_direction('chat') is None
+    assert rules.inbound_directions(rules.DIRECTION_IN) == (rules.DIRECTION_IN, rules.DIRECTION_CHAT)
+    assert rules.inbound_directions(rules.DIRECTION_OUT) == (rules.DIRECTION_OUT,)
+    assert [rules.request_direction(value) for value in ('in', 'out', 'chat', None)] == ['in', 'out', 'in', 'in']
+    assert rules.chat_key_prefix('tez:ca-72861-caWhatsApp:77005550101') == 'chat:tez:ca-72861-caWhatsApp:77005550101:'
+    assert rules.chat_key_prefix('  ') is None
 
 
 def test_void_only_when_nothing_was_said_or_written():

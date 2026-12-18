@@ -75,7 +75,8 @@ test('склонение счётчиков', () => {
 
 test('архив встроен в «Чаты ОП» третьим источником и закрыт верификатору и окну CRM', () => {
     const view = readFileSync(new URL('../src/components/wazzup/WazzupChatsView.jsx', import.meta.url), 'utf8');
-    assert.match(view, /const archiveAllowed = !operator && !embed && canReadC2dArchive\(user\);/);
+    // У раздела со своим аккаунтом («Чаты Тез», 18.12.2026) архива Chat2Desk нет.
+    assert.match(view, /const archiveAllowed = !operator && !embed && !scoped && canReadC2dArchive\(user\);/);
     assert.match(view, /data-testid="c2d-archive-switch"/);
     assert.match(view, /<C2dArchiveView apiBaseUrl=\{apiBaseUrl\} headers=\{headers\} \/>/);
     const archive = readFileSync(new URL('../src/components/wazzup/C2dArchiveView.jsx', import.meta.url), 'utf8');
@@ -219,5 +220,6 @@ test('архив открыт супер-админам и Омаровой Ар
     assert.equal(canReadC2dArchive({ id: 9, role: 'admin' }), false);
     assert.equal(canReadC2dArchive(null), false);
     const view = readFileSync(new URL('../src/components/wazzup/WazzupChatsView.jsx', import.meta.url), 'utf8');
-    assert.match(view, /const archiveAllowed = !operator && !embed && canReadC2dArchive\(user\);/);
+    // У раздела со своим аккаунтом («Чаты Тез», 18.12.2026) архива Chat2Desk нет.
+    assert.match(view, /const archiveAllowed = !operator && !embed && !scoped && canReadC2dArchive\(user\);/);
 });

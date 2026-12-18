@@ -5,7 +5,7 @@ def init_schema(cursor):
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS wazzup_chat_notes (
             id UUID PRIMARY KEY,
-            account TEXT NOT NULL CHECK (account='op'),
+            account TEXT NOT NULL CHECK (account IN ('op','tez')),
             channel_id TEXT NOT NULL,
             chat_id TEXT NOT NULL,
             client_note_id UUID NOT NULL,
@@ -35,3 +35,5 @@ def init_schema(cursor):
         CREATE TRIGGER wazzup_note_notify AFTER INSERT ON wazzup_chat_notes
             FOR EACH ROW EXECUTE FUNCTION wazzup_notify_note();
     """)
+    from .schema_accounts import widen_account_check
+    widen_account_check(cursor, 'wazzup_chat_notes')

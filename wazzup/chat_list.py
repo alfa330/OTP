@@ -4,9 +4,11 @@
 первыми, дальше — по времени последнего сообщения: ответ в соседнем чате больше
 не уводит вниз чат, где клиент ждёт (решение владельца 09.10.2026). Счётчик
 отдаётся в строке — список при открытии сразу стоит в этом порядке, не дожидаясь
-живого счётчика. Счётчик ведётся только у аккаунта «op»; остальные аккаунты —
-по времени, как прежде.
+живого счётчика. Счётчик ведётся у аккаунтов с обработкой («op» и «Тез»,
+accounts.PROCESSING_ACCOUNTS); остальные аккаунты — по времени, как прежде.
 """
+
+from .accounts import PROCESSING_ACCOUNTS
 
 ITEM_FIELDS = ('channelId', 'chatId', 'chatType', 'contactName', 'contactPhone',
                'lastMessageAt', 'lastMessageText', 'lastMessageIsEcho',
@@ -41,7 +43,7 @@ def _row_select(account):
     """(SELECT строки списка вместе с FROM, выражение счётчика ждущих) — одно на
     страницу списка и на чаты найденных сообщений (wazzup/chat_search.py):
     открытый из поиска чат несёт ту же строку, что и из списка."""
-    if account == 'op':
+    if account in PROCESSING_ACCOUNTS:
         waiting = 'COALESCE(s.unread_count, 0)'
         join = (' LEFT JOIN wazzup_chat_read_state s ON s.account = c.account'
                 ' AND s.channel_id = c.channel_id AND s.chat_id = c.chat_id')
@@ -79,7 +81,7 @@ def chat_list_queries(account, channel_id=None, q='', limit=30, offset=0, chat_i
         params.extend([like, like, like])
     condition = ' AND '.join(where)
     select, waiting = _row_select(account)
-    order = (f'({waiting} > 0) DESC, c.last_message_at DESC NULLS LAST' if account == 'op'
+    order = (f'({waiting} > 0) DESC, c.last_message_at DESC NULLS LAST' if account in PROCESSING_ACCOUNTS
              else 'c.last_message_at DESC NULLS LAST')
     count = (f'SELECT COUNT(*) FROM wazzup_chats c WHERE {condition}', list(params))
     page = (f"""{select}

@@ -997,6 +997,8 @@ class ProfileCarriesHeadedDepartmentsTests(unittest.TestCase):
             # Разделы «Маркетинга» по должности (08.12.2026) — свой тест (test_marketing_position_access.py).
             'marketing_access': marketing_access,
             '_marketing_position_for': lambda _user_id: None,
+            # Флаг «Чатов Тез» (смотрит раздел целиком, 18.12.2026) — тоже часть профиля.
+            '_tez_chats_viewer': lambda _user_id: False,
         }
         exec(_endpoint("_get_user_payload"), namespace)
         return namespace["_get_user_payload"]({'id': 300, 'role': 'admin', 'name': 'Руководитель'})

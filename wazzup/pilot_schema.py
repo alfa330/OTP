@@ -35,7 +35,9 @@ def init_schema(cursor):
             -- Wazzup echoes API sends as "Admin" without an author id. Keep the
             -- real sender on every write of such a row, whichever arrives first:
             -- our own archive copy, the echo, or a later delivery status.
-            IF NEW.account = 'op' AND NEW.is_echo THEN
+            -- Processing accounts: «Верификаторы» and «Чаты Тез» (ChatApp echoes API sends
+            -- as the cabinet owner, 18.12.2026).
+            IF NEW.account IN ('op','tez') AND NEW.is_echo THEN
                 SELECT o.author_id, o.author_name INTO sender FROM wazzup_pilot_outbox o
                     WHERE o.account = NEW.account AND o.message_id = NEW.message_id
                       AND o.author_id IS NOT NULL;
@@ -79,7 +81,7 @@ def init_schema(cursor):
         DECLARE affects_list BOOLEAN := TRUE;
                 status_only BOOLEAN := FALSE;
         BEGIN
-            IF NEW.account <> 'op' THEN RETURN NEW; END IF;
+            IF NEW.account NOT IN ('op','tez') THEN RETURN NEW; END IF;
             IF TG_OP = 'UPDATE' THEN
                 status_only := ROW(OLD.dt, OLD.is_echo, OLD.type, OLD.text, OLD.content_uri,
                     OLD.author_name, OLD.author_id, OLD.is_edited, OLD.is_deleted, OLD.wazzup_dt,

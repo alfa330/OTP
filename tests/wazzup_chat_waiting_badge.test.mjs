@@ -68,7 +68,9 @@ await build({
             './sendQueue': 'export const useOutbox=()=>globalThis.__keeper.outbox;',
             './chatWaitingBadge': `export const publishWaiting=(...v)=>globalThis.__keeper.published.push(v);
                 export const useSectionCountsWaiting=()=>globalThis.__keeper.sectionCounts;`,
-            './workspaceStore': 'export const useWorkspace=(owner)=>globalThis.__keeper.workspace(owner);',
+            // «Чаты Тез» (18.12.2026): сторож сам грузит замок своего аккаунта — здесь он не нужен.
+            './workspaceStore': 'export const useWorkspace=(owner)=>globalThis.__keeper.workspace(owner);'
+                + ' export const configureWorkspace=()=>{}; export const loadWorkspace=()=>{};',
         }[path] }));
     } }],
 });
@@ -130,40 +132,40 @@ test('сторож: поток только счётчика у тех, кто �
     // В бейдже — чаты, а не сообщения (владелец, 18.10.2026): 30 сообщений в 12 чатах — это 12.
     h.unreadState = { ...h.unreadState, ready: true, total: 30, chats: 12 };
     h.render();
-    assert.deepEqual(h.published, [[12, 'keeper']]);
+    assert.deepEqual(h.published, [[12, 'keeper', 'op']]);
     h.unreadState = { ...h.unreadState, total: 31, chats: 12 };
     h.render();
-    assert.deepEqual(h.published, [[12, 'keeper']], 'ещё одно сообщение в том же чате — число чатов то же');
+    assert.deepEqual(h.published, [[12, 'keeper', 'op']], 'ещё одно сообщение в том же чате — число чатов то же');
     h.unreadState = { ...h.unreadState, total: 4, chats: 3 };
     h.render();
-    assert.deepEqual(h.published.at(-1), [3, 'keeper']);
+    assert.deepEqual(h.published.at(-1), [3, 'keeper', 'op']);
     // Раздел открыт на «Чатах» — сторож без потока и без записей.
     h.sectionCounts = true;
     h.render();
     assert.deepEqual([h.pilotProps.active, h.unreadProps.enabled], [false, false]);
     h.unreadState = { ...h.unreadState, total: 9, chats: 9 };
     h.render();
-    assert.deepEqual(h.published.at(-1), [3, 'keeper']);
+    assert.deepEqual(h.published.at(-1), [3, 'keeper', 'op']);
     h.unmount();
-    assert.deepEqual(h.published.at(-1), [null, 'keeper'], 'ушёл человек — числа сторожа нет');
+    assert.deepEqual(h.published.at(-1), [null, 'keeper', 'op'], 'ушёл человек — числа сторожа нет');
 });
 
 test('сторож: обработка не открыта или закрыта посреди работы — числа нет; без права — ни потока, ни снимка', () => {
     const denied = keeper();
     denied.pilotState = { enabled: false, capability: { enabled: false }, connection: 'paused' };
     denied.render();
-    assert.deepEqual(denied.published, [[null, 'keeper']]);
+    assert.deepEqual(denied.published, [[null, 'keeper', 'op']]);
     const revoked = keeper();
     revoked.pilotState = { enabled: true, capability: { enabled: true }, connection: 'live' };
     revoked.unreadState = { ...revoked.unreadState, ready: true, total: 7, chats: 5 };
     revoked.render();
     revoked.pilotState = { enabled: false, capability: null, connection: 'unavailable' };
     revoked.render();
-    assert.deepEqual(revoked.published, [[5, 'keeper'], [null, 'keeper']]);
+    assert.deepEqual(revoked.published, [[5, 'keeper', 'op'], [null, 'keeper', 'op']]);
     const viewer = keeper({ mayProcess: false });
     viewer.render();
     assert.deepEqual([viewer.pilotProps.active, viewer.pilotProps.mayProcess, viewer.unreadProps.enabled], [false, false, false]);
-    assert.deepEqual(viewer.published, [[null, 'keeper']]);
+    assert.deepEqual(viewer.published, [[null, 'keeper', 'op']]);
 });
 
 test('сторож верификатора: до QR числа нет, после скана — без перезагрузки страницы, закрыли доступ — снова нет', () => {
@@ -173,7 +175,7 @@ test('сторож верификатора: до QR числа нет, посл
     h.render();
     assert.equal(h.workspaceOwners.at(-1), 7, 'замок — из хранилища смены этого человека');
     assert.deepEqual([h.pilotProps.mayProcess, h.pilotProps.active, h.unreadProps.enabled], [false, false, false]);
-    assert.deepEqual(h.published, [[null, 'keeper']]);
+    assert.deepEqual(h.published, [[null, 'keeper', 'op']]);
     h.workspaceState = { ready: true, locked: true };            // загрузилось: доступ не подтверждён
     h.render();
     assert.deepEqual([h.pilotProps.mayProcess, h.pilotProps.active], [false, false]);
@@ -184,10 +186,10 @@ test('сторож верификатора: до QR числа нет, посл
     h.pilotState = { enabled: true, capability: { enabled: true }, connection: 'live' };
     h.unreadState = { ...h.unreadState, ready: true, total: 6, chats: 4 };
     h.render();
-    assert.deepEqual(h.published.at(-1), [4, 'keeper']);
+    assert.deepEqual(h.published.at(-1), [4, 'keeper', 'op']);
     h.workspaceState = { ready: true, locked: true };            // доступ закрыли (сессию прервали)
     h.render();
-    assert.deepEqual(h.published.at(-1), [null, 'keeper']);
+    assert.deepEqual(h.published.at(-1), [null, 'keeper', 'op']);
     assert.equal(h.pilotProps.mayProcess, false);
     // У супер-админа замка нет: хранилище смены не спрашивается для него вовсе.
     const admin = keeper({ operator: false, userId: 1 });
@@ -199,9 +201,10 @@ test('сторож верификатора: до QR числа нет, посл
 test('раздел: на «Чатах» аккаунта «Верификаторы» держит счётчик сам и отдаёт его боковой панели', () => {
     const view = readFileSync('src/components/wazzup/WazzupChatsView.jsx', 'utf8').replace(/\r\n/g, '\n');
     assert.match(view, /import \{ claimSectionWaiting, publishWaiting \} from '\.\/chatWaitingBadge';/);
-    assert.match(view, /const countsWaiting = account === 'op' && pilot\.enabled && mainTab === 'chats';\n\s*useEffect\(\(\) => \(countsWaiting \? claimSectionWaiting\(\) : undefined\), \[countsWaiting\]\);/);
+    // Счётчик ведут аккаунты обработки — «Верификаторы» и «Чаты Тез» (18.12.2026), каждый — свой.
+    assert.match(view, /const countsWaiting = processing && pilot\.enabled && mainTab === 'chats';\n\s*useEffect\(\(\) => \(countsWaiting \? claimSectionWaiting\(account\) : undefined\), \[countsWaiting, account\]\);/);
     // Чаты, а не сообщения: «Ожидают ответа · N» в разделе остаётся числом сообщений.
-    assert.match(view, /if \(countsWaiting && unread\.ready\) publishWaiting\(unread\.chats\);\n\s*\}, \[countsWaiting, unread\.ready, unread\.chats\]\);/);
+    assert.match(view, /if \(countsWaiting && unread\.ready\) publishWaiting\(unread\.chats, 'section', account\);\n\s*\}, \[countsWaiting, unread\.ready, unread\.chats, account\]\);/);
     assert.match(view, /Ожидают ответа · \{unread\.total\}/);
 });
 
@@ -222,8 +225,9 @@ test('боковая панель: бейдж во всех трёх ветка�
     assert.equal(helper.split('waitingBadgeLabel(wazzupWaitingCount)').length - 1, 2, 'и в подписи, и в свёрнутой панели — «9+»');
     assert.match(helper, /sidebar-surveys-collapsed-badge/);
     assert.match(helper, /wazzupWaitingCount > 0\n\s*\? `Чаты, ждущие ответа: \$\{wazzupWaitingCount\}` : undefined;/);
-    assert.ok(app.includes('crmUnreadCount,\n                wazzupWaitingCount,\n                canAccessCrmSection,'),
-        'число — в зависимостях меню');
+    assert.ok(app.includes('crmUnreadCount,\n                wazzupWaitingCount,\n'), 'число — в зависимостях меню');
+    // «Чаты Тез» (18.12.2026): свой счётчик — тоже в зависимостях меню.
+    assert.ok(app.includes('                tezWaitingCount,\n                canAccessTezChatsSection,\n                canAccessCrmSection,'));
     assert.match(app, /const wazzupWaitingCount = useChatWaitingCount\(\);/);
     // «Поток» (20.10.2026) обрабатывает свой канал — счётчик и у него.
     assert.match(app, /\{user && \(isWazzupChatOperator\(user\) \|\| isWazzupChatPotok\(user\)\n\s*\|\| normalizeRole\(user\.role\) === 'super_admin'\)\n\s*&& canAccessVerifierChatsForUser\(user\) && \(\n\s*<Suspense fallback=\{null\}>\n\s*<WazzupWaitingKeeper\n\s*key=\{user\.id\}/);

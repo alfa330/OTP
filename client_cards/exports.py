@@ -85,7 +85,8 @@ def build_registry_workbook(items, *, department_name='', date_from=None, date_t
             item.get('body') or '', item.get('stage_label') or '', item.get('id'), item.get('city') or '',
             item.get('date'), item.get('time'),
             rules.DIRECTION_LABELS.get(item.get('direction'), rules.DIRECTION_LABELS[rules.DIRECTION_IN]),
-            rules.source_label(item.get('source')),
+            # Запрос из карточки переписки «Чатов Тез» — «WhatsApp», не «Звонок» (card_direction).
+            rules.source_label(item.get('source'), item.get('card_direction')),
         ]
         for column, value in enumerate(values, start=1):
             cell = sheet.cell(row=row_index, column=column, value=_clean(value))

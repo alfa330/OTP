@@ -8,6 +8,7 @@ import time
 import uuid
 from datetime import datetime
 
+from .accounts import PROCESSING_ACCOUNTS
 from .chat_list import last_message_columns
 from .driver_cards import CARD_COLUMNS, card_item
 from .notes import note_item
@@ -42,7 +43,8 @@ _HYDRATE_SQL = """
            c.channel_id,c.chat_id,c.chat_type,c.contact_name,c.contact_phone,
            c.last_message_at,c.last_message_text,c.last_message_is_echo,
            c.messages_count,c.inbound_count,c.outbound_count,
-           {last_message}
+           {last_message},
+           m.account
       FROM wazzup_messages m
       LEFT JOIN wazzup_pilot_outbox o
         ON o.message_id=m.message_id AND o.account=m.account
@@ -50,12 +52,12 @@ _HYDRATE_SQL = """
         ON c.account=m.account AND c.channel_id=m.channel_id AND c.chat_id=m.chat_id
       LEFT JOIN wazzup_messages r ON r.message_id=COALESCE(o.reply_to_message_id,m.quoted_message_id)
         AND r.account=m.account AND r.channel_id=m.channel_id AND r.chat_id=m.chat_id
-     WHERE m.account='op' AND m.message_id=ANY(%s)
+     WHERE (m.account, m.message_id) IN (SELECT a, i FROM unnest(%s::text[], %s::text[]) AS k(a, i))
 """.replace('{last_message}', last_message_columns('m'))
 
 _HYDRATE_NOTES_SQL = """
     SELECT id,created_at,text,author_name,author_id,channel_id,chat_id
-      FROM wazzup_chat_notes WHERE account='op' AND id=ANY(%s::uuid[])
+      FROM wazzup_chat_notes WHERE account IN ('op','tez') AND id=ANY(%s::uuid[])
 """
 
 _HYDRATE_CARDS_SQL = ("SELECT " + CARD_COLUMNS + " FROM wazzup_driver_cards c "
@@ -129,8 +131,9 @@ def broadcast_changes(cursor, changes, event_broker):
         note_rows = {}
         card_rows = {}
         if subscribed and full:
-            cursor.execute(_HYDRATE_SQL, ([e['messageId'] for e in full],))
-            rows = {row[0]: row for row in cursor.fetchall()}
+            cursor.execute(_HYDRATE_SQL, ([e.get('account') or 'op' for e in full], [e['messageId'] for e in full]))
+            # The account is the last column: a message id is unique within its account only.
+            rows = {(row[-1], row[0]): row[:-1] for row in cursor.fetchall()}
         if subscribed and notes:
             cursor.execute(_HYDRATE_NOTES_SQL, ([e['noteId'] for e in notes],))
             note_rows = {(str(row[0]), row[5], row[6]): row for row in cursor.fetchall()}
@@ -153,7 +156,7 @@ def broadcast_changes(cursor, changes, event_broker):
                     event = dict(event, card=card_item(row))
                 event_broker.publish(event)
                 continue
-            row = rows.get(event['messageId'])
+            row = rows.get((event.get('account') or 'op', event['messageId']))
             if row is not None and event.get('statusOnly') is not True:
                 event = dict(event, message=_json_item(_MESSAGE_FIELDS, row[:_CHAT_OFFSET]), status=row[8])
                 if row[_CHAT_OFFSET] is not None:
@@ -296,7 +299,7 @@ def _listen(connect):
                             for notification in notifications:
                                 try:
                                     event = json.loads(notification.payload)
-                                    if (event.get('account') == 'op'
+                                    if (event.get('account') in PROCESSING_ACCOUNTS
                                             and (event.get('messageId') or event.get('kind') == 'typing')):
                                         yield event
                                 except (ValueError, AttributeError):

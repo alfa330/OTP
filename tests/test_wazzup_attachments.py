@@ -28,10 +28,11 @@ class Database:
         yield self
 
     def execute(self, sql, params):
-        assert "account='op'" in sql and 'NOT is_deleted' in sql
+        # Аккаунт — параметром (18.12.2026: «Чаты Тез» в тех же таблицах, account='tez').
+        assert "account=%s" in sql and 'NOT is_deleted' in sql
         assert "type IN ('document','image')" in sql
         self.queries.append(params)
-        self.row = (self.url,) if params == ('channel', 'chat', 'file') and self.url else None
+        self.row = (self.url,) if params == ('op', 'channel', 'chat', 'file') and self.url else None
 
     def fetchone(self):
         return self.row

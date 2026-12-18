@@ -5,7 +5,7 @@ def init_schema(cursor):
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS wazzup_pilot_uploads (
             id UUID PRIMARY KEY,
-            account TEXT NOT NULL DEFAULT 'op' CHECK(account='op'),
+            account TEXT NOT NULL DEFAULT 'op' CHECK(account IN ('op','tez')),
             channel_id TEXT NOT NULL, chat_id TEXT NOT NULL,
             user_id BIGINT NOT NULL, client_upload_id UUID NOT NULL,
             original_name TEXT NOT NULL, content_type TEXT NOT NULL,
@@ -28,3 +28,5 @@ def init_schema(cursor):
         CREATE UNIQUE INDEX IF NOT EXISTS idx_wazzup_pilot_uploads_link
             ON wazzup_pilot_uploads(link_hash) WHERE link_hash IS NOT NULL;
     """)
+    from .schema_accounts import widen_account_check
+    widen_account_check(cursor, 'wazzup_pilot_uploads')

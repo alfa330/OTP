@@ -22,7 +22,7 @@ class SendCheckRoutesTests(unittest.TestCase):
         self.assertEqual(response.json['clientMessageId'], self.body['clientMessageId'])
         self.assertIn('checkedAt', response.json)
         self.assertEqual(inspect.call_args.args[1:],
-                         (self.body['clientMessageId'], 42, CHANNEL, self.body['chatId']))
+                         (self.body['clientMessageId'], 42, CHANNEL, self.body['chatId'], 'op'))
         self.transport.post.assert_not_called()
         self.assertFalse(self.db.outbox)
 

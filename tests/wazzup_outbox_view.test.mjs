@@ -36,6 +36,9 @@ await build({
         export { configureSendQueue, enqueueMessage, outboxSnapshot, resetSendQueueForTests };
         export default function Wiring({ thread, account, mayProcess, selectedKey, notes, pilot, mainTab,
             refreshPilotThread, loadChats, showToast, chats }) {
+            // Режим обработки — у «Верификаторов» и «Чатов Тез» (chatPilot.js: PROCESSING_ACCOUNTS).
+            const processing = account === 'op' || account === 'tez';
+            const accountRef = useRef(account); accountRef.current = account;
             const attachmentThread = useRef([]);
             ${outboxBlock}
             const pilotView = useRef({});

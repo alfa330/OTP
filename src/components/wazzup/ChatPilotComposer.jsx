@@ -57,9 +57,10 @@ const FILE_SUBMIT_GUARD_MS = 1000;
    в существующий чат, поэтому скрепки до первого сообщения нет. */
 function ChatPilotDraft({ apiBaseUrl, headers, chat, channelTransport, lastInboundAt, onSend, onSent, replyTo,
     onCancelReply, restore = null, onRestored, draftOwner = null, authorName = '', maxLength = 4096,
-    typingEnabled = false, firstContact = false }) {
-    const typing = useChatTypingSender({ apiBaseUrl, headers, chat, enabled: typingEnabled });
-    const storageKey = { owner: draftOwner, chatKey: pilotChatKey('op', chat), legacyKey: pilotDraftStorageKey(chat) };
+    typingEnabled = false, firstContact = false, account = 'op' }) {
+    // account — чей чат: «Верификаторы» ('op') или «Чаты Тез» ('tez'); черновик, файлы, ИИ и отправка — его.
+    const typing = useChatTypingSender({ apiBaseUrl, headers, chat, enabled: typingEnabled, account });
+    const storageKey = { owner: draftOwner, chatKey: pilotChatKey(account, chat), legacyKey: pilotDraftStorageKey(chat, account) };
     const [saved] = useState(() => readDraft(storageKey));
     const [text, setText] = useState(saved.text);
     const [preview, setPreview] = useState(saved.preview);
@@ -181,7 +182,7 @@ function ChatPilotDraft({ apiBaseUrl, headers, chat, channelTransport, lastInbou
         setError('');
         try {
             const body = new FormData();
-            body.append('account', 'op');
+            body.append('account', account);
             body.append('channelId', chat.channelId);
             body.append('chatId', chat.chatId);
             body.append('clientUploadId', newClientMessageId());
@@ -191,8 +192,10 @@ function ChatPilotDraft({ apiBaseUrl, headers, chat, channelTransport, lastInbou
             for (const key of Object.keys(requestHeaders)) {
                 if (key.toLowerCase() === 'content-type') delete requestHeaders[key];
             }
+            // Аккаунт — и адресом: гард сервера формы не разбирает (её поток читает сама загрузка).
             const { data } = await axios.post(`${apiBaseUrl}/api/wazzup/pilot/uploads`, body, {
                 headers: requestHeaders, signal: controller.signal, timeout: 90000,
+                ...(account !== 'op' ? { params: { account } } : {}),
             });
             if (!mountedRef.current || controller.signal.aborted || uploadRef.current !== controller) return;
             const ready = uploadedAttachment(data?.attachment);
@@ -221,7 +224,7 @@ function ChatPilotDraft({ apiBaseUrl, headers, chat, channelTransport, lastInbou
         setError('');
         try {
             const { data } = await axios.post(`${apiBaseUrl}/api/wazzup/pilot/assist`, {
-                account: 'op', action, text: original,
+                account, action, text: original,
             }, { headers: typeof headers === 'function' ? headers() : headers, signal: controller.signal, timeout: 25000 });
             // Editing, changing chat or sending must never be overwritten by an old AI result.
             if (!mountedRef.current || controller.signal.aborted || editVersionRef.current !== version) return;
@@ -259,7 +262,7 @@ function ChatPilotDraft({ apiBaseUrl, headers, chat, channelTransport, lastInbou
             }
         } else if (!value.trim() || Array.from(value).length > maxLength) return;
         const message = {
-            clientMessageId: newClientMessageId(), account: 'op', channelId: chat.channelId, chatId: chat.chatId,
+            clientMessageId: newClientMessageId(), account, channelId: chat.channelId, chatId: chat.chatId,
             // A file goes without a caption (Wazzup does not accept both); the
             // typed text stays a draft. A template is sent as its Wazzup code.
             text: file ? '' : value.trim(),
@@ -344,7 +347,7 @@ function ChatPilotDraft({ apiBaseUrl, headers, chat, channelTransport, lastInbou
                     <Paperclip size={20} />
                 </button>
                 </>}
-                <ChatComposerTools apiBaseUrl={apiBaseUrl} headers={headers} channelId={chat.channelId}
+                <ChatComposerTools apiBaseUrl={apiBaseUrl} headers={headers} channelId={chat.channelId} account={account}
                     composerRef={textareaRef} composerKeyDownRef={composerKeyDownRef}
                     locked={hasFile} emojiDisabled={Boolean(preview) || hasFile} slash={!preview && !hasFile && /^\/[^\n]*$/.test(text) ? text.slice(1) : null}
                     onChoose={({ text: next, preview: nextPreview }) => {
@@ -421,5 +424,5 @@ function ChatPilotDraft({ apiBaseUrl, headers, chat, channelTransport, lastInbou
 export default function ChatPilotComposer(props) {
     // The parent may replace a selected chat without remounting this component.
     // Isolate its draft even in that case.
-    return <ChatPilotDraft key={pilotChatKey('op', props.chat)} {...props} />;
+    return <ChatPilotDraft key={pilotChatKey(props.account || 'op', props.chat)} {...props} />;
 }

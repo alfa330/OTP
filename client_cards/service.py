@@ -120,7 +120,7 @@ class ClientCardsService:
         key = rules.phone_key(phone)
         if not key:
             raise CardError('По этому номеру карточка не заводится', 'CARD_BAD_PHONE')
-        direction = direction if direction in rules.DIRECTIONS else rules.DIRECTION_IN
+        direction = direction if direction in rules.CALL_DIRECTIONS else rules.DIRECTION_IN
         call_key = rules.clean_text(call_key, 160) or None
         now = self._now()
         with self._cursor() as cursor:
@@ -128,6 +128,31 @@ class ClientCardsService:
             card_id, _created = queries.open_card(
                 cursor, department_id=department_id, operator_id=ctx['user_id'], operator_name=ctx['name'],
                 phone=key, direction=direction, call_key=call_key, wrapup_sec=settings['wrapup_sec'], now=now)
+            return self._bundle(cursor, card_id)
+
+    def open_chat(self, ctx, *, phone, chat_key):
+        """Оператор открыл чат «Чатов Тез» — карточка обращения по этой переписке: незаконченная
+        прежняя или новая. Пустые карточки других его чатов при этом «не состоялись»
+        (queries.void_untouched_chat_cards) — в журнал и отчёт идёт только то, что оператор начал
+        заполнять. TEZ APP, как и у звонка, спрашивается отдельным заходом (lookup)."""
+        department_id = self._require_card(ctx)
+        key = rules.phone_key(phone)
+        if not key:
+            raise CardError('По этому номеру карточка не заводится', 'CARD_BAD_PHONE')
+        prefix = rules.chat_key_prefix(chat_key)
+        if not prefix:
+            raise CardError('Не указан чат', 'CARD_BAD_CHAT')
+        now = self._now()
+        with self._cursor() as cursor:
+            queries.void_untouched_chat_cards(cursor, ctx['user_id'], keep_prefix=prefix, now=now)
+            card_id = queries.open_chat_card_id(cursor, ctx['user_id'], prefix)
+            if card_id is None:
+                card_id, _created = queries.open_card(
+                    cursor, department_id=department_id, operator_id=ctx['user_id'], operator_name=ctx['name'],
+                    phone=key, direction=rules.DIRECTION_CHAT,
+                    call_key=prefix + now.strftime('%Y%m%d%H%M%S%f'), wrapup_sec=0, now=now)
+                # Переписка уже идёт: карточка «живая» с открытия (answered_at), конца у неё нет.
+                queries.update_card(cursor, card_id, {'answered_at': now}, now=now)
             return self._bundle(cursor, card_id)
 
     def _bundle(self, cursor, card_id):
@@ -173,6 +198,9 @@ class ClientCardsService:
             card = self._card_for(cursor, ctx, card_id, edit=True, for_update=True)
             if int(card['operator_id']) != int(ctx['user_id']):
                 raise CardError('Звонок ведёт другой оператор', 'CARD_FORBIDDEN', 403)
+            if card['direction'] == rules.DIRECTION_CHAT:
+                # У переписки нет звонка: «конец звонка» не должен сделать её «не состоявшейся».
+                raise CardError('Это обращение по переписке, не звонок', 'CARD_BAD_EVENT')
             fields = {}
             if event == 'answered' and not card['answered_at'] and not card['ended_at']:
                 fields['answered_at'] = now
@@ -683,7 +711,8 @@ class ClientCardsService:
                     body=text, account_id=card['account_id'], phone=card['phone'], topic_title=topic_title,
                     by=ctx['user_id'], by_name=ctx['name'], now=now, request_type=request_type, fields=snapshot,
                     order_number=order, city=city, accept_due_at=rules.due_at(now, accept_min),
-                    resolve_due_at=rules.due_at(now, resolve_min), topic=topic, direction=card.get('direction'))
+                    resolve_due_at=rules.due_at(now, resolve_min), topic=topic,
+                    direction=rules.request_direction(card.get('direction')))
                 # Первая строка переписки — сам запрос: он виден в нити и до доставки, а после
                 # неё получает номер сообщения в группе (по нему находится ответ).
                 queries.add_message(cursor, request_id=request_id, direction='out', now=now, body=text,
@@ -829,6 +858,8 @@ class ClientCardsService:
                 if request['destination_id'] else None
             account = queries.get_account(cursor, request['account_id']) if request['account_id'] else None
             messages = queries.request_messages(cursor, request_id)
+            # Вид карточки запроса: из переписки «Чатов Тез» — источник «WhatsApp» в сообщении группе.
+            card_direction = queries.card_directions(cursor, [request.get('card_id')]).get(request.get('card_id'))
         chat_id = request['tg_chat_id'] or (destination or {}).get('chat_id')
         if not chat_id:
             return False, 'У отдела не привязана Telegram-группа'
@@ -839,7 +870,8 @@ class ClientCardsService:
 
             mentions = [{'username': name} for name in
                         wiki_offices.split_telegram_usernames((destination or {}).get('mention_usernames'))]
-            # Запрос не из звонка (из чата Тез) — так и сказано в группе: отдел видит, откуда он.
+            # Запрос не из звонка (из чата Тез или из переписки WhatsApp «Чатов Тез») — так и сказано в
+            # группе: отдел видит, откуда он.
             source = request.get('source') or rules.SOURCE_CARD
             chat_title = ((request.get('source_ref') or {}).get('title') or '') if source != rules.SOURCE_CARD else ''
             text = telegram.build_request_message(
@@ -848,8 +880,9 @@ class ClientCardsService:
                 author_name=request['created_by_name'], mentions=mentions, admin_url=self._tez.admin_url(),
                 type_title=request.get('type_title'), fields=request.get('fields'),
                 order_number=request.get('order_number'),
-                source_label=(' · '.join(part for part in (rules.source_label(source), chat_title) if part)
-                              if source != rules.SOURCE_CARD else None),
+                source_label=(' · '.join(part for part in (rules.source_label(source, card_direction), chat_title)
+                                         if part)
+                              if source != rules.SOURCE_CARD or card_direction == rules.DIRECTION_CHAT else None),
                 direction=request.get('direction'))
             result, error, chat_id = self._send_following(
                 chat_id, lambda target: transport.send_message(target, text))
@@ -1730,6 +1763,10 @@ class ClientCardsService:
                 viewer_id=None, now=now)
             names = queries.account_names(cursor, [row['account_id'] for row in rows])
             labels = queries.department_settings_labels(cursor, {row['department_id'] for row in rows})
+            # Источник в реестре: запрос из карточки переписки «Чатов Тез» — «WhatsApp», не «Звонок».
+            directions = queries.card_directions(cursor, [row.get('card_id') for row in rows])
+        for row in rows:
+            row['card_direction'] = directions.get(row.get('card_id'))
         return rows, names, labels, more
 
     # ─── Алерты о росте обращений ────────────────────────────────────────────

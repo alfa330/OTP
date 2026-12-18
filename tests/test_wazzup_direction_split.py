@@ -308,7 +308,9 @@ class SectionRenameTests(unittest.TestCase):
 
     def test_view_header_renamed(self):
         view = VIEW_PATH.read_text(encoding="utf-8-sig")
-        self.assertIn(">Архивные чаты</h2>", view)
+        # Заголовок — свойством экрана (тот же экран у «Чатов Тез», 18.12.2026); у «Архивных чатов» — по умолчанию.
+        self.assertIn("title = 'Архивные чаты'", view)
+        self.assertIn(">{title}</h2>", view)
         self.assertNotIn(">Чаты ОП</h2>", view)
         self.assertNotIn("Чаты Верификаторов", view)
 

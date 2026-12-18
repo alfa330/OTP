@@ -45,8 +45,9 @@ import { periodPresets } from './JournalTab';
 import { Thread } from './RequestsPanel';
 import {
     CLOSED_STAGES, DESTINATION_NONE, DIRECTION_FILTERS, EMPTY_REQUEST_FILTERS, KIND_FILTERS, REQUEST_SORTS,
-    REQUEST_SORT_CREATED, REQUEST_SORT_UPDATED, SOURCE_FILTERS, STAGE_OPEN, STAGE_TONES, activeFilterCount, almatyToday,
+    REQUEST_SORT_CREATED, REQUEST_SORT_UPDATED, STAGE_OPEN, STAGE_TONES, activeFilterCount, almatyToday,
     appendRows, applyRequest, assigneeOptions, categoriesOfDirection, dueInfo, errorText, fmtWhen, isChatRequest,
+    sourceFilterOptions,
     isFreshFor, listDestinationFilter, mergeRows, moreFilterCount, pageCursor, reasonFilterOptions,
     requestListParams, requestPerson, requestTimers, shiftCounts, shortTopic, stageFilters, timerLine,
 } from './cardRules';
@@ -253,6 +254,7 @@ export default function RequestsList({
     api, toast, departmentId = null, canMove = false, staff: staffView = null, userId = null, stages = [], categories = [],
     destinations: allDestinations = NO_IDS, seesAll = true, myQueueIds = NO_IDS, limits = null, focusRequestId = null,
     onFocusHandled = null, onUnread = null, onOpenCard = null, canExport = false, sourceFilter = false, directions = false,
+    sources = null,
 }) {
     // Таймеры строк тикают раз в полминуты — без перечитывания списка.
     const [nowMs, setNowMs] = useState(() => Date.now());
@@ -636,7 +638,7 @@ export default function RequestsList({
                         понимает: старый молча пропустил бы фильтр и показал бы все запросы под ним. */}
                     {sourceFilter && (
                         <CustomSelect variant="ios" value={filters.source} onChange={setFilter('source')}
-                                      options={SOURCE_FILTERS} className="min-w-0 sm:w-40" ariaLabel="Источник" />
+                                      options={sourceFilterOptions(sources)} className="min-w-0 sm:w-40" ariaLabel="Источник" />
                     )}
                 </div>
             )}

@@ -4,7 +4,7 @@
  * по тому же вопросу, и новая карточка связывается с прежней.
  */
 import React, { useEffect, useState } from 'react';
-import { ExternalLink, PhoneIncoming, PhoneOutgoing } from 'lucide-react';
+import { ExternalLink, MessageCircle, PhoneIncoming, PhoneOutgoing } from 'lucide-react';
 
 import { IosBadge, IosModal, iosBtnPrimary, iosGroupLabel } from '../ui/ios';
 import CardRecord from './CardRecord';
@@ -40,7 +40,9 @@ export default function CardDetail({ api, cardId, onClose, onContinue = null, on
     const account = detail?.account;
     // Статус аккаунта в Тез на момент сохранения карточки, а не нынешний.
     const accountStatus = cardAccountStatus(card);
-    const Direction = card?.direction === 'out' ? PhoneOutgoing : PhoneIncoming;
+    // Обращение по переписке «Чатов Тез» — значок чата, не трубки.
+    const Direction = card?.direction === 'chat' ? MessageCircle
+        : card?.direction === 'out' ? PhoneOutgoing : PhoneIncoming;
     const spent = card?.completed_at && card?.ended_at
         ? Math.max(0, (new Date(card.completed_at) - new Date(card.ended_at)) / 1000) : null;
 

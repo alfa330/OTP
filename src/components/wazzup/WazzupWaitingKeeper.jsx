@@ -3,7 +3,7 @@ import useChatPilot from './useChatPilot';
 import useSharedChatUnread from './useSharedChatUnread';
 import { useOutbox } from './sendQueue';
 import { publishWaiting, useSectionCountsWaiting } from './chatWaitingBadge';
-import { useWorkspace } from './workspaceStore';
+import { configureWorkspace, loadWorkspace, useWorkspace } from './workspaceStore';
 
 /* Сторож счётчика «Чатов ОП» для боковой панели (chatWaitingBadge.js), пока
  * сам раздел не открыт. Живёт в App, как WazzupShiftKeeper, и ничего не рисует.
@@ -27,32 +27,45 @@ const IGNORE = () => ({ thread: false, list: false, notes: false });
 const NOTHING = () => {};
 
 export default function WazzupWaitingKeeper({ apiBaseUrl, withAccessTokenHeader, mayProcess, operator = false,
-    userId }) {
+    userId, account = 'op' }) {
     const tokenHeaders = useRef(withAccessTokenHeader);
     tokenHeaders.current = withAccessTokenHeader;
     const headers = () => (tokenHeaders.current ? tokenHeaders.current() : {});
     // Пока хранилище не загрузилось (или настроено на другого человека), оно «закрыто».
-    const workspace = useWorkspace(operator ? userId : undefined);
+    const workspace = useWorkspace(operator ? userId : undefined, account);
     const unlocked = !operator || !workspace.locked;
     const allowed = Boolean(mayProcess) && unlocked;
-    const sectionCounts = useSectionCountsWaiting();
+    /* У «Чатов Тез» смены и WazzupShiftKeeper нет: замок QR хранилища (workspaceStore.js) сторож
+       спрашивает сам — при входе в портал и раз в минуту, пока вкладка видна, — чтобы число появилось
+       после скана старшего и без открытия раздела. */
+    useEffect(() => {
+        if (!operator || account === 'op' || userId == null) return undefined;
+        configureWorkspace({ apiBaseUrl, ownerId: userId, account, headers: () => headers() });
+        loadWorkspace();
+        const timer = setInterval(() => {
+            if (typeof document === 'undefined' || document.visibilityState !== 'hidden') loadWorkspace();
+        }, 60000);
+        return () => clearInterval(timer);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [operator, account, apiBaseUrl, userId]);
+    const sectionCounts = useSectionCountsWaiting(account);
     const active = allowed && !sectionCounts;
     // Свой ответ, ушедший секунду назад из раздела, гасит ожидание и здесь.
     const outbox = useOutbox();
-    const unread = useSharedChatUnread({ enabled: active, selected: null, apiBaseUrl, headers, outbox });
-    const pilot = useChatPilot({ apiBaseUrl, mayProcess: allowed, account: 'op', active, headers, selected: null,
+    const unread = useSharedChatUnread({ enabled: active, selected: null, apiBaseUrl, headers, outbox, account });
+    const pilot = useChatPilot({ apiBaseUrl, mayProcess: allowed, account, active, headers, selected: null,
         only: 'unread', refreshThread: NOTHING, refreshList: NOTHING, refreshNotes: NOTHING, refreshCards: NOTHING,
         onChanges: (changes) => { unread.apply(changes); return IGNORE(); }, refreshUnread: unread.refresh,
         onTyping: NOTHING, clearTyping: NOTHING, onCards: NOTHING });
     useEffect(() => {
-        if (active && pilot.enabled && unread.ready) publishWaiting(unread.chats, 'keeper');
-    }, [active, pilot.enabled, unread.ready, unread.chats]);
+        if (active && pilot.enabled && unread.ready) publishWaiting(unread.chats, 'keeper', account);
+    }, [active, pilot.enabled, unread.ready, unread.chats, account]);
     /* Числа нет: обработка не открыта (верификатор ещё не прошёл QR или доступ
        закрыли), сервер ответил «не открыта» или закрыл её посреди работы. */
     const denied = !allowed || (!pilot.enabled && (Boolean(pilot.capability) || pilot.connection === 'unavailable'));
     useEffect(() => {
-        if (denied) publishWaiting(null, 'keeper');
-    }, [denied]);
-    useEffect(() => () => publishWaiting(null, 'keeper'), []);
+        if (denied) publishWaiting(null, 'keeper', account);
+    }, [denied, account]);
+    useEffect(() => () => publishWaiting(null, 'keeper', account), [account]);
     return null;
 }

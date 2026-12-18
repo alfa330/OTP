@@ -13,7 +13,7 @@ export function typingLabel(names) {
 
 // A heartbeat extends a deadline without rendering the workspace or even its
 // indicator. Only changed labels notify subscribers, separately for each chat.
-export function createChatTypingStore({ ownerId, now = Date.now,
+export function createChatTypingStore({ ownerId, account = 'op', now = Date.now,
     schedule = setTimeout, cancel = clearTimeout } = {}) {
     const entries = new Map(), labels = new Map(), listeners = new Map();
     let timer = null;
@@ -68,12 +68,12 @@ export function createChatTypingStore({ ownerId, now = Date.now,
             // clock still expires presence after the remaining server lease.
             const referenceTime = Number.isFinite(serverTime) ? serverTime : time;
             for (const event of events) {
-                if (event.kind !== 'typing' || event.account !== 'op' || !event.channelId || !event.chatId
+                if (event.kind !== 'typing' || event.account !== account || !event.channelId || !event.chatId
                     || !event.clientId || event.userId == null || typeof event.typing !== 'boolean'
                     || !Number.isFinite(event.emittedAt) || !Number.isFinite(event.expiresAt)) continue;
                 const userId = String(event.userId);
                 if (ownerId != null && userId === String(ownerId)) continue;
-                const key = pilotChatKey('op', event);
+                const key = pilotChatKey(account, event);
                 const id = JSON.stringify([key, userId, event.clientId]);
                 const previous = entries.get(id);
                 // Stops survive briefly as tombstones: delayed HTTP/PG events

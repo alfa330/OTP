@@ -17,6 +17,7 @@ Blueprint собирается фабрикой и получает зависи
 Карточка в телефоне (страница client_card.html):
     GET    /phone/state                      что нужно странице: причины, адресаты, незаполненные
     POST   /phone/calls                      звонок начался → его карточка и привязанные аккаунты
+    POST   /phone/chats                      «Чаты Тез»: открыт чат → карточка обращения по переписке
     POST   /cards/<id>/event                 answered | ended
     POST   /cards/<id>/lookup                спросить TEZ APP о номере
     POST   /cards/<id>/account               выбрать аккаунт {account_id} или приложить {link}
@@ -525,6 +526,10 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
                 # «Входящие / Исходящие» и причины исходящих. Сайт выходит раньше сервера: старый
                 # сервер пропустил бы фильтр молча, а исходящую причину записал бы во входящие.
                 'directions': list(rules.DIRECTIONS),
+                # Источники фильтра «Источник» (18.12.2026): «WhatsApp» — запросы из карточек переписки «Чатов
+                # Тез». Сайт показывает пункт только у сервера, который его понимает: прежний пропустил бы
+                # фильтр молча и показал бы под ним все запросы.
+                'request_sources': list(rules.SOURCE_FILTERS),
             }
             if edit_categories and not edit_settings:
                 payload['limits'] = {'category_depth': rules.CATEGORY_MAX_DEPTH}
@@ -604,6 +609,13 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
         data = _json()
         bundle = service.open_call(ctx, phone=data.get('phone'), direction=data.get('direction'),
                                    call_key=data.get('call_key'))
+        return jsonify(_bundle(ctx, bundle))
+
+    @cards_route('/phone/chats', methods=('POST',))
+    def client_cards_phone_chat(ctx):
+        """«Чаты Тез»: оператор открыл чат — карточка обращения по переписке (rules.DIRECTION_CHAT)."""
+        data = _json()
+        bundle = service.open_chat(ctx, phone=data.get('phone'), chat_key=data.get('chat_key'))
         return jsonify(_bundle(ctx, bundle))
 
     @cards_route('/cards/<int:card_id>/event', methods=('POST',))
@@ -794,7 +806,7 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
             'city': (request.args.get('city') or '').strip()[:120] or None,
             'overdue': request.args.get('overdue') in ('1', 'true'),
             # 18.12.2026: источник — «Звонок» (карточка) или «Чат Тез» (API партнёра).
-            'source': request.args.get('source') if request.args.get('source') in rules.SOURCES else None,
+            'source': request.args.get('source') if request.args.get('source') in rules.SOURCE_FILTERS else None,
             # 18.12.2026: фильтр «Входящие / Исходящие» — направление звонка карточки.
             'direction': _direction(),
         }

@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import axios from 'axios';
 
-export const internalNotesKey = (chat) => chat?.channelId && chat?.chatId
-    ? JSON.stringify(['op', chat.channelId, chat.chatId]) : '';
+export const internalNotesKey = (chat, account = 'op') => chat?.channelId && chat?.chatId
+    ? JSON.stringify([account, chat.channelId, chat.chatId]) : '';
 
 export const mergeInternalNotes = (previous = [], incoming = []) => {
     const byId = new Map(previous.map((note) => [String(note.id), note]));
@@ -16,8 +16,8 @@ export const mergeInternalNotes = (previous = [], incoming = []) => {
     }).slice(-200);
 };
 
-export default function useInternalNotes({ enabled, chat, apiBaseUrl, headers }) {
-    const key = enabled ? internalNotesKey(chat) : '';
+export default function useInternalNotes({ enabled, chat, apiBaseUrl, headers, account = 'op' }) {
+    const key = enabled ? internalNotesKey(chat, account) : '';
     const channelId = chat?.channelId;
     const chatId = chat?.chatId;
     const latestRef = useRef({ key, headers });
@@ -35,7 +35,7 @@ export default function useInternalNotes({ enabled, chat, apiBaseUrl, headers })
         try {
             const auth = latestRef.current.headers;
             const { data } = await axios.get(`${apiBaseUrl}/api/wazzup/pilot/notes`, {
-                params: { account: 'op', channelId, chatId },
+                params: { account, channelId, chatId },
                 headers: typeof auth === 'function' ? auth() : auth,
                 signal: controller.signal, timeout: 20000,
             });
@@ -51,14 +51,14 @@ export default function useInternalNotes({ enabled, chat, apiBaseUrl, headers })
         } finally {
             if (requestRef.current === controller) requestRef.current = null;
         }
-    }, [key, channelId, chatId, apiBaseUrl]);
+    }, [key, channelId, chatId, apiBaseUrl, account]);
 
     const apply = useCallback((event) => {
         if (!key || !mountedRef.current || latestRef.current.key !== key
-            || event?.account !== 'op' || event?.channelId !== channelId || event?.chatId !== chatId) return;
+            || event?.account !== account || event?.channelId !== channelId || event?.chatId !== chatId) return;
         const note = event.note || event;
         setState((old) => ({ ...old, key, items: mergeInternalNotes(old.key === key ? old.items : [], [note]) }));
-    }, [key, channelId, chatId]);
+    }, [key, channelId, chatId, account]);
 
     useEffect(() => {
         mountedRef.current = true;

@@ -94,19 +94,31 @@ function CardsReport({ api, params, toast, onTotals }) {
     }
     const done = totals.done || 0;
     const noAccount = totals.no_account || 0;
-    const shareHint = `Доля = карточек ÷ заполненных карточек за период (${done}). Не от всех звонков: у незаполненной карточки причины и города нет.`;
+    // Обращения из «Чатов Тез» (карточка, начатая в переписке): с ними отчёт считает обращения, а не
+    // только звонки, и подписи это говорят. Без чатов отчёт выглядит, как раньше.
+    const chats = totals.chats || 0;
+    const unitOf = chats ? 'обращений' : 'звонков';
+    const shareHint = `Доля = карточек ÷ заполненных карточек за период (${done}). Не от всех ${unitOf}: у незаполненной карточки причины и города нет.`;
     return (
         <div className={`space-y-4 transition-opacity ${loading ? 'opacity-60' : ''}`} aria-busy={loading}>
             <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
-                <Tile label="Звонков" value={totals.calls} sub={`входящих ${totals.incoming} · исходящих ${totals.outgoing}`}
-                      hint="Состоявшиеся звонки, по которым телефон открыл карточку. Звонки без разговора и без записи оператора не считаются." />
-                <Tile label="Заполнено" value={done} sub={`${fmtShare(done, totals.calls)} от звонков`}
-                      hint="Оператор выбрал аккаунт (или отметил «Аккаунта нет») и причину и сохранил карточку. Доля = заполнено ÷ звонков." />
+                {chats ? (
+                    <Tile label="Обращений" value={totals.calls}
+                          sub={`входящих ${totals.incoming} · исходящих ${totals.outgoing} · из чатов ${chats}`}
+                          hint="Звонки, по которым телефон открыл карточку, и переписки «Чатов Тез», в которых оператор начал карточку. Звонки без разговора и без записи и нетронутые карточки чатов не считаются." />
+                ) : (
+                    <Tile label="Звонков" value={totals.calls} sub={`входящих ${totals.incoming} · исходящих ${totals.outgoing}`}
+                          hint="Состоявшиеся звонки, по которым телефон открыл карточку. Звонки без разговора и без записи оператора не считаются." />
+                )}
+                <Tile label="Заполнено" value={done} sub={`${fmtShare(done, totals.calls)} от ${unitOf}`}
+                      hint={`Оператор выбрал аккаунт (или отметил «Аккаунта нет») и причину и сохранил карточку. Доля = заполнено ÷ ${unitOf}.`} />
                 <Tile label="Не заполнено" value={totals.pending} warn={totals.pending > 0}
-                      sub={totals.pending ? `${fmtShare(totals.pending, totals.calls)} от звонков` : ''}
-                      hint="Звонок состоялся, а карточка не сохранена. В разрезах по причинам и городам таких карточек нет." />
+                      sub={totals.pending ? `${fmtShare(totals.pending, totals.calls)} от ${unitOf}` : ''}
+                      hint={chats
+                          ? 'Обращение было, а карточка не сохранена. В разрезах по причинам и городам таких карточек нет.'
+                          : 'Звонок состоялся, а карточка не сохранена. В разрезах по причинам и городам таких карточек нет.'} />
                 <Tile label="Разных людей" value={totals.people}
-                      hint="По аккаунту, а где его нет — по номеру. Один человек с пятью звонками — один." />
+                      hint={`По аккаунту, а где его нет — по номеру. Один человек с пятью ${chats ? 'обращениями' : 'звонками'} — один.`} />
                 <Tile label="Время на карточку" value={fmtSeconds(totals.avg_wrapup_sec)}
                       hint="Среднее от конца звонка до сохранения карточки. Карточки, сохранённые ещё во время разговора, в среднее не входят." />
                 <Tile label="Позже срока" value={totals.late}
@@ -170,7 +182,7 @@ function CardsReport({ api, params, toast, onTotals }) {
                             <thead>
                                 <tr className="border-b border-slate-100 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
                                     <th className="px-4 py-2 text-left font-semibold">Оператор</th>
-                                    <th className="px-2 py-2 text-right font-semibold">Звонков</th>
+                                    <th className="px-2 py-2 text-right font-semibold">{chats ? 'Обращений' : 'Звонков'}</th>
                                     <th className="px-2 py-2 text-right font-semibold">Заполнено</th>
                                     <th className="px-2 py-2 text-right font-semibold">Не заполнено</th>
                                     <th className="px-2 py-2 text-right font-semibold">Позже срока</th>
@@ -202,7 +214,7 @@ function CardsReport({ api, params, toast, onTotals }) {
                             <thead className="sticky top-0 bg-white">
                                 <tr className="border-b border-slate-100 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
                                     <th className="px-4 py-2 text-left font-semibold">Дата</th>
-                                    <th className="px-2 py-2 text-right font-semibold">Звонков</th>
+                                    <th className="px-2 py-2 text-right font-semibold">{chats ? 'Обращений' : 'Звонков'}</th>
                                     <th className="px-4 py-2 text-right font-semibold">Заполнено</th>
                                 </tr>
                             </thead>

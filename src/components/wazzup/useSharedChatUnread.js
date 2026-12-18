@@ -2,19 +2,19 @@ import { useEffect, useRef, useState } from 'react';
 import axios from 'axios';
 import { pilotChatKey } from './chatPilot';
 
-export function mergeUnread(previous, items) {
+export function mergeUnread(previous, items, account = 'op') {
     const next = { ...previous };
     for (const item of items) {
         if (!Number.isFinite(item.unreadVersion)) continue;
-        const key = pilotChatKey('op', item);
+        const key = pilotChatKey(account, item);
         if ((next[key]?.unreadVersion ?? -1) > item.unreadVersion) continue;
         next[key] = { ...next[key], ...item };
     }
     return next;
 }
 
-export function reconcileUnreadSnapshot(rows, current, touched, startedAt) {
-    const snapshot = mergeUnread({}, rows);
+export function reconcileUnreadSnapshot(rows, current, touched, startedAt, account = 'op') {
+    const snapshot = mergeUnread({}, rows, account);
     for (const [key, item] of Object.entries(current)) {
         // A later-arriving event is not necessarily newer than the snapshot:
         // HTTP can already contain revision 3 while SSE just delivered 2.
@@ -72,7 +72,7 @@ export function holdReply(replies, items, key, ref, { active, start = false, now
 
 // Живой поток: строка архива с ответом сотрудника (pending) — начало ответа; статусы
 // его отправки после — живая она (pending/sent/delivered/read) или нет (error).
-export function replySignals(changes) {
+export function replySignals(changes, account = 'op') {
     const signals = [];
     for (const event of changes || []) {
         if (!event?.messageId || event.kind || event.isEcho === false) continue;
@@ -80,7 +80,7 @@ export function replySignals(changes) {
         const status = event.status ?? message?.status;
         if (!status) continue;
         const ref = `m:${event.messageId}`;
-        const key = pilotChatKey('op', event);
+        const key = pilotChatKey(account, event);
         const reply = message?.isEcho === true && !message.isDeleted
             && Boolean(message.clientMessageId || String(message.authorId || '').trim()
                 || String(message.authorName || '').trim());
@@ -92,16 +92,16 @@ export function replySignals(changes) {
 
 // Очередь вкладки: ответ встал в очередь — начало; принят — добавляется id сообщения
 // (по нему придёт error); отказ или неясный исход — отправка не живая.
-export function outboxSignals(outbox, seen) {
+export function outboxSignals(outbox, seen, account = 'op') {
     const signals = [];
     const present = new Set();
     for (const item of outbox || []) {
-        if (item?.account !== 'op' || !item.clientMessageId) continue;
+        if (item?.account !== account || !item.clientMessageId) continue;
         present.add(item.clientMessageId);
         const before = seen.get(item.clientMessageId);
         if (before && before.state === item.state && before.messageId === item.messageId) continue;
         seen.set(item.clientMessageId, { state: item.state, messageId: item.messageId });
-        const key = pilotChatKey('op', item);
+        const key = pilotChatKey(account, item);
         const active = OUTBOX_REPLYING.has(item.state);
         // Принятый ответ дальше ведёт id сообщения: по нему придут sent или error.
         signals.push({ key, ref: `c:${item.clientMessageId}`, active: active && !item.messageId, start: !before });
@@ -111,7 +111,7 @@ export function outboxSignals(outbox, seen) {
     return signals;
 }
 
-export default function useSharedChatUnread({ enabled, selected, apiBaseUrl, headers, outbox }) {
+export default function useSharedChatUnread({ enabled, selected, apiBaseUrl, headers, outbox, account = 'op' }) {
     const [items, setItems] = useState({});
     // Снимок пришёл: items — все ждущие ответа, а не только пришедшие по потоку.
     const [ready, setReady] = useState(false);
@@ -121,7 +121,7 @@ export default function useSharedChatUnread({ enabled, selected, apiBaseUrl, hea
         controller: null, acknowledgements: new Map(), metadata: new Map(),
         replies: new Map(), outboxSeen: new Map(), shown: null });
     const latest = useRef({});
-    latest.current = { enabled, headers };
+    latest.current = { enabled, headers, account };
     const holdReplies = (signals) => {
         if (!latest.current.enabled || !signals.length) return;
         const now = Date.now();
@@ -134,7 +134,7 @@ export default function useSharedChatUnread({ enabled, selected, apiBaseUrl, hea
     const apply = (changes) => {
         if (!latest.current.enabled) return;
         // До строк счётчика: ответ, пришедший в одной пачке с новым входящим, его не скроет.
-        holdReplies(replySignals(changes));
+        holdReplies(replySignals(changes, latest.current.account));
         let next = state.current.items;
         const rows = changes.filter((item) => Number.isFinite(item.unreadVersion));
         // Message and unread notifications can arrive separately. Retain a
@@ -142,7 +142,7 @@ export default function useSharedChatUnread({ enabled, selected, apiBaseUrl, hea
         // when it is outside the currently loaded/filtered conversation list.
         for (const event of changes) {
             if (!event.chat) continue;
-            const key = pilotChatKey('op', event);
+            const key = pilotChatKey(latest.current.account, event);
             state.current.metadata.delete(key);
             state.current.metadata.set(key, event.chat);
             if (state.current.metadata.size > 1000) {
@@ -155,7 +155,7 @@ export default function useSharedChatUnread({ enabled, selected, apiBaseUrl, hea
             }
         }
         for (const row of rows) {
-            const key = pilotChatKey('op', row);
+            const key = pilotChatKey(latest.current.account, row);
             if ((next[key]?.unreadVersion ?? -1) > row.unreadVersion) continue;
             const chat = row.chat || state.current.metadata.get(key) || next[key]?.chat;
             if (next === state.current.items) next = { ...next };
@@ -178,14 +178,15 @@ export default function useSharedChatUnread({ enabled, selected, apiBaseUrl, hea
             let after;
             do {
                 const { data } = await axios.get(`${apiBaseUrl}/api/wazzup/pilot/unread`, {
-                    headers: latest.current.headers(), params: { account: 'op', after }, timeout: 15000,
+                    headers: latest.current.headers(), params: { account: latest.current.account, after }, timeout: 15000,
                     signal: controller.signal,
                 });
                 if (epoch !== state.current.epoch) return;
                 rows.push(...data.items);
                 after = data.next;
             } while (after);
-            const snapshot = reconcileUnreadSnapshot(rows, state.current.items, state.current.touched, start);
+            const snapshot = reconcileUnreadSnapshot(rows, state.current.items, state.current.touched, start,
+                latest.current.account);
             state.current.items = snapshot;
             // Keep only revisions that the next reconciliation can encounter.
             state.current.touched = Object.fromEntries(Object.keys(snapshot).map((key) => [key, state.current.touched[key] || 0]));
@@ -218,8 +219,8 @@ export default function useSharedChatUnread({ enabled, selected, apiBaseUrl, hea
             state.current.acknowledgements.clear();
             state.current.loading = null;
         };
-    }, [enabled, apiBaseUrl]);
-    useEffect(() => { holdReplies(outboxSignals(outbox, state.current.outboxSeen)); }, [outbox, enabled, apiBaseUrl]);
+    }, [enabled, apiBaseUrl, account]);
+    useEffect(() => { holdReplies(outboxSignals(outbox, state.current.outboxSeen, account)); }, [outbox, enabled, apiBaseUrl, account]);
     // Подмена без подтверждения гаснет сама; забытые (новая версия строки) — убираются.
     useEffect(() => {
         const now = Date.now();
@@ -234,16 +235,16 @@ export default function useSharedChatUnread({ enabled, selected, apiBaseUrl, hea
         return () => clearTimeout(timer);
     }, [items, replyTick]);
     const markRead = async (chat = selected, seenMessageId) => {
-        const row = state.current.items[pilotChatKey('op', chat)];
+        const row = state.current.items[pilotChatKey(latest.current.account, chat)];
         if (!latest.current.enabled || !row?.unreadCount || (seenMessageId && row.lastInboundId !== seenMessageId)) return;
         const epoch = state.current.epoch;
-        const ackKey = `${pilotChatKey('op', chat)}:${row.lastInboundId}`;
+        const ackKey = `${pilotChatKey(latest.current.account, chat)}:${row.lastInboundId}`;
         if (state.current.acknowledgements.has(ackKey)) return;
         const controller = new AbortController();
         state.current.acknowledgements.set(ackKey, controller);
         try {
             const { data } = await axios.post(`${apiBaseUrl}/api/wazzup/pilot/read`, {
-                account: 'op', channelId: chat.channelId, chatId: chat.chatId,
+                account: latest.current.account, channelId: chat.channelId, chatId: chat.chatId,
                 seenMessageId: row.lastInboundId,
             }, { headers: latest.current.headers(), timeout: 15000, signal: controller.signal });
             if (epoch !== state.current.epoch) return;

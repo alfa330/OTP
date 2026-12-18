@@ -414,7 +414,12 @@ class WiringTests(unittest.TestCase):
     def test_wazzup_analytics_guard_is_the_same(self):
         start = BOT_SOURCE.index("@app.route('/api/wazzup/analytics'")
         end = BOT_SOURCE.index('\n@app.route(', start + 10)
-        self.assertIn('_, err = _verifier_chats_guard()', BOT_SOURCE[start:end])
+        # «Чаты Тез» (18.12.2026): ручка зовёт гард аккаунта, а он для прежних аккаунтов — тот же
+        # _verifier_chats_guard(), не его копия.
+        self.assertIn('_, err = _wazzup_full_guard(account)', BOT_SOURCE[start:end])
+        guard = BOT_SOURCE[BOT_SOURCE.index('def _wazzup_full_guard('):]
+        guard = guard[:guard.index('\ndef ', 10)]
+        self.assertIn('return _verifier_chats_guard()', guard)
 
     def test_hours_come_from_hours_accounting(self):
         self.assertIn('SUM(work_time)', A._HOURS_SQL)

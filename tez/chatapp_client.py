@@ -293,6 +293,39 @@ class ChatAppClient:
             raise error
         raise ChatAppError('ChatApp: отправка не удалась')
 
+    def post_message(self, license_id, messenger_type, chat_id, kind, *, json_body=None, timeout=None):
+        """Одна отправка из «Чатов Тез» (18.12.2026): POST …/chats/{chatId}/messages/{kind}, kind — text,
+        file или template (v1.messages.send.*). Возвращает (HTTP-статус, тело-словарь).
+
+        Повторов нет — сообщение могло уйти, а ответ потеряться; повторяем только протухший токен (тогда
+        ChatApp запрос не принял). Обрыв сети и тайм-аут — исключение requests: вызывающий решает, что это
+        «не знаем, ушло ли»."""
+        if kind not in ('text', 'file', 'template'):
+            raise ValueError('Неизвестный вид отправки ChatApp')
+        chat = ''.join(ch for ch in str(chat_id or '') if ch.isdigit()) \
+            if str(messenger_type).endswith('WhatsApp') else str(chat_id or '').strip()
+        if not chat:
+            raise ChatAppError('ChatApp: пустой номер чата')
+        path = f'/v1/licenses/{int(license_id)}/messengers/{messenger_type}/chats/{chat}/messages/{kind}'
+        token = self.access_token()
+        for retry_auth in (True, False):
+            response = self.session.post(f'{self.api_url}{path}', json=json_body or {},
+                                         headers={'Authorization': token, 'Lang': 'ru'},
+                                         timeout=timeout or (5, 25))
+            try:
+                body = response.json() or {}
+            except ValueError:
+                body = {}
+            if not isinstance(body, dict):
+                body = {}
+            if not body.get('success'):
+                error = body.get('error') if isinstance(body.get('error'), dict) else {}
+                if error.get('code') == 'ApiInvalidTokenError' and retry_auth:
+                    token = self.access_token(force_new=True)
+                    continue
+            return response.status_code, body
+        return response.status_code, body
+
     def set_chat_responsible(self, license_id, chat_id, employee_id, messenger_type='caWhatsApp',
                              timeout=None):
         """Назначить ответственного в чате (v1.chats.responsible.edit, PATCH …/chats/{chatId}/responsible,

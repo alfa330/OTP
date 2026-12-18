@@ -51,7 +51,8 @@ test('раздел: «+» у поиска, первое сообщение не�
     assert.match(view, /typingEnabled=\{pilotCanSend && mainTab === 'chats' && !selected\.isNew\}/);
     assert.match(view, /const notesEnabled = pilot\.enabled && mainTab === 'chats' && Boolean\(selected\) && !selected\.isNew/);
     assert.match(view, /&& !selected\.isNew && !GLOBAL_CHANNEL_IDS\.has\(selected\.channelId\)/);
-    assert.match(view, /syncWazzupChatDeepLink\(selected\?\.isNew \? null : selected, account\)/);
+    // Раздел со своим аккаунтом («Чаты Тез», 18.12.2026) пишет в адрес свой view.
+    assert.match(view, /syncWazzupChatDeepLink\(selected\?\.isNew \? null : selected, account, sectionView\)/);
     assert.match(view, /&& !writeLock && newChatChannelIds\.length > 0/, '«+» — тоже письмо клиенту: только в «Активном»');
 });
 

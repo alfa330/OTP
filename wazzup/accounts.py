@@ -9,6 +9,7 @@
 """
 import hmac
 import os
+import uuid
 
 DEFAULT_ACCOUNT = 'op'
 
@@ -44,6 +45,42 @@ ACCOUNTS = {
 }
 ORDER = ('op', 'potok')
 
+# «Чаты Тез» (владелец, 18.12.2026): переписка ChatApp отдела Тез КЦ в тех же таблицах, аккаунт 'tez'.
+# Это не аккаунт Wazzup: ни ключа v3, ни воркспейса, ни вебхука Wazzup — переписку приносит
+# пакет tez_chats (вебхук ChatApp и сторож), отправка идёт в API ChatApp. В переключатель «Архивных
+# чатов» (ORDER, public_accounts) он не входит: у Тез свой пункт меню.
+TEZ = 'tez'
+ACCOUNTS[TEZ] = {
+    'key': TEZ,
+    'label': 'Тез',
+    'workspace': None,
+    'api_key_env': None,
+    'webhook_token_env': None,
+    'source': 'chatapp',
+}
+# Аккаунты, у которых есть режим обработки (писать клиентам из iCORE): «Верификаторы» и «Тез».
+PROCESSING_ACCOUNTS = ('op', TEZ)
+# Аккаунты Wazzup — их принимает приёмник вебхука Wazzup и спрашивает его API.
+WAZZUP_ACCOUNTS = ORDER
+
+
+def is_chatapp(account):
+    return (ACCOUNTS.get(account) or {}).get('source') == 'chatapp'
+
+
+def clean_channel_id(account, value):
+    """Канал в форме своего аккаунта: UUID у Wazzup, линия ChatApp 'ca-<id>-<тип>' у «Тез».
+    None — не канал этого аккаунта (ручка отвечает 400)."""
+    if not isinstance(value, str) or not value or len(value) > 100:
+        return None
+    if is_chatapp(account):
+        from tez_chats.bridge import is_channel
+        return value if is_channel(value) else None
+    try:
+        return str(uuid.UUID(value))
+    except (ValueError, TypeError, AttributeError):
+        return None
+
 
 def normalize_account(value, default=DEFAULT_ACCOUNT):
     """Ключ аккаунта из параметра запроса; пусто → аккаунт по умолчанию,
@@ -55,13 +92,17 @@ def normalize_account(value, default=DEFAULT_ACCOUNT):
 
 
 def api_key(account):
-    """Ключ пользовательского API v3 аккаунта из окружения ('' — не задан)."""
+    """Ключ пользовательского API v3 аккаунта из окружения ('' — не задан; у «Тез» ключа Wazzup нет)."""
     meta = ACCOUNTS[account]
+    if not meta.get('api_key_env'):
+        return ''
     return (os.getenv(meta['api_key_env']) or '').strip()
 
 
 def webhook_token(account):
     meta = ACCOUNTS[account]
+    if not meta.get('webhook_token_env'):
+        return ''
     return (os.getenv(meta['webhook_token_env']) or '').strip()
 
 
@@ -69,7 +110,7 @@ def account_by_webhook_token(token):
     """Аккаунт по секретному сегменту пути вебхука; None — токен никому не
     принадлежит. Сравнение постоянное по времени, как и раньше в приёмнике."""
     token = str(token or '')
-    for key in ORDER:
+    for key in WAZZUP_ACCOUNTS:
         expected = webhook_token(key)
         if expected and hmac.compare_digest(token, expected):
             return key

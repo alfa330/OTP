@@ -628,6 +628,51 @@ def open_card(cursor, *, department_id, operator_id, operator_name, phone, direc
     return int(cursor.fetchone()[0]), False
 
 
+# Карточка чата, которую открыл сам чат, а оператор ещё ничего в неё не внёс (ни причины, ни комментария,
+# ни запроса), — не обращение: переход в другой чат её гасит (void_untouched_chat_cards), а последнюю
+# открытую журнал, «Обращения» и отчёт не показывают, как не показывают несостоявшийся звонок.
+_CHAT_DRAFT = """(c.direction = 'chat' AND c.status = 'open' AND COALESCE(btrim(c.comment), '') = ''
+                AND NOT EXISTS (SELECT 1 FROM client_card_topics dt WHERE dt.card_id = c.id)
+                AND NOT EXISTS (SELECT 1 FROM client_card_requests dr WHERE dr.card_id = c.id))"""
+COUNTED_CARD = "c.status <> 'void' AND NOT " + _CHAT_DRAFT
+
+
+def card_directions(cursor, card_ids):
+    """Вид карточек (звонок in/out или переписка chat) по их id: {id: direction}."""
+    ids = sorted({int(x) for x in card_ids or () if x is not None})
+    if not ids:
+        return {}
+    cursor.execute("SELECT id, direction FROM client_cards WHERE id = ANY(%s)", (ids,))
+    return {int(row[0]): row[1] for row in cursor.fetchall()}
+
+
+def open_chat_card_id(cursor, operator_id, prefix):
+    """Незаконченная карточка этого чата у оператора (последняя) или None."""
+    cursor.execute("""
+        SELECT id FROM client_cards
+         WHERE operator_id = %s AND direction = 'chat' AND status = 'open'
+           AND left(call_key, %s) = %s
+         ORDER BY created_at DESC, id DESC LIMIT 1
+    """, (int(operator_id), len(prefix), prefix))
+    row = cursor.fetchone()
+    return int(row[0]) if row else None
+
+
+def void_untouched_chat_cards(cursor, operator_id, *, keep_prefix, now):
+    """Пустые карточки других чатов оператора — «не состоялись»: открыть чат ещё не значит
+    обратиться (как звонок без разговора и без записи, rules.void_on_end). Пустая — без причины,
+    комментария и запроса; выбранный аккаунт записью не считается (rules.is_untouched)."""
+    cursor.execute("""
+        UPDATE client_cards c SET status = 'void', updated_at = %s
+         WHERE c.operator_id = %s AND c.direction = 'chat' AND c.status = 'open'
+           AND left(c.call_key, %s) <> %s
+           AND COALESCE(btrim(c.comment), '') = ''
+           AND NOT EXISTS (SELECT 1 FROM client_card_topics t WHERE t.card_id = c.id)
+           AND NOT EXISTS (SELECT 1 FROM client_card_requests r WHERE r.card_id = c.id)
+    """, (now, int(operator_id), len(keep_prefix), keep_prefix))
+    return cursor.rowcount
+
+
 def get_card(cursor, card_id, *, for_update=False):
     cursor.execute("SELECT " + _CARD_SELECT + " FROM client_cards c WHERE c.id = %s"
                    + (" FOR UPDATE" if for_update else ""), (int(card_id),))
@@ -682,9 +727,11 @@ def set_topics(cursor, card_id, topics):
 
 def operator_pending(cursor, operator_id, *, since):
     """Незаполненные карточки оператора со времени since: то, что ему осталось доделать."""
+    # Карточки переписки («Чаты Тез») — не черновики телефона: их продолжают в самом чате.
     cursor.execute("SELECT " + _CARD_SELECT + """
           FROM client_cards c
          WHERE c.operator_id = %s AND c.status = 'open' AND c.created_at >= %s
+           AND c.direction <> 'chat'
          ORDER BY c.created_at DESC, c.id DESC
          LIMIT 30
     """, (int(operator_id), since))
@@ -741,10 +788,11 @@ def history(cursor, department_id, *, account_id=None, phone=None, search=None, 
 
     Аккаунт выбран — его обращения с любых номеров плюс обращения с этого номера, где
     аккаунт так и не указали. Аккаунта нет — всё, что было с этого номера. Ни того, ни
-    другого (поиск «по всем») — обращения отдела. Несостоявшиеся звонки не показываем.
+    другого (поиск «по всем») — обращения отдела. Несостоявшиеся звонки и нетронутые
+    карточки чатов не показываем.
     """
     params = {'dep': int(department_id), 'limit': int(limit) + 1}
-    where = ["c.department_id = %(dep)s", "c.status <> 'void'"]
+    where = ["c.department_id = %(dep)s", COUNTED_CARD]
     if account_id and phone:
         params.update(account=int(account_id), phone=phone)
         where.append("(c.account_id = %(account)s OR (c.phone = %(phone)s AND c.account_id IS NULL))")
@@ -777,10 +825,9 @@ def journal(cursor, department_id, *, operator_id=None, date_from=None, date_to=
     category_id — причина любого уровня: в журнал попадают и карточки с её подтемами.
     """
     params = {'dep': int(department_id), 'limit': int(limit) + 1}
-    where = ["c.department_id = %(dep)s", "c.status <> 'void'"]
+    where = ["c.department_id = %(dep)s", COUNTED_CARD]
     if direction in rules.DIRECTIONS:
-        params['direction'] = direction
-        where.append("c.direction = %(direction)s")
+        where.append(_card_direction_where(params, direction))
     if operator_id:
         params['operator'] = int(operator_id)
         where.append("c.operator_id = %(operator)s")
@@ -1360,10 +1407,20 @@ def _requests_where(department_ids, *, author_id=None, search=None, filters=None
                                     AND COALESCE(rt.subcategory_id, rt.category_id) = ANY(%(nodes)s))
                          OR (r.card_id IS NULL
                              AND COALESCE(r.topic_subcategory_id, r.topic_category_id) = ANY(%(nodes)s)))""")
-    if filters.get('source') in rules.SOURCES:
-        # Источник (18.12.2026): «Звонок» — из карточки, «Чат Тез» — через API партнёра.
-        params['source'] = filters['source']
-        where.append("r.source = %(source)s")
+    source = filters.get('source')
+    if source in rules.SOURCE_FILTERS:
+        # Источник (18.12.2026): «Звонок» — из карточки звонка, «WhatsApp» — из карточки переписки
+        # «Чатов Тез» (в базе тоже 'card', различает вид карточки), «Чат Тез» — через API партнёра.
+        chat_card = ("EXISTS (SELECT 1 FROM client_cards sc WHERE sc.id = r.card_id AND sc.direction = %(chat)s)")
+        if source == rules.SOURCE_WHATSAPP:
+            params['chat'] = rules.DIRECTION_CHAT
+            where.append("r.source = '" + rules.SOURCE_CARD + "' AND " + chat_card)
+        else:
+            params['source'] = source
+            where.append("r.source = %(source)s")
+            if source == rules.SOURCE_CARD:
+                params['chat'] = rules.DIRECTION_CHAT
+                where.append("NOT " + chat_card)
     if filters.get('type_id'):
         params['type_id'] = int(filters['type_id'])
         where.append("r.type_id = %(type_id)s")
@@ -2247,16 +2304,22 @@ def alerts_log(cursor, department_id, limit=30):
 
 # Состоявшиеся звонки отдела за период — общая часть всех разрезов отчёта.
 _PERIOD_WHERE = """
-     WHERE c.department_id = %(dep)s AND c.status <> 'void'
+     WHERE c.department_id = %(dep)s AND """ + COUNTED_CARD + """
        AND c.created_at >= %(from)s AND c.created_at < %(to)s
 """
+
+
+def _card_direction_where(params, direction):
+    """Условие на направление карточек для фильтра «Входящие / Исходящие» (18.12.2026): входящие — звонки
+    и обращения из «Чатов Тез» (клиент обратился сам, rules.inbound_directions), исходящие — звонки."""
+    params['card_directions'] = list(rules.inbound_directions(direction))
+    return "c.direction = ANY(%(card_directions)s)"
 
 
 def _period_where(params, direction=None):
     """_PERIOD_WHERE отчёта — и только одно направление звонков, если оно задано (18.12.2026)."""
     if direction in rules.DIRECTIONS:
-        params['direction'] = direction
-        return _PERIOD_WHERE + "       AND c.direction = %(direction)s\n"
+        return _PERIOD_WHERE + "       AND " + _card_direction_where(params, direction) + "\n"
     return _PERIOD_WHERE
 
 
@@ -2450,7 +2513,8 @@ def report(cursor, department_id, *, date_from, date_to, direction=None):
                COUNT(DISTINCT """ + _PERSON + """),
                """ + _WRAPUP_AVG + """,
                """ + _LATE_COUNT + """,
-               COUNT(*) FILTER (WHERE c.status = 'done' AND c.account_id IS NULL AND c.account_kind = 'none')
+               COUNT(*) FILTER (WHERE c.status = 'done' AND c.account_id IS NULL AND c.account_kind = 'none'),
+               COUNT(*) FILTER (WHERE c.direction = 'chat')
           FROM client_cards c
     """ + period, params)
     row = cursor.fetchone()
@@ -2462,6 +2526,9 @@ def report(cursor, department_id, *, date_from, date_to, direction=None):
         # Заполненные карточки с отметкой «Аккаунта нет»: звонивший не зарегистрирован в Тез.
         # Вместе с водителями и клиентами дают все заполненные.
         'no_account': int(row[10] or 0),
+        # Обращения по переписке «Чатов Тез» (18.12.2026): в calls они входят, во входящие и
+        # исходящие звонки — нет.
+        'chats': int(row[11] or 0),
     }
 
     cursor.execute("""

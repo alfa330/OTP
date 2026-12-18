@@ -210,8 +210,10 @@ export const DIRECTION_FILTERS = [
 /** Дерево причин одного направления — основные причины с этим direction. У исходящих, пока
  *  их дерево пустое, — причины входящих (fallback; редактор настроек берёт без подмены).
  *  direction пусто — оба дерева вместе (экран без деления на направления). */
-export const categoriesOfDirection = (categories, direction, { fallback = true } = {}) => {
+export const categoriesOfDirection = (categories, rawDirection, { fallback = true } = {}) => {
     const list = categories || [];
+    // Обращение из «Чатов Тез» (карточка вида 'chat', 18.12.2026) — входящее: клиент написал сам.
+    const direction = rawDirection === 'chat' ? 'in' : rawDirection;
     if (direction !== 'in' && direction !== 'out') return list;
     const own = list.filter((node) => directionOf(node) === direction);
     if (own.length || !fallback || direction === 'in') return own;
@@ -560,6 +562,8 @@ export const pickBeforeTez = (boot, card, accounts) => (autoPickWaitsForTez(boot
 
 export const STATE_TONES = {
     ringing: 'amber', talking: 'blue', wrapup: 'amber', overdue: 'red', done: 'green', void: 'slate',
+    // Обращение по переписке «Чатов Тез»: идёт, пока оператор не сохранит.
+    chat: 'blue',
 };
 
 /** Сколько секунд осталось постобработки сейчас: сервер прислал остаток на момент ответа,
@@ -726,11 +730,20 @@ export const KIND_FILTERS = [
    Тез через API партнёра. Владелец: «в самих запросах указывать, что источник». */
 export const SOURCE_CARD = 'card';
 export const SOURCE_TEZ_CHAT = 'tez_chat';
+// «WhatsApp» — запрос из карточки переписки «Чатов Тез» (18.12.2026): в базе он тоже из карточки,
+// сервер различает его по виду карточки (client_cards/rules.py: SOURCE_WHATSAPP).
+export const SOURCE_WHATSAPP = 'whatsapp';
 export const SOURCE_FILTERS = [
     { value: '', label: 'Все источники' },
     { value: SOURCE_CARD, label: 'Звонок' },
+    { value: SOURCE_WHATSAPP, label: 'WhatsApp' },
     { value: SOURCE_TEZ_CHAT, label: 'Чат Тез' },
 ];
+
+/** Пункты фильтра «Источник», которые понимает сервер (state.request_sources): «WhatsApp» — только у
+ *  сервера, который его знает; прежний молча показал бы под ним все запросы. */
+export const sourceFilterOptions = (sources) => SOURCE_FILTERS.filter((item) => item.value !== SOURCE_WHATSAPP
+    || (Array.isArray(sources) && sources.includes(SOURCE_WHATSAPP)));
 
 /** Запрос пришёл из чата Тез — у строки списка значок, у окна запроса строка «Чат Тез». */
 export const isChatRequest = (request) => request?.source === SOURCE_TEZ_CHAT;

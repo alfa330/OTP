@@ -613,7 +613,13 @@ test('статус и фильтры — параметрами сервера; 
 
 test('источник запроса (18.12.2026): фильтр «Звонок / Чат Тез» и строка источника у запроса из чата', async () => {
   const rules = await import('../src/components/client_cards/cardRules.js');
-  assert.deepEqual(rules.SOURCE_FILTERS.map((item) => item.value), ['', 'card', 'tez_chat']);
+  // «WhatsApp» — запрос из карточки переписки «Чатов Тез»: в базе он из карточки, различает вид карточки.
+  assert.deepEqual(rules.SOURCE_FILTERS.map((item) => item.value), ['', 'card', 'whatsapp', 'tez_chat']);
+  assert.equal(rules.SOURCE_FILTERS.find((item) => item.value === 'whatsapp').label, 'WhatsApp');
+  // Пункт «WhatsApp» — только у сервера, который его знает (state.request_sources).
+  assert.deepEqual(rules.sourceFilterOptions(null).map((item) => item.value), ['', 'card', 'tez_chat']);
+  assert.deepEqual(rules.sourceFilterOptions(['card', 'tez_chat', 'whatsapp']).map((item) => item.value),
+    ['', 'card', 'whatsapp', 'tez_chat']);
   assert.deepEqual(rules.requestListParams({ filters: { source: 'tez_chat' } }), { source: 'tez_chat' });
   assert.equal(rules.activeFilterCount({ source: 'card' }), 1);
   // Фильтр под «Ещё фильтры» — число на кнопке, чтобы скрытый выбор не забылся.
@@ -1132,6 +1138,8 @@ test('18.12: у исходящих своё дерево причин; пока 
   const ids = (list) => list.map((node) => node.id);
   assert.deepEqual(ids(rules.categoriesOfDirection(tree, 'in')), [1, 2]);
   assert.deepEqual(ids(rules.categoriesOfDirection(tree, 'out')), [3]);
+  // Карточка переписки «Чатов Тез» — обращение входящее: причины входящих.
+  assert.deepEqual(ids(rules.categoriesOfDirection(tree, 'chat')), [1, 2]);
   // Фильтр «Все» ('') — оба дерева.
   assert.deepEqual(ids(rules.categoriesOfDirection(tree, '')), [1, 2, 3]);
   // Исходящих ещё нет: карточка исходящего звонка берёт входящие, редактор настроек — нет.

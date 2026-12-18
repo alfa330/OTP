@@ -11,7 +11,7 @@ function WhatsAppMark() {
     </svg>;
 }
 
-export default function ChatComposerTools({ apiBaseUrl, headers, channelId, locked, emojiDisabled, slash, onChoose, onEmoji, composerRef, composerKeyDownRef }) {
+export default function ChatComposerTools({ apiBaseUrl, headers, channelId, locked, emojiDisabled, slash, onChoose, onEmoji, composerRef, composerKeyDownRef, account = 'op' }) {
     const [panel, setPanel] = useState(null);
     const [items, setItems] = useState([]);
     const [warnings, setWarnings] = useState([]);
@@ -86,12 +86,12 @@ export default function ChatComposerTools({ apiBaseUrl, headers, channelId, lock
         const controller = new AbortController();
         setBusy(true); setError(''); setWarnings([]);
         axios.get(`${apiBaseUrl}/api/wazzup/pilot/templates`, {
-            headers: requestHeaders(), params: { account: 'op', channelId }, signal: controller.signal, timeout: 20000,
+            headers: requestHeaders(), params: { account, channelId }, signal: controller.signal, timeout: 20000,
         }).then(({ data }) => { if (!controller.signal.aborted) { setItems(data.items || []); setWarnings(data.sourceWarnings || []); } })
             .catch((e) => { if (!controller.signal.aborted) setError(e.response?.data?.error || 'Не удалось загрузить шаблоны'); })
             .finally(() => { if (!controller.signal.aborted) setBusy(false); });
         return () => controller.abort();
-    }, [panel, channelId, apiBaseUrl]);
+    }, [panel, channelId, apiBaseUrl, account]);
     const choose = (item) => {
         if (busy || mutationRef.current) return;
         try {
@@ -105,7 +105,7 @@ export default function ChatComposerTools({ apiBaseUrl, headers, channelId, lock
         mutationRef.current = true;
         setBusy(true); setError('');
         try {
-            const payload = { account: 'op', title: editing.title, text: editing.text };
+            const payload = { account, title: editing.title, text: editing.text };
             const config = { headers: requestHeaders(), timeout: 15000 };
             const { data } = editing.id
                 ? await axios.patch(`${apiBaseUrl}/api/wazzup/pilot/templates/${editing.id}`, payload, config)
@@ -120,7 +120,8 @@ export default function ChatComposerTools({ apiBaseUrl, headers, channelId, lock
         mutationRef.current = true;
         setBusy(true); setError('');
         try {
-            await axios.delete(`${apiBaseUrl}/api/wazzup/pilot/templates/${deleting.id}`, { headers: requestHeaders(), timeout: 15000 });
+            await axios.delete(`${apiBaseUrl}/api/wazzup/pilot/templates/${deleting.id}`, {
+                headers: requestHeaders(), timeout: 15000, ...(account !== 'op' ? { params: { account } } : {}) });
             setItems((prev) => prev.filter((item) => item.id !== deleting.id)); setDeleting(null);
         } catch (e) { setError(e.response?.data?.error || 'Не удалось удалить шаблон'); }
         finally { mutationRef.current = false; setBusy(false); }

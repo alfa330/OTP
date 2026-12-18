@@ -46,6 +46,8 @@ export const createCardsApi = (apiBaseUrl, getHeaders = null) => {
         // Карточка звонка
         phoneState: () => axios.get(url('/phone/state'), config()),
         openCall: (body) => axios.post(url('/phone/calls'), body, config()),
+        // «Чаты Тез» (18.12.2026): обращение по переписке — {phone, chat_key}.
+        openChatCard: (body) => axios.post(url('/phone/chats'), body, config()),
         callEvent: (cardId, event) => axios.post(url(`/cards/${cardId}/event`), { event }, config()),
         lookup: (cardId) => axios.post(url(`/cards/${cardId}/lookup`), {}, config()),
         // extra.auto — аккаунт подставила страница: сервер ставит его только в пустую карточку.

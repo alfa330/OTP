@@ -1220,6 +1220,23 @@ def _get_user_payload(user):
         own_crm_window = False
     if own_crm_window:
         wazzup_chat_crm = _wazzup_chat_access().get('mode') == wazzup_access.MODE_CRM
+    # «Чаты Тез» (владелец, 18.12.2026): рядовой оператор Тез КЦ пишет водителям из iCORE — после
+    # обычного QR портала (wazzup/access.py: MODE_TEZ). Пункт меню портал рисует по флагу; уволенного
+    # и сессию без QR отсекает сервер (_wazzup_chat_access).
+    tez_chat_operator = bool(
+        user_id is not None and str(role or '').strip().lower() == 'operator'
+        and (str(department_code or '').strip().lower() == wazzup_access.TEZ_DEPARTMENT_CODE
+             or (department_id is not None and department_id == _tez_chats_department_id())))
+    # Кто смотрит «Чаты Тез» целиком (супер-админ, глобальные админы, глава и СВ Тез КЦ) — решает сервер
+    # (_tez_chats_viewer), портал рисует пункт меню только по флагам: прежний сервер их не отдаёт, и
+    # фронт, выложенный раньше сервера, раздел не показывает.
+    tez_chats_viewer = False
+    if user_id is not None and (str(role or '').strip().lower() in ('super_admin', 'admin', 'sv')
+                                or headed_department_ids):
+        try:
+            tez_chats_viewer = bool(_tez_chats_viewer(user_id))
+        except Exception:
+            logging.exception("Чаты Тез: не удалось определить, видит ли раздел пользователь %s", user_id)
 
     # Сидит ли человек на линии удалённого КЦ, числясь в другом отделе (раздел
     # «Удаленный КЦ», вкладка «Линии»). По флагу портал показывает ему «Скачать
@@ -1351,6 +1368,8 @@ def _get_user_payload(user):
         "wazzup_chat_operator": wazzup_chat_operator,
         "wazzup_chat_potok": wazzup_chat_potok,
         "wazzup_chat_crm": wazzup_chat_crm,
+        "tez_chat_operator": tez_chat_operator,
+        "tez_chats_viewer": tez_chats_viewer,
         "direction_model": direction_model,
         "wiki_enabled": wiki_enabled,
         "headed_department_id": headed_department_id,
@@ -5394,10 +5413,96 @@ def _verifier_chats_guard():
     return None, (jsonify({"error": "forbidden"}), 403)
 
 
-def _wazzup_chat_access():
+def _wazzup_request_account():
+    """Аккаунт запроса раздела чатов: ?account=… или поле тела JSON; пусто — «op».
+    None — незнакомое значение: маршрут отвечает отказом, а не показывает чужой аккаунт.
+
+    Форму (multipart) здесь не читаем НИКОГДА: загрузка вложения разбирает поток запроса сама
+    (wazzup/uploads.py), и request.form, тронутый гардом раньше, оставил бы ей пустой поток. Аккаунт
+    загрузки приходит адресом (?account=tez, ChatPilotComposer.jsx); без него — «op», как раньше."""
+    raw = request.args.get('account')
+    if raw is None and request.method in ('POST', 'PUT', 'PATCH', 'DELETE') and request.is_json:
+        body = request.get_json(silent=True)
+        if isinstance(body, dict):
+            raw = body.get('account')
+    return wazzup_accounts.normalize_account(raw)
+
+
+_TEZ_CHATS_DEPARTMENT_CACHE = {'ts': 0.0, 'id': None}
+
+
+def _tez_chats_department_id():
+    """id отдела Тез КЦ (по коду, с кэшем на 10 минут) — для «Чатов Тез»."""
+    now = time.time()
+    if (_TEZ_CHATS_DEPARTMENT_CACHE['id'] is not None
+            and now - _TEZ_CHATS_DEPARTMENT_CACHE['ts'] < 600):
+        return _TEZ_CHATS_DEPARTMENT_CACHE['id']
+    found = None
+    try:
+        for dept in (db.get_departments() or []):
+            if str(dept.get('code') or '').strip().lower() == wazzup_access.TEZ_DEPARTMENT_CODE:
+                found = int(dept['id'])
+                break
+    except Exception:
+        logging.exception("Чаты Тез: не удалось прочитать отдел Тез КЦ")
+    _TEZ_CHATS_DEPARTMENT_CACHE.update(ts=now, id=found)
+    return found
+
+
+def _tez_chats_viewer(requester_id):
+    """Кто видит «Чаты Тез» без QR и целиком (режим full аккаунта 'tez'): супер-админ и глобальные
+    админы, глава Тез КЦ и СВ Тез КЦ — тот же круг, что у «Чатов ChatApp» (chatapp/routes.py)."""
+    if requester_id is None:
+        return False
+    user = db.get_user(id=requester_id)
+    if not user:
+        return False
+    role = _normalize_user_role(user[3])
+    if _is_marketing_observer(requester_id, role):
+        return False
+    if _is_global_admin_requester(role, requester_id):
+        return True
+    if wazzup_access.TEZ_DEPARTMENT_CODE in _headed_department_codes(requester_id):
+        return True
+    department_id = _tez_chats_department_id()
+    if department_id is not None and _headed_department_id(requester_id) == department_id:
+        return True
+    return role == 'sv' and _department_code_of_user(requester_id) == wazzup_access.TEZ_DEPARTMENT_CODE
+
+
+def _tez_chat_access_state(requester_id):
+    """Режим аккаунта 'tez' («Чаты Тез», 18.12.2026) — см. _wazzup_chat_access."""
+    state = {'user_id': requester_id, 'mode': None, 'locked': False, 'can_process': False,
+             'channels': None, 'account': wazzup_access.TEZ_ACCOUNT}
+    if requester_id is None:
+        return state
+    if _tez_chats_viewer(requester_id):
+        user = db.get_user(id=requester_id)
+        state.update(mode=wazzup_access.MODE_FULL,
+                     can_process=bool(user and wazzup_access.processes_without_gate(
+                         _normalize_user_role(user[3]), user[11] if len(user) > 11 else None)))
+        return state
+    try:
+        with db._get_cursor() as cursor:
+            operator = wazzup_access.load_tez_operator_state(
+                cursor, requester_id, _current_session_id_from_access_token(), _tez_chats_department_id())
+    except Exception:
+        # Не узнали — считаем закрытым: раздел с перепиской не открывается «на всякий случай».
+        logging.exception("Чаты Тез: не удалось определить режим раздела для %s", requester_id)
+        operator = {'operator': False, 'unlocked': False}
+    if operator['operator']:
+        state.update(mode=wazzup_access.MODE_TEZ, locked=not operator['unlocked'],
+                     can_process=bool(operator['unlocked']))
+    return state
+
+
+def _wazzup_chat_access(account=None):
     """Режим раздела «Чаты ОП» для человека запроса: кто он в разделе и может
     ли писать клиентам. Одно правило на ленту, отправку, статусы смены и флаг
     профиля (wazzup/access.py; решения владельца 08.10.2026).
+
+    account — аккаунт, о котором спрашивают (по умолчанию — аккаунт запроса). У «Тез» правила
+    свои (_tez_chat_access_state): ОП его не видит, Тез КЦ не видит «Верификаторов».
 
         mode 'full'      прежняя аудитория раздела (_verifier_chats_guard):
                          переписка, показатели, привязка. Писать клиентам из неё
@@ -5417,17 +5522,32 @@ def _wazzup_chat_access():
 
     channels — каналы, открытые человеку; None — все каналы аккаунта.
 
-    Считается один раз на запрос: в одном запросе его спрашивают и гард ручки,
-    и отправка, и авторство сообщения."""
+    Считается один раз на запрос и аккаунт: в одном запросе его спрашивают и гард
+    ручки, и отправка, и авторство сообщения."""
+    if account is None:
+        try:
+            account = _wazzup_request_account() or 'op'
+        except RuntimeError:
+            account = 'op'
+    # Правило у аккаунтов Wazzup одно (от аккаунта оно не зависит, ручки сами сверяют, какой
+    # аккаунт открыт режиму) — и считается один раз; у «Тез» — своё.
+    family = wazzup_access.TEZ_ACCOUNT if account == wazzup_access.TEZ_ACCOUNT else 'op'
     try:
         cached = getattr(g, '_wazzup_chat_access', None)
     except RuntimeError:
         cached = None
-    if cached is not None:
-        return cached
+    if isinstance(cached, dict) and family in cached:
+        return cached[family]
+    if family == wazzup_access.TEZ_ACCOUNT:
+        state = _tez_chat_access_state(getattr(g, 'user_id', None))
+        try:
+            g._wazzup_chat_access = {**(cached if isinstance(cached, dict) else {}), family: state}
+        except RuntimeError:
+            pass
+        return state
     requester_id = getattr(g, 'user_id', None)
     state = {'user_id': requester_id, 'mode': None, 'locked': False, 'can_process': False,
-             'channels': None}
+             'channels': None, 'account': 'op'}
     if requester_id is not None:
         full_id, _full_error = _verifier_chats_guard()
         if full_id is not None:
@@ -5469,7 +5589,7 @@ def _wazzup_chat_access():
                              can_process=bool(window['unlocked']),
                              channels=wazzup_access.CRM_CHANNEL_IDS)
     try:
-        g._wazzup_chat_access = state
+        g._wazzup_chat_access = {**(cached if isinstance(cached, dict) else {}), family: state}
     except RuntimeError:
         pass
     return state
@@ -5482,19 +5602,34 @@ def _wazzup_chat_reader_guard():
     Верификатору — только аккаунт «op»: «Поток» ведут другие люди, и в его
     режиме раздела этого аккаунта нет вовсе. Показатели, привязка авторов и
     список аккаунтов остаются под _verifier_chats_guard и ему закрыты."""
-    state = _wazzup_chat_access()
+    # Незнакомый аккаунт — правило аккаунтов Wazzup: полной аудитории ручка ответит 400 сама,
+    # режиму за QR — отказ (как было до «Чатов Тез»).
+    account = _wazzup_request_account()
+    state = _wazzup_chat_access(account or 'op')
     if state['mode'] == wazzup_access.MODE_FULL:
         return state['user_id'], None
-    # Группа «Поток» и окно CRM — тот же замок и только «op»; свои каналы ручки
-    # берут из _wazzup_channel_scope.
+    # Группа «Поток» и окно CRM — тот же замок и только «op»; оператор Тез — только 'tez';
+    # свои каналы ручки берут из _wazzup_channel_scope.
     if state['mode'] in wazzup_access.GATED_MODES:
         if state['locked']:
             return None, (jsonify({"error": "Доступ к чатам не подтверждён",
                                    "code": "CHAT_ACCESS_LOCKED"}), 403)
-        if _wazzup_account_arg() != 'op':
+        if account != wazzup_access.MODE_ACCOUNTS.get(state['mode']):
             return None, (jsonify({"error": "forbidden"}), 403)
         return state['user_id'], None
     return None, (jsonify({"error": "forbidden"}), 403)
+
+
+def _wazzup_full_guard(account=None):
+    """Показатели, привязка авторов и прочее «для руководства» аккаунта: у «Верификаторов» — прежняя
+    аудитория раздела (_verifier_chats_guard), у «Тез» — те, кто видит «Чаты Тез» целиком."""
+    account = account or _wazzup_request_account()
+    if account == wazzup_access.TEZ_ACCOUNT:
+        requester_id = getattr(g, 'user_id', None)
+        if requester_id is not None and _tez_chats_viewer(requester_id):
+            return requester_id, None
+        return None, (jsonify({"error": "forbidden"}), 403)
+    return _verifier_chats_guard()
 
 
 def _wazzup_channel_scope():
@@ -9195,6 +9330,10 @@ _WAZZUP_CHANNELS_CACHE_TTL = 600  # имена каналов меняются �
 def _wazzup_channels_from_api(account='op'):
     """Список каналов аккаунта из Wazzup API (имя, номер, состояние) с кэшем.
     При ошибке отдаёт последний удачный ответ — список чатов живёт и без имён."""
+    if wazzup_accounts.is_chatapp(account):
+        # «Чаты Тез»: каналы — линии ChatApp (имя, номер); WABA → transport 'wapi', как у Wazzup.
+        from tez_chats import sync as tez_chats_sync
+        return tez_chats_sync.channel_list(db)
     now = time.time()
     cache = _WAZZUP_CHANNELS_CACHE.setdefault(account, {'ts': 0.0, 'items': None})
     cached = cache['items']
@@ -9437,7 +9576,10 @@ app.register_blueprint(build_pilot_blueprint(
     preflight=_build_cors_preflight_response,
     listen_connect=lambda: psycopg2.connect(**_build_postgres_connection_params()),
     gcs={'client': get_gcs_client, 'bucket_name': lambda: (
-        os.getenv('GOOGLE_CLOUD_STORAGE_BUCKET_TASKS') or os.getenv('GOOGLE_CLOUD_STORAGE_BUCKET') or '').strip()},
+        os.getenv('GOOGLE_CLOUD_STORAGE_BUCKET_TASKS') or os.getenv('GOOGLE_CLOUD_STORAGE_BUCKET') or '').strip(),
+         # Файл, который качает поставщик при отправке, — частями, без зависаний Google на проде.
+         'reader': lambda bucket, path: __import__('common.gcs_reader', fromlist=['open_range']).open_range(
+             f'{bucket}/{path}')},
     access=_wazzup_chat_access,
     stream_limit=_env_int('WAZZUP_PILOT_STREAM_LIMIT', 24, minimum=4, maximum=WAITRESS_THREADS),
 ))
@@ -9459,6 +9601,41 @@ app.register_blueprint(wazzup_voice.build_voice_blueprint(
     channel_scope=_wazzup_channel_scope))
 if ROLE_RUNS_BACKGROUND:
     wazzup_voice.start_worker(db)
+
+# «Чаты Тез» (владелец, 18.12.2026): переписка ChatApp отдела Тез КЦ в архиве чатов (account='tez').
+# Вебхук ChatApp — /api/chatapp/webhook/<секрет> (подключает супер-админ, POST /api/tez_chats/webhook),
+# рядом сторож: раз в 20 секунд дочитывает то, чего вебхук не принёс, и грузит историю за 45 дней
+# (tez_chats/sync.py; аренда строки — из трёх фоновых процессов ChatApp спрашивает один).
+
+
+def _tez_chats_viewer_guard():
+    requester_id = getattr(g, 'user_id', None)
+    if requester_id is not None and _tez_chats_viewer(requester_id):
+        return requester_id, None
+    return None, (jsonify({"error": "forbidden"}), 403)
+
+
+def _tez_chats_super_admin_guard():
+    requester_id = getattr(g, 'user_id', None)
+    user = db.get_user(id=requester_id) if requester_id is not None else None
+    if user and _normalize_user_role(user[3]) == 'super_admin':
+        return requester_id, None
+    return None, (jsonify({"error": "Подключить вебхук ChatApp может только супер-администратор"}), 403)
+
+
+try:
+    from tez_chats import routes as tez_chats_routes  # noqa: E402
+    from tez_chats import sync as tez_chats_sync  # noqa: E402
+    from wazzup.uploads import link_origin as _wazzup_link_origin  # noqa: E402
+
+    app.register_blueprint(tez_chats_routes.build_tez_chats_blueprint(
+        db=db, require_api_key=require_api_key, preflight=_build_cors_preflight_response,
+        viewer_guard=_tez_chats_viewer_guard, super_admin_guard=_tez_chats_super_admin_guard,
+        public_origin=_wazzup_link_origin, wake_voice=wazzup_voice.wake))
+    if ROLE_RUNS_BACKGROUND and tez_chats_sync.start_worker(db):
+        logging.info("Чаты Тез: сторож ChatApp запущен — раз в %s с", tez_chats_sync.poll_seconds())
+except Exception:
+    logging.exception("Чаты Тез: приёмник ChatApp и сторож НЕ подключены")
 
 # Кастомизация «Чатов ОП»: свои обои на фоне переписки (wazzup/appearance.py).
 # Свои — каждому, кому раздел открыт; у кого какие стоят — видят админы.
@@ -9737,13 +9914,14 @@ def _wazzup_group_label(direction_id, direction_name):
     return direction_name or WAZZUP_UNLINKED_GROUP_LABEL
 
 
-def _wazzup_direction_groups(directions):
+def _wazzup_direction_groups(directions, named_groups=True):
     """Итоги по направлениям → группы для экрана, в порядке показа.
 
     Названные группы возвращаются ВСЕГДА, даже с нулями: пустой «Поток» — это
     ответ («за период никто из направления не писал» или «авторы ещё не
-    привязаны»), а исчезнувший столбец выглядел бы как поломка раздела."""
-    named = [meta['direction_id'] for meta in db.WAZZUP_ANALYTICS_DIRECTIONS]
+    привязаны»), а исчезнувший столбец выглядел бы как поломка раздела.
+    named_groups=False — у «Тез» нет «Верификаторов» и «Потока»: только направления с ответами."""
+    named = [meta['direction_id'] for meta in db.WAZZUP_ANALYTICS_DIRECTIONS] if named_groups else []
     by_direction = {row['direction_id']: row for row in directions}
     empty = {'managers': 0, 'chats': 0, 'messages': 0, 'answered_chats': 0,
              'avg_response_secs': None, 'median_response_secs': None,
@@ -9779,14 +9957,19 @@ def _wazzup_direction_groups(directions):
 def api_wazzup_authors():
     if request.method == 'OPTIONS':
         return _build_cors_preflight_response()
-    _, err = _verifier_chats_guard()
-    if err:
-        return err
     account = _wazzup_account_arg()
     if account is None:
         return jsonify({"error": "unknown account"}), 400
+    _, err = _wazzup_full_guard(account)
+    if err:
+        return err
     try:
-        operators = db.list_wazzup_operator_candidates()
+        # Кандидаты привязки — операторы отдела аккаунта: у «Тез» — Тез КЦ, у остальных — отдел продаж.
+        if account == wazzup_access.TEZ_ACCOUNT:
+            tez_department = _tez_chats_department_id()
+            operators = db.list_wazzup_operator_candidates(department_id=tez_department) if tez_department else []
+        else:
+            operators = db.list_wazzup_operator_candidates()
         items = []
         for a in db.list_wazzup_authors(account):
             suggested = None
@@ -9817,13 +10000,13 @@ def api_wazzup_authors():
 def api_wazzup_authors_map():
     if request.method == 'OPTIONS':
         return _build_cors_preflight_response()
-    requester_id, err = _verifier_chats_guard()
-    if err:
-        return err
     data = request.get_json(silent=True) or {}
     account = wazzup_accounts.normalize_account(data.get('account'))
     if account is None:
         return jsonify({"error": "unknown account"}), 400
+    requester_id, err = _wazzup_full_guard(account)
+    if err:
+        return err
     author_id = str(data.get('authorId') or '').strip()
     if not author_id:
         return jsonify({"error": "authorId is required"}), 400
@@ -9863,12 +10046,12 @@ def api_wazzup_analytics():
     Делятся по направлениям отдела продаж — см. _wazzup_direction_groups."""
     if request.method == 'OPTIONS':
         return _build_cors_preflight_response()
-    _, err = _verifier_chats_guard()
-    if err:
-        return err
     account = _wazzup_account_arg()
     if account is None:
         return jsonify({"error": "unknown account"}), 400
+    _, err = _wazzup_full_guard(account)
+    if err:
+        return err
     try:
         date_from = _wazzup_analytics_date(request.args.get('from'))
         date_to = _wazzup_analytics_date(request.args.get('to'))
@@ -9898,7 +10081,8 @@ def api_wazzup_analytics():
                                     'avgResponseSecs': s['avg_response_secs'],
                                     'medianResponseSecs': s['median_response_secs'],
                                     'managers': s['managers']},
-                        "groups": _wazzup_direction_groups(result['directions']),
+                        "groups": _wazzup_direction_groups(
+                            result['directions'], named_groups=account != wazzup_access.TEZ_ACCOUNT),
                         "account": account,
                         "from": date_from, "to": date_to}), 200
     except Exception as error:
@@ -11030,6 +11214,14 @@ def sync_chatapp_data(days=None, date_from=None, date_to=None, rebuild_episodes=
                                            chat['messenger_type'], chat['chat_id'])
                 for m in raw]
         rows = [r for r in rows if r['message_id']]
+        # Ответ оператора из «Чатов Тез» ChatApp записал от нашего приложения — это работа оператора
+        # (метрика «чаты» ОП Тез, атрибуция эпизода, ИИ-оценка), не робот (tez_chats/attribution.py).
+        try:
+            from tez_chats import attribution as tez_chats_attribution
+            with db._get_cursor() as cursor:
+                tez_chats_attribution.attribute_icore_sends(cursor, rows, cfg.get('app_id'))
+        except Exception:
+            logging.exception("chatapp sync: ответы из «Чатов Тез» не сопоставлены с операторами")
         stored_messages += db.store_chatapp_messages(rows)
         touched_chats += 1
         # Маркер «докуда вытянуто» — бухгалтерия ночного прогона. Ручная

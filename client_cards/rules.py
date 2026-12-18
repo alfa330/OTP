@@ -259,7 +259,18 @@ def is_kz_mobile(key):
 DIRECTION_IN = 'in'
 DIRECTION_OUT = 'out'
 DIRECTIONS = (DIRECTION_IN, DIRECTION_OUT)
-DIRECTION_LABELS = {DIRECTION_IN: 'Входящий', DIRECTION_OUT: 'Исходящий'}
+# Обращение по переписке «Чатов Тез» (владелец, 18.12.2026: «так же как у линии нужно что бы по номеру
+# подтягивалась карточка с возможностью создавать запросы»): карточку заводит открытый оператором чат,
+# не звонок. Ключ — 'chat:<аккаунт>:<канал>:<чат>:<момент>' в call_key; звонковых отметок у неё нет.
+# Это не третье направление фильтров: клиент написал сам — обращение входящее (причины входящих, запрос
+# с направлением 'in', фильтр «Входящие» — см. inbound_directions), а DIRECTIONS остаются значениями
+# фильтра «Входящие / Исходящие».
+DIRECTION_CHAT = 'chat'
+# Направления звонка: только их принимает телефон (/phone/calls) — карточку чата заводит чат.
+CALL_DIRECTIONS = DIRECTIONS
+DIRECTION_LABELS = {DIRECTION_IN: 'Входящий', DIRECTION_OUT: 'Исходящий', DIRECTION_CHAT: 'Чат'}
+CHAT_KEY_PREFIX = 'chat:'
+CHAT_KEY_LIMIT = 120
 # Направление звонка (владелец, 18.12.2026: «такой же вид запросов только для исход направления и отдельный
 # отчёт по ним», затем «без какого либо переключения, а просто пометка что это исход, так же фильтры нужные»).
 # У исходящих звонков своё дерево причин; пока оно пустое, карточка исходящего звонка берёт причины входящих.
@@ -274,6 +285,18 @@ def normalize_direction(value):
     return text if text in DIRECTIONS else None
 
 
+def inbound_directions(direction):
+    """Какие виды карточек отбирает фильтр направления: «Входящие» — входящие звонки и обращения из чатов
+    (клиент обратился сам), «Исходящие» — исходящие звонки."""
+    return (DIRECTION_IN, DIRECTION_CHAT) if direction == DIRECTION_IN else (direction,)
+
+
+def request_direction(card_direction):
+    """Направление запроса по виду его карточки: исходящий звонок — 'out', остальное (входящий звонок,
+    переписка) — 'in'."""
+    return DIRECTION_OUT if card_direction == DIRECTION_OUT else DIRECTION_IN
+
+
 # Хранятся три состояния; остальное считается из отметок времени (card_state).
 STATUS_OPEN = 'open'    # звонок идёт или карточка ждёт заполнения
 STATUS_DONE = 'done'    # заполнена
@@ -286,9 +309,11 @@ STATE_WRAPUP = 'wrapup'     # постобработка: время на зап
 STATE_OVERDUE = 'overdue'   # не заполнена за время постобработки
 STATE_DONE = 'done'
 STATE_VOID = 'void'
+STATE_CHAT = 'chat'         # обращение по переписке ещё не сохранено
 STATE_LABELS = {
     STATE_RINGING: 'Звонок', STATE_TALKING: 'Разговор', STATE_WRAPUP: 'Постобработка',
     STATE_OVERDUE: 'Не заполнена', STATE_DONE: 'Заполнена', STATE_VOID: 'Не состоялся',
+    STATE_CHAT: 'Переписка',
 }
 
 # Телефон мог не донести конец звонка (упал, пропала сеть). Звонок дольше этого
@@ -314,6 +339,9 @@ def card_state(card, now):
         return STATE_VOID
     if status == STATUS_DONE:
         return STATE_DONE
+    if card.get('direction') == DIRECTION_CHAT:
+        # У переписки нет гудков, разговора и постобработки: она идёт, пока оператор не сохранит.
+        return STATE_CHAT
     if not card.get('ended_at'):
         started = card.get('created_at')
         if started and now - started > timedelta(hours=CALL_MAX_HOURS):
@@ -329,6 +357,12 @@ def is_untouched(card):
     привязанный подставляется сам) — до того, как стало ясно, состоится ли разговор.
     """
     return not (card.get('topics') or str(card.get('comment') or '').strip())
+
+
+def chat_key_prefix(chat_key):
+    """Начало call_key всех карточек одного чата: 'chat:<ключ чата>:'. None — ключа нет."""
+    key = clean_text(chat_key, CHAT_KEY_LIMIT)
+    return f'{CHAT_KEY_PREFIX}{key}:' if key else None
 
 
 def void_on_end(card):
@@ -381,6 +415,9 @@ def record_problem(card, now):
     Запись появляется после конца разговора: пока звонок идёт, её ещё нет, а у звонка
     без ответа не бывает вовсе.
     """
+    if card.get('direction') == DIRECTION_CHAT:
+        # Обращение по переписке: звонка у АТС нет, а поиск по номеру и времени нашёл бы чужой.
+        return 'Обращение по переписке — записи разговора нет'
     if card.get('status') == STATUS_VOID or not card.get('answered_at'):
         return 'Разговора не было — записи нет'
     if call_end(card, now) is None:
@@ -533,6 +570,8 @@ def registry_row(request, account=None, labels=None, admin_url=None):
         'time': created.time().replace(second=0, microsecond=0) if created else None,
         'direction': request.get('direction') or DIRECTION_IN,
         'source': request.get('source') or SOURCE_CARD,
+        # Вид карточки запроса: из переписки «Чатов Тез» — источник «WhatsApp» (source_label).
+        'card_direction': request.get('card_direction'),
     }
 
 
@@ -1175,7 +1214,19 @@ SOURCE_LABELS = {SOURCE_CARD: 'Звонок', SOURCE_TEZ_CHAT: 'Чат Тез'}
 VIA_PARTNER = 'partner'
 
 
-def source_label(source):
+# Запрос из карточки переписки «Чатов Тез» (WhatsApp Тез КЦ через ChatApp, 18.12.2026). В базе и в API
+# партнёра его источник — 'card' (договор с разработчиком Тез знает только card и tez_chat), а подпись и
+# фильтр списка различают его по виду карточки (DIRECTION_CHAT): это не звонок и не их «Чат Тез».
+SOURCE_WHATSAPP = 'whatsapp'
+SOURCE_WHATSAPP_LABEL = 'WhatsApp'
+# Что принимает фильтр «Источник» списка запросов.
+SOURCE_FILTERS = SOURCES + (SOURCE_WHATSAPP,)
+
+
+def source_label(source, card_direction=None):
+    """Подпись источника; card_direction — вид карточки, из которой создан запрос (если известен)."""
+    if (source or SOURCE_CARD) == SOURCE_CARD and card_direction == DIRECTION_CHAT:
+        return SOURCE_WHATSAPP_LABEL
     return SOURCE_LABELS.get(source or SOURCE_CARD, SOURCE_LABELS[SOURCE_CARD])
 
 

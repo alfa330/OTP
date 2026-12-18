@@ -11,6 +11,7 @@ import binascii
 import collections
 import io
 import os
+import re
 import threading
 import time
 from urllib.parse import urljoin, urlsplit
@@ -18,6 +19,8 @@ from urllib.parse import urljoin, urlsplit
 import requests
 from flask import Response, jsonify, request
 from PIL import Image, UnidentifiedImageError
+
+from .accounts import PROCESSING_ACCOUNTS
 
 MAX_FILE = 20 * 1024 * 1024
 MAX_IMAGE = 4 * 1024 * 1024
@@ -96,10 +99,16 @@ class AttachmentError(Exception):
         self.message, self.status = message, status
 
 
+# Хранилище вложений ChatApp («Чаты Тез», 18.12.2026): cdn-<регион>.chatapp.online, без query.
+_CHATAPP_MEDIA_HOST = re.compile(r'^cdn(?:-[a-z0-9]+)*\.chatapp\.online$')
+
+
 def _allowed_url(url):
     try:
         parsed = urlsplit(url)
-        return (parsed.scheme == 'https' and parsed.hostname == 'store.wazzup24.com'
+        host = parsed.hostname or ''
+        return (parsed.scheme == 'https'
+                and (host == 'store.wazzup24.com' or bool(_CHATAPP_MEDIA_HOST.match(host)))
                 and parsed.port in (None, 443) and not parsed.username and not parsed.password)
     except (ValueError, TypeError):
         return False
@@ -229,8 +238,9 @@ def register_attachment_routes(bp, actor, require_api_key, preflight, db, exclud
     ocr_cache = _ocr_cache if ocr_cache is None else ocr_cache
 
     def stored_attachment(data):
-        if not isinstance(data, dict) or data.get('account') != 'op':
+        if not isinstance(data, dict) or data.get('account') not in PROCESSING_ACCOUNTS:
             raise AttachmentError('Недоступный аккаунт', 403)
+        account = data['account']
         cid, chat, mid = (data.get(key) for key in ('channelId', 'chatId', 'messageId'))
         if not all(isinstance(v, str) and 0 < len(v) <= 200 for v in (cid, chat, mid)):
             raise AttachmentError('Некорректное вложение')
@@ -238,8 +248,8 @@ def register_attachment_routes(bp, actor, require_api_key, preflight, db, exclud
             raise AttachmentError('Этот канал обрабатывается отдельно', 403)
         with db._get_cursor() as cursor:
             cursor.execute("""SELECT content_uri FROM wazzup_messages
-                WHERE account='op' AND channel_id=%s AND chat_id=%s AND message_id=%s
-                  AND NOT is_deleted AND type IN ('document','image')""", (cid, chat, mid))
+                WHERE account=%s AND channel_id=%s AND chat_id=%s AND message_id=%s
+                  AND NOT is_deleted AND type IN ('document','image')""", (account, cid, chat, mid))
             row = cursor.fetchone()
         if not row or not row[0]:
             raise AttachmentError('Вложение не найдено в этом чате', 404)

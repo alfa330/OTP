@@ -225,6 +225,20 @@ def build_pilot_blueprint(*, db, require_api_key, guard, channels, preflight,
 
     exclusions = ScopedExclusions()
 
+    def excluded_for(account):
+        # Global and the Syntony numbers are channels of the Wazzup «op» account only.
+        return EXCLUDED_CHANNELS if account == 'op' else frozenset()
+
+    def send_configured(account):
+        if accounts.is_chatapp(account):
+            from tez_chats import sync as tez_sync
+            return tez_sync.is_configured()
+        return bool(accounts.api_key(account))
+
+    def valid_channel(account, cid):
+        """A channel id of the account's own form: a Wazzup UUID, or a ChatApp line 'ca-<id>-<type>'."""
+        return isinstance(cid, str) and accounts.clean_channel_id(account, cid) == cid
+
     def latest_shift_status(user_id):
         if shift_status is not None:
             return shift_status(user_id)
@@ -304,14 +318,16 @@ def build_pilot_blueprint(*, db, require_api_key, guard, channels, preflight,
         user_id, error = guard()
         if error:
             return error
-        enabled = (request.args.get('account', 'op') == 'op'
+        account = request.args.get('account', 'op')
+        enabled = (account in accounts.PROCESSING_ACCOUNTS
                    and may_process(db.get_user(id=user_id)))
+        excluded = excluded_for(account)
         # Where the «+» may start a chat (wazzup/new_chat.py); the channel list is cached.
-        new_chat_ids = (new_chat.new_chat_channel_ids(channels('op'), EXCLUDED_CHANNELS,
+        new_chat_ids = (new_chat.new_chat_channel_ids(channels(account), excluded,
                                                       allowed=channel_scope())
                         if enabled else [])
-        return jsonify(enabled=enabled, canSend=enabled and bool(accounts.api_key('op')),
-                       excludedChannelIds=sorted(EXCLUDED_CHANNELS), maxTextLength=MAX_TEXT,
+        return jsonify(enabled=enabled, canSend=enabled and send_configured(account),
+                       excludedChannelIds=sorted(excluded), maxTextLength=MAX_TEXT,
                        newChatChannelIds=new_chat_ids)
 
     @bp.route('/stream', methods=['GET', 'OPTIONS'])
@@ -322,8 +338,9 @@ def build_pilot_blueprint(*, db, require_api_key, guard, channels, preflight,
         _, error = actor()
         if error:
             return error
-        if request.args.get('account', 'op') != 'op':
-            return jsonify(error='Обработка чатов работает только в аккаунте Верификаторов'), 403
+        stream_account = request.args.get('account', 'op')
+        if stream_account not in accounts.PROCESSING_ACCOUNTS:
+            return jsonify(error='Обработка чатов недоступна в этом аккаунте'), 403
         if listen_connect is None:
             return jsonify(error='Живые обновления недоступны'), 503
         if not broker.acquire(stream_limit):
@@ -354,6 +371,15 @@ def build_pilot_blueprint(*, db, require_api_key, guard, channels, preflight,
             # Re-authenticate on reconnect; revoked access cannot hold a stream forever.
             while time.monotonic() - started < 120:
                 events, cursor = broker.wait(cursor)
+                if events:
+                    # One broker carries every processing account: a tab sees its own account only
+                    # (channel ids of «op» and «tez» never collide, but presence and unread events
+                    # are keyed by account too).
+                    events = [e for e in events if e.get('unavailable') or e.get('reload')
+                              or (e.get('account') or 'op') == stream_account]
+                    if not events:
+                        yield f'id: {cursor}\nevent: cursor\ndata: {{}}\n\n'
+                        continue
                 if scope is not None and events:
                     events = [e for e in events if e.get('unavailable') or e.get('reload')
                               or e.get('channelId') in scope]
@@ -406,8 +432,9 @@ def build_pilot_blueprint(*, db, require_api_key, guard, channels, preflight,
         if error:
             return error
         body = request.get_json(silent=True)
-        if not isinstance(body, dict) or body.get('account') != 'op':
+        if not isinstance(body, dict) or body.get('account') not in accounts.PROCESSING_ACCOUNTS:
             return jsonify(error='Некорректный аккаунт'), 400
+        account = body['account']
         cid, chat = body.get('channelId'), body.get('chatId')
         ids = body.get('messageIds', [])
         if (not isinstance(cid, str) or not isinstance(chat, str) or not cid or not chat
@@ -420,15 +447,15 @@ def build_pilot_blueprint(*, db, require_api_key, guard, channels, preflight,
         # Refresh the whole displayed range (incl. changes, deletions and gaps
         # accumulated offline). A bounded response resets an oversized window.
         with db._get_cursor() as cur:
-            cur.execute("SELECT MIN(dt) FROM wazzup_messages WHERE account='op' "
-                        "AND channel_id=%s AND chat_id=%s AND message_id=ANY(%s)", (cid, chat, ids))
+            cur.execute("SELECT MIN(dt) FROM wazzup_messages WHERE account=%s "
+                        "AND channel_id=%s AND chat_id=%s AND message_id=ANY(%s)", (account, cid, chat, ids))
             since = cur.fetchone()[0]
-            cur.execute(MESSAGE_SELECT + " WHERE m.account='op' AND m.channel_id=%s AND m.chat_id=%s "
+            cur.execute(MESSAGE_SELECT + " WHERE m.account=%s AND m.channel_id=%s AND m.chat_id=%s "
                         + ("AND m.dt >= %s " if since else '')
                         + "ORDER BY m.dt DESC,m.message_id DESC LIMIT %s",
-                        [cid, chat] + ([since] if since else []) + [2001 if since else 51])
+                        [account, cid, chat] + ([since] if since else []) + [2001 if since else 51])
             rows = cur.fetchall()
-            last_inbound = last_inbound_at(cur, 'op', cid, chat)
+            last_inbound = last_inbound_at(cur, account, cid, chat)
         cap = 2000 if since else 50
         reset = len(rows) > cap
         return jsonify(items=[message_item(r) for r in reversed(rows[:cap])],
@@ -437,7 +464,7 @@ def build_pilot_blueprint(*, db, require_api_key, guard, channels, preflight,
 
     def replay(row, body, user):
         # account, channel, chat, text, user, state, message_id, error_code, error_message
-        if tuple(row[:5]) != ('op', body['channelId'], body['chatId'], body['text'], user[0]):
+        if tuple(row[:5]) != (body['account'], body['channelId'], body['chatId'], body['text'], user[0]):
             return jsonify(error='Этот идентификатор уже использован для другого сообщения',
                            code='REQUEST_CONFLICT', retryable=False), 409
         if (row[9] if len(row) > 9 else None) != body.get('replyToMessageId'):
@@ -468,8 +495,11 @@ def build_pilot_blueprint(*, db, require_api_key, guard, channels, preflight,
         body = request.get_json(silent=True)
         if not isinstance(body, dict):
             return jsonify(error='Некорректный запрос'), 400
-        if body.get('account') != 'op':
-            return jsonify(error='Обработка чатов работает только в аккаунте Верификаторов'), 403
+        account = body.get('account')
+        if account not in accounts.PROCESSING_ACCOUNTS:
+            return jsonify(error='Обработка чатов недоступна в этом аккаунте'), 403
+        chatapp = accounts.is_chatapp(account)
+        excluded = excluded_for(account)
         cid, chat = body.get('channelId'), body.get('chatId')
         attachment_id = body.get('attachmentId')
         text = body.get('text', '' if attachment_id is not None else None)
@@ -491,19 +521,19 @@ def build_pilot_blueprint(*, db, require_api_key, guard, channels, preflight,
                 or not chat.strip() or len(chat) > 100):
             return jsonify(error='Введите сообщение длиной до 4096 символов'), 400
         try:
-            uuid.UUID(cid)
             request_id = str(uuid.UUID(str(body.get('clientMessageId', ''))))
         except (ValueError, TypeError, AttributeError):
             return jsonify(error='Некорректный идентификатор сообщения или канала'), 400
+        if not valid_channel(account, cid):
+            return jsonify(error='Некорректный идентификатор сообщения или канала'), 400
         body['clientMessageId'] = request_id
-        if cid in EXCLUDED_CHANNELS:
+        if cid in excluded:
             return jsonify(error='Этот канал обрабатывается отдельно и исключён из отправки'), 403
         scope = channel_scope()
         if scope is not None and cid not in scope:
             return jsonify(error='Этот канал вам не открыт', code='CHANNEL_NOT_ALLOWED',
                            state='failed', retryable=False), 403
-        key = accounts.api_key('op')
-        if not key:
+        if not send_configured(account):
             # Nothing was attempted: a definite failure, not a lost answer to re-check.
             return jsonify(error='Ключ отправки не настроен', code='SEND_KEY_MISSING', state='failed',
                            retryable=False), 503
@@ -519,22 +549,34 @@ def build_pilot_blueprint(*, db, require_api_key, guard, channels, preflight,
         if refusal:
             return jsonify(error=refusal, code='SHIFT_NOT_ACTIVE', state='failed', retryable=False,
                            clientMessageId=request_id), 403
-        channel = next((c for c in channels('op') if c.get('channelId') == cid), None)
+        channel = next((c for c in channels(account) if c.get('channelId') == cid), None)
         if not channel or channel.get('state') != 'active' or channel.get('transport') not in ('whatsapp', 'wapi'):
             return jsonify(error='Отправка доступна только в активных WhatsApp-каналах'), 400
-        template_error = (validate_template_message('op', cid, text, excluded_channels=EXCLUDED_CHANNELS)
-                          if not attachment_id else None)
+        tez_client = None
+        if chatapp:
+            from tez_chats import send as tez_send
+            from tez_chats import sync as tez_sync
+            tez_client = tez_sync.source(db).client
+            template_error = tez_send.validate_template(tez_client, cid, text) if not attachment_id else None
+        else:
+            template_error = (validate_template_message(account, cid, text, excluded_channels=excluded)
+                              if not attachment_id else None)
         if template_error:
             return jsonify(error=template_error), 400
-        display_text = render_template_preview('op', cid, text) if not attachment_id else ''
+        if attachment_id:
+            display_text = ''
+        elif chatapp:
+            display_text = tez_send.template_preview(tez_client, cid, text)
+        else:
+            display_text = render_template_preview(account, cid, text)
         starting = False
         with db._get_cursor() as cur:
-            cur.execute("SELECT chat_type FROM wazzup_chats WHERE account='op' AND channel_id=%s AND chat_id=%s",
-                        (cid, chat))
+            cur.execute("SELECT chat_type FROM wazzup_chats WHERE account=%s AND channel_id=%s AND chat_id=%s",
+                        (account, cid, chat))
             known = cur.fetchone()
             if not known and body.get('newChat') is True:
                 # The «+»: the first message is what creates the chat (wazzup/new_chat.py).
-                if not new_chat.may_start_chat(channel, EXCLUDED_CHANNELS):
+                if not new_chat.may_start_chat(channel, excluded):
                     return jsonify(error='В этом канале нельзя начинать переписку первыми',
                                    code='NEW_CHAT_CHANNEL'), 403
                 if new_chat.normalize_phone(chat) != chat:
@@ -547,14 +589,14 @@ def build_pilot_blueprint(*, db, require_api_key, guard, channels, preflight,
             elif not known or known[0] != 'whatsapp':
                 return jsonify(error='Выберите существующий личный чат WhatsApp'), 400
             if reply_to:
-                cur.execute("SELECT 1 FROM wazzup_messages WHERE account='op' AND channel_id=%s AND chat_id=%s "
-                            "AND message_id=%s AND NOT is_deleted", (cid, chat, reply_to))
+                cur.execute("SELECT 1 FROM wazzup_messages WHERE account=%s AND channel_id=%s AND chat_id=%s "
+                            "AND message_id=%s AND NOT is_deleted", (account, cid, chat, reply_to))
                 if not cur.fetchone():
                     return jsonify(error='Сообщение для ответа не найдено в этом чате'), 400
         attachment = content_uri = None
         if attachment_id:
             try:
-                attachment = resolve_upload(db, user[0], cid, chat, attachment_id)
+                attachment = resolve_upload(db, user[0], cid, chat, attachment_id, account=account)
                 require_storage(gcs)
             except UploadError as error:
                 # No outbox attempt or vendor POST exists at this point.
@@ -563,33 +605,85 @@ def build_pilot_blueprint(*, db, require_api_key, guard, channels, preflight,
         with db._get_cursor() as cur:
             cur.execute("""INSERT INTO wazzup_pilot_outbox
                 (request_id,account,channel_id,chat_id,chat_type,text,user_id,author_name,reply_to_message_id,attachment_id,author_id)
-                VALUES (%s,'op',%s,%s,'whatsapp',%s,%s,%s,%s,%s,%s)
+                VALUES (%s,%s,%s,%s,'whatsapp',%s,%s,%s,%s,%s,%s)
                 ON CONFLICT(request_id) DO NOTHING RETURNING request_id""",
-                (request_id, cid, chat, text, user[0], user[2], reply_to, attachment_id, author_id))
+                (request_id, account, cid, chat, text, user[0], user[2], reply_to, attachment_id, author_id))
             claimed = cur.fetchone()
             if not claimed:
                 cur.execute("SELECT account,channel_id,chat_id,text,user_id,state,message_id,error_code,error_message,reply_to_message_id,attachment_id "
                             "FROM wazzup_pilot_outbox WHERE request_id=%s", (request_id,))
                 return replay(cur.fetchone(), body, user)
             if attachment:
-                # Wazzup downloads the file from this link while answering the POST.
-                content_uri = issue_link(cur, attachment, link_origin() + bp.url_prefix)
+                # The vendor downloads the file from this link while answering the POST.
+                content_uri = issue_link(cur, attachment, link_origin() + bp.url_prefix, account=account)
             if author_id:
-                # The vendor echoes API sends as "Admin" with no author id, so the
-                # reports credit nobody. Our own author key is bound to the sender
-                # once; a supervisor's later manual choice in the mapping wins.
+                # The vendor echoes API sends as "Admin" (Wazzup) or as the cabinet owner (ChatApp)
+                # with no author id, so the reports credit nobody. Our own author key is bound to the
+                # sender once; a supervisor's later manual choice in the mapping wins.
                 cur.execute("""INSERT INTO wazzup_operator_map
                     (author_id,author_name,user_id,is_bot,updated_by,updated_at,account)
-                    VALUES (%s,%s,%s,FALSE,%s,now(),'op') ON CONFLICT(author_id) DO NOTHING""",
-                    (author_id, user[2], user[0], user[0]))
+                    VALUES (%s,%s,%s,FALSE,%s,now(),%s) ON CONFLICT(author_id) DO NOTHING""",
+                    (author_id, user[2], user[0], user[0], account))
         # Transaction committed before network I/O. Never retry an ambiguous POST.
         _server_timing('wz-checks', stage)
         stage = time.perf_counter()
         started = time.monotonic()
+        if chatapp:
+            state, code, explanation, message_id, detail = send_chatapp(
+                tez_client, cid, chat, text, request_id, reply_to, attachment, content_uri)
+        else:
+            state, code, explanation, message_id, detail = send_wazzup(
+                account, cid, chat, text, request_id, reply_to, attachment, content_uri)
+        if state == 'unknown':
+            explanation = 'Подтверждение не получено. Сообщение могло уйти: проверьте чат перед новой отправкой.'
+        _server_timing('wz-post', stage)
+        stage = time.perf_counter()
+        with db._get_cursor() as cur:
+            cur.execute("""UPDATE wazzup_pilot_outbox SET state=%s,message_id=%s,
+                error_code=%s,error_message=%s,updated_at=now() WHERE request_id=%s""",
+                (state, message_id, code, explanation, request_id))
+        logging.info('%s pilot send state=%s duration_ms=%d request_id=%s code=%s detail=%s',
+                     'ChatApp' if chatapp else 'Wazzup', state,
+                     round((time.monotonic() - started) * 1000), request_id, code, detail or '-')
+        if state != 'sent':
+            return jsonify(error=explanation, code=code, state=state, retryable=False,
+                           clientMessageId=request_id), 422 if state == 'failed' else 409
+        # Echo may have arrived already. Never overwrite its confirmed status/date.
+        try:
+            with db._get_cursor() as cur:
+                cur.execute("SELECT 1 FROM wazzup_messages WHERE message_id=%s AND account=%s",
+                            (message_id, account))
+                exists = cur.fetchone()
+            if not exists:
+                db.store_wazzup_messages([{'messageId': message_id, 'channelId': cid,
+                    'chatId': chat, 'chatType': 'whatsapp', 'dateTime': datetime.now(timezone.utc).isoformat(),
+                    'isEcho': True, 'type': attachment['message_type'] if attachment else 'text',
+                    'text': attachment['original_name'] if attachment else display_text,
+                    'status': 'pending',
+                    # A chat started with the «+» takes the name typed in its form.
+                    **({'contact': {'name': new_chat.clean_contact_name(body.get('contactName')),
+                                    'phone': chat}} if starting else {}),
+                    **({'authorId': author_id, 'authorName': user[2]} if author_id else {})}],
+                    account=account)
+            elif author_id:
+                # The echo was archived before the outbox learned its message id:
+                # the author trigger had nothing to match then, so stamp it now.
+                with db._get_cursor() as cur:
+                    cur.execute("UPDATE wazzup_messages SET author_id=%s,author_name=%s "
+                                "WHERE account=%s AND message_id=%s", (author_id, user[2], account, message_id))
+        except Exception:
+            # Acceptance is durable in the outbox; echo will repair the archive.
+            logging.exception('Pilot accepted message awaits webhook persistence')
+        _server_timing('wz-store', stage)
+        return jsonify(status='success', state='sent', messageId=message_id,
+                       clientMessageId=request_id), 201
+
+    def send_wazzup(account, cid, chat, text, request_id, reply_to, attachment, content_uri):
+        """One POST /v3/message → (state, code, explanation, message_id, detail)."""
         state, code, explanation, message_id, detail = 'unknown', 'SEND_UNKNOWN', '', None, ''
         try:
             response = transport.post(WAZZUP_API_ORIGIN + '/v3/message',
-                headers={'Authorization': 'Bearer ' + key}, timeout=(5, 20),
+                headers={'Authorization': 'Bearer ' + accounts.api_key(account)}, timeout=(5, 20),
                 json={'channelId': cid, 'chatId': chat, 'chatType': 'whatsapp',
                       **({'contentUri': content_uri} if attachment else {'text': text}),
                       'crmMessageId': request_id, 'clearUnanswered': True,
@@ -617,46 +711,18 @@ def build_pilot_blueprint(*, db, require_api_key, guard, channels, preflight,
             # only the type and our request UUID for incident correlation.
             logging.warning('Wazzup pilot transport request_id=%s error_type=%s',
                             request_id, type(error).__name__)
-        if state == 'unknown':
-            explanation = 'Подтверждение не получено. Сообщение могло уйти: проверьте чат перед новой отправкой.'
-        _server_timing('wz-post', stage)
-        stage = time.perf_counter()
-        with db._get_cursor() as cur:
-            cur.execute("""UPDATE wazzup_pilot_outbox SET state=%s,message_id=%s,
-                error_code=%s,error_message=%s,updated_at=now() WHERE request_id=%s""",
-                (state, message_id, code, explanation, request_id))
-        logging.info('Wazzup pilot send state=%s duration_ms=%d request_id=%s code=%s detail=%s', state,
-                     round((time.monotonic() - started) * 1000), request_id, code, detail or '-')
-        if state != 'sent':
-            return jsonify(error=explanation, code=code, state=state, retryable=False,
-                           clientMessageId=request_id), 422 if state == 'failed' else 409
-        # Echo may have arrived already. Never overwrite its confirmed status/date.
-        try:
-            with db._get_cursor() as cur:
-                cur.execute("SELECT 1 FROM wazzup_messages WHERE message_id=%s", (message_id,))
-                exists = cur.fetchone()
-            if not exists:
-                db.store_wazzup_messages([{'messageId': message_id, 'channelId': cid,
-                    'chatId': chat, 'chatType': 'whatsapp', 'dateTime': datetime.now(timezone.utc).isoformat(),
-                    'isEcho': True, 'type': attachment['message_type'] if attachment else 'text',
-                    'text': attachment['original_name'] if attachment else display_text,
-                    'status': 'pending',
-                    # A chat started with the «+» takes the name typed in its form.
-                    **({'contact': {'name': new_chat.clean_contact_name(body.get('contactName')),
-                                    'phone': chat}} if starting else {}),
-                    **({'authorId': author_id, 'authorName': user[2]} if author_id else {})}],
-                    account='op')
-            elif author_id:
-                # The echo was archived before the outbox learned its message id:
-                # the author trigger had nothing to match then, so stamp it now.
-                with db._get_cursor() as cur:
-                    cur.execute("UPDATE wazzup_messages SET author_id=%s,author_name=%s "
-                                "WHERE account='op' AND message_id=%s", (author_id, user[2], message_id))
-        except Exception:
-            # Acceptance is durable in the outbox; echo will repair the archive.
-            logging.exception('Wazzup pilot accepted message awaits webhook persistence')
-        _server_timing('wz-store', stage)
-        return jsonify(status='success', state='sent', messageId=message_id,
-                       clientMessageId=request_id), 201
+        return state, code, explanation, message_id, detail
+
+    def send_chatapp(client, cid, chat, text, request_id, reply_to, attachment, content_uri):
+        """One ChatApp send (tez_chats/send.py) → (state, code, explanation, message_id, detail)."""
+        from tez_chats import send as tez_send
+        if attachment:
+            kind, payload = 'file', tez_send.file_body(content_uri, attachment['original_name'], request_id, reply_to)
+        elif tez_send.is_template_code(text):
+            kind, payload = 'template', tez_send.template_body(text, request_id)
+        else:
+            kind, payload = 'text', tez_send.text_body(text, request_id, reply_to)
+        outcome = tez_send.post(client, cid, chat, kind, payload)
+        return outcome.state, outcome.code, outcome.explanation, outcome.message_id, outcome.detail
 
     return bp

@@ -31,8 +31,10 @@ class AccountsRegistryTests(unittest.TestCase):
         self.assertEqual(accounts.normalize_account(None), "op")
         self.assertEqual(accounts.normalize_account(""), "op")
         self.assertEqual(accounts.normalize_account(" Potok "), "potok")
-        self.assertIsNone(accounts.normalize_account("tez"),
+        self.assertIsNone(accounts.normalize_account("bitrix"),
                           "незнакомый аккаунт → None, маршрут отвечает 400")
+        # «Чаты Тез» (18.12.2026) — свой аккаунт ChatApp, но не в переключателе «Архивных чатов».
+        self.assertEqual(accounts.normalize_account("tez"), "tez")
 
     def test_order_and_public_shape(self):
         public = accounts.public_accounts()
@@ -411,8 +413,9 @@ class WiringSourceTests(unittest.TestCase):
         self.assertIn("params: { account }", VIEW_SOURCE)                  # аналитика / авторы
         self.assertIn("account: accountRef.current", VIEW_SOURCE)         # чаты / лента
         # Заготовка чата из «+» в адрес не попадает (newChat.js).
-        self.assertIn("syncWazzupChatDeepLink(selected?.isNew ? null : selected, account)", VIEW_SOURCE)
-        self.assertIn("buildWazzupChatLink(selected, account)", VIEW_SOURCE)
+        # Ссылка на чат — с разделом экрана: «Архивные чаты» или «Чаты Тез» (18.12.2026, chatLink.js).
+        self.assertIn("syncWazzupChatDeepLink(selected?.isNew ? null : selected, account, sectionView)", VIEW_SOURCE)
+        self.assertIn("buildWazzupChatLink(selected, account, sectionView)", VIEW_SOURCE)
         self.assertIn("история хранится 45 дней", VIEW_SOURCE)
         self.assertNotIn("WAZZUP_APP_BASE", VIEW_SOURCE, "воркспейс — по аккаунту, не константой")
         self.assertIn("export const WAZZUP_ACCOUNT_QUERY_PARAM = 'account';", LINK_SOURCE)

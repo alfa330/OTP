@@ -14,7 +14,7 @@ import {
 import { IosDateRangePicker, isoDate } from '../ui/DateRangePicker';
 import {
     buildWazzupChatLink, findWazzupChatExact, matchWazzupChatsByPhone, syncWazzupChatDeepLink,
-    normalizeWazzupAccount, WAZZUP_DEFAULT_ACCOUNT,
+    normalizeWazzupAccount, WAZZUP_CHATS_VIEW, WAZZUP_DEFAULT_ACCOUNT,
 } from './chatLink';
 import { compareMessageTime, lateDeliveryNote, localDayKey } from './messageTime';
 import useChatPilot from './useChatPilot';
@@ -22,7 +22,7 @@ import useSharedChatUnread from './useSharedChatUnread';
 import ChatPilotComposer from './ChatPilotComposer';
 import ChatTypingIndicator from './ChatTypingIndicator';
 import { createChatTypingStore } from './chatTypingPresence';
-import { GLOBAL_CHANNEL_IDS, mergePilotMessages, outboxMessages, pilotChatKey } from './chatPilot';
+import { GLOBAL_CHANNEL_IDS, isProcessingAccount, mergePilotMessages, outboxMessages, pilotChatKey } from './chatPilot';
 import {
     chatKeyOf, configureSendQueue, discardMessage, enqueueMessage, outboxProblems, retryMessage, settleOutbox,
     takeBackMessage, useChatOutbox, useOutbox,
@@ -955,13 +955,20 @@ function ChatsWorkspace(props) {
        onInitialChatConsumed, как это делает витрина вики со слагом статьи. */
     const { apiBaseUrl, withAccessTokenHeader, showToast, initialChat, onInitialChatConsumed, user,
         operator = false, potok = false, toolbar = null, entering = false, writeLock = null,
-        embed = false, onLogout = null } = props;
+        embed = false, onLogout = null,
+        /* Раздел со своим аккаунтом — «Чаты Тез» (18.12.2026): переписка ChatApp отдела Тез КЦ.
+           Переключателя аккаунтов Wazzup, архива Chat2Desk, карточек водителя amoCRM и ссылок в
+           Wazzup у него нет; справа — карточка клиента «Запросов КЦ» (sidePanel). */
+        accountScope = null, view: sectionView = WAZZUP_CHATS_VIEW, title = 'Архивные чаты', subtitle = '',
+        sidePanel = null } = props;
+    const scoped = Boolean(accountScope);
     const headers = () => (withAccessTokenHeader ? withAccessTokenHeader() : {});
     /* Кому вообще есть смысл спрашивать сервер про обработку: верификатору и
        супер-админу (wazzup/access.py). Это подсказка, а не право — решает ответ
        /api/wazzup/pilot; она лишь избавляет остальных от запроса и живого потока. */
     const mayProcess = operator || normalizeRole(user?.role) === 'super_admin';
-    const typing = useMemo(() => createChatTypingStore({ ownerId: user?.id }), [user?.id]);
+    const typing = useMemo(() => createChatTypingStore({ ownerId: user?.id, account: accountScope || 'op' }),
+        [user?.id, accountScope]);
     useEffect(() => () => typing.clear(), [typing]);
     /* Открытые вложения и распознанный текст держатся в памяти вкладки
        (attachmentCache.js) — и принадлежат одному человеку: вошёл другой, и
@@ -981,7 +988,7 @@ function ChatsWorkspace(props) {
        СЗоВ до переезда в Syntony, только чтение. Чаты Wazzup при этом не размонтируются —
        выбранный чат и поиск ждут возврата. Открыт супер-админам и Омаровой Ару
        (c2dArchive.js, canReadC2dArchive); верификатору, «Потоку» и окну CRM его нет. */
-    const archiveAllowed = !operator && !embed && canReadC2dArchive(user);
+    const archiveAllowed = !operator && !embed && !scoped && canReadC2dArchive(user);
     const [archive, setArchive] = useState(false);
     const showArchive = archiveAllowed && archive;
     // Открытый однажды архив остаётся смонтированным: поиск и открытый чат ждут возврата.
@@ -991,7 +998,9 @@ function ChatsWorkspace(props) {
        (account=potok), иначе основной. Загрузчики читают аккаунт через ref, а
        не из state: переход по ссылке на чат «Потока» переключает аккаунт и в том
        же тике грузит чат — state к этому моменту ещё старый. */
-    const [account, setAccount] = useState(operator ? 'op' : normalizeWazzupAccount(initialChat?.account));
+    const [account, setAccount] = useState(accountScope || (operator ? 'op' : normalizeWazzupAccount(initialChat?.account)));
+    // Режим обработки (писать, «ждут ответа», заметки) — у «Верификаторов» и «Чатов Тез».
+    const processing = isProcessingAccount(account);
     const accountRef = useRef(account);
     accountRef.current = account;
     const [accounts, setAccounts] = useState(null);      // из /api/wazzup/accounts
@@ -1023,7 +1032,8 @@ function ChatsWorkspace(props) {
     /* Панель карточки водителя справа. Остаётся открытой при переходе к другому
        чату — верификатор идёт по чатам подряд, и каждый раз открывать её заново
        незачем; у чата без карточки в ней «не заполнена» и «Заполнить». */
-    const [cardPanelOpen, setCardPanelOpen] = useState(false);
+    // У «Чатов Тез» карточка клиента открыта сразу — как у линии: номер звонящего — карточка (владелец 18.12.2026).
+    const [cardPanelOpen, setCardPanelOpen] = useState(scoped);
     const [threadHasMore, setThreadHasMore] = useState(false);
     const [threadLoadingMore, setThreadLoadingMore] = useState(false);
     /* Переход по ссылке: пока номер разрешается в чат, лента не имеет права
@@ -1089,7 +1099,7 @@ function ChatsWorkspace(props) {
     const jumpToQuote = useCallback((messageId) => {
         const row = messageRow(threadBox.current, messageId);
         if (!row) {
-            showToast?.(operator ? 'Исходное сообщение не загружено. Нажмите «Более ранние».'
+            showToast?.(operator || scoped ? 'Исходное сообщение не загружено. Нажмите «Более ранние».'
                 : 'Исходное сообщение не загружено. Нажмите «Более ранние» или откройте чат в Wazzup.', 'info');
             return;
         }
@@ -1114,7 +1124,7 @@ function ChatsWorkspace(props) {
         clearTimeout(searchDebounce.current);
     }, []);
     // Личные черновики (chatDrafts.js): «Черновик: …» в списке видит только их автор.
-    const draftOwner = account === 'op' && mayProcess ? user?.id ?? null : null;
+    const draftOwner = processing && mayProcess ? user?.id ?? null : null;
     const drafts = useChatDrafts(draftOwner);
     // Тема окна (chatThemes.js) — личная; в тёмном режиме портала окно и так тёмное.
     const portalDark = usePortalDark();
@@ -1141,7 +1151,7 @@ function ChatsWorkspace(props) {
             ? { width: Math.round(box.width), height: Math.round(box.height) } : null });
     };
     const closeCustomize = useCallback(() => setCustomize((current) => ({ ...current, open: false })), []);
-    const outbox = useChatOutbox(account === 'op' && mayProcess ? selectedKey : '');
+    const outbox = useChatOutbox(processing && mayProcess ? selectedKey : '');
     // Свои сообщения, которые архив ещё не подтвердил (sendQueue.js).
     const localMessages = useMemo(() => outboxMessages(thread, outbox), [thread, outbox]);
     // Строка архива пришла — локальная копия больше не нужна.
@@ -1171,7 +1181,7 @@ function ChatsWorkspace(props) {
     // Строка, у которой раскрыты «Чаты по каналам» (одна за раз).
     const [channelsOpen, setChannelsOpen] = useState('');
     const unread = useSharedChatUnread({
-        enabled: account === 'op' && mayProcess,
+        enabled: processing && mayProcess, account,
         active: mainTab === 'chats', selected, thread, box: threadBox, apiBaseUrl, headers,
         // Свой ответ гасит ожидание чата в момент нажатия, не дожидаясь Wazzup.
         outbox: allOutbox,
@@ -1217,7 +1227,7 @@ function ChatsWorkspace(props) {
         }).then((r) => {
             if (requestId !== chatsRequest.current.id || requestAccount !== accountRef.current) return null;
             const responseItems = new Map((r.data.items || []).map((chat) => [pilotChatKey(requestAccount, chat), chat]));
-            if (requestAccount === 'op') for (const [key, event] of liveChatSummaries.current.items) {
+            if (isProcessingAccount(requestAccount)) for (const [key, event] of liveChatSummaries.current.items) {
                 if (event.seq <= liveSeq) continue;
                 const chat = event.chat;
                 const query = q.trim().toLowerCase();
@@ -1308,7 +1318,7 @@ function ChatsWorkspace(props) {
 
     const refreshPilotThread = async () => {
         const snapshot = pilotView.current;
-        if (snapshot.account !== 'op' || !snapshot.selected || snapshot.mainTab !== 'chats') return;
+        if (!isProcessingAccount(snapshot.account) || !snapshot.selected || snapshot.mainTab !== 'chats') return;
         if (snapshot.thread === null || threadLoadingMore) return false;
         pilotRefresh.current.controller?.abort();
         const controller = new AbortController();
@@ -1316,7 +1326,7 @@ function ChatsWorkspace(props) {
         pilotRefresh.current = { id, controller };
         try {
             const { data } = await axios.post(`${apiBaseUrl}/api/wazzup/pilot/refresh`, {
-                account: 'op', channelId: snapshot.selected.channelId, chatId: snapshot.selected.chatId,
+                account: snapshot.account, channelId: snapshot.selected.channelId, chatId: snapshot.selected.chatId,
                 messageIds: snapshot.thread.slice(-2000).map((message) => message.messageId),
             }, { headers: headers(), signal: controller.signal });
             if (id !== pilotRefresh.current.id || snapshot.key !== pilotView.current.key) return;
@@ -1334,14 +1344,15 @@ function ChatsWorkspace(props) {
         }
     };
     const applyPilotChanges = (changes) => {
-        if (accountRef.current !== 'op') return { thread: false, list: false };
+        const acc = accountRef.current;
+        if (!isProcessingAccount(acc)) return { thread: false, list: false };
         unread.apply(changes.filter((event) => event.kind !== 'note'));
         const snapshot = pilotView.current;
         const noteChanges = changes.filter((event) => event.kind === 'note'
-            && pilotChatKey('op', event) === snapshot.key);
+            && pilotChatKey(acc, event) === snapshot.key);
         noteChanges.forEach((event) => notes.apply(event));
         const relevant = changes.filter((event) => event.kind !== 'unread' && event.kind !== 'note');
-        const current = relevant.filter((event) => pilotChatKey('op', event) === snapshot.key);
+        const current = relevant.filter((event) => pilotChatKey(acc, event) === snapshot.key);
         if (current.some((event) => event.message?.isEcho === false)) {
             setInboundTime((previous) => ({ key: snapshot.key, at: latestInboundTime(
                 current.flatMap((event) => event.message ? [event.message] : []),
@@ -1367,27 +1378,27 @@ function ChatsWorkspace(props) {
         if (summaries.length) {
             for (const chat of summaries) {
                 const cache = liveChatSummaries.current;
-                const key = pilotChatKey('op', chat);
+                const key = pilotChatKey(acc, chat);
                 cache.items.delete(key);
                 cache.items.set(key, { chat, seq: ++cache.seq });
                 if (cache.items.size > 1000) cache.items.delete(cache.items.keys().next().value);
             }
-            setSelected((prev) => summaries.find((chat) => pilotChatKey('op', chat) === pilotChatKey('op', prev)) || prev);
+            setSelected((prev) => summaries.find((chat) => pilotChatKey(acc, chat) === pilotChatKey(acc, prev)) || prev);
             setChats((prev) => {
                 if (!prev) return prev;
-                const byId = new Map(prev.map((chat) => [pilotChatKey('op', chat), chat]));
+                const byId = new Map(prev.map((chat) => [pilotChatKey(acc, chat), chat]));
                 for (const chat of summaries) {
                     const q = appliedSearch.trim().toLowerCase();
                     const matches = !q || [chat.contactName, chat.contactPhone, chat.chatId].some((s) => String(s || '').toLowerCase().includes(q));
-                    if (matches) byId.set(pilotChatKey('op', chat), mergeChatRow(byId.get(pilotChatKey('op', chat)), chat));
-                    else byId.delete(pilotChatKey('op', chat));
+                    if (matches) byId.set(pilotChatKey(acc, chat), mergeChatRow(byId.get(pilotChatKey(acc, chat)), chat));
+                    else byId.delete(pilotChatKey(acc, chat));
                 }
                 return [...byId.values()].sort((a,b) => new Date(b.lastMessageAt || 0) - new Date(a.lastMessageAt || 0));
             });
         }
         // Доставлено/прочитано последнего сообщения — сразу в галочки строки списка.
         const deliveries = relevant.filter((event) => event.statusOnly === true && event.status);
-        if (deliveries.length) setChats((prev) => applyDeliveryToRows(prev, deliveries));
+        if (deliveries.length) setChats((prev) => applyDeliveryToRows(prev, deliveries, acc));
         return {
             notes: noteChanges.some((event) => !event.note),
             thread: current.some((event) => !event.statusOnly && (!event.message || snapshot.thread === null)),
@@ -1441,7 +1452,7 @@ function ChatsWorkspace(props) {
             seen.add(item.clientMessageId);
             const key = chatKeyOf(item);
             if (key === pilotView.current.key && pilotView.current.mainTab === 'chats') continue;
-            const chat = (chatsRef.current || []).find((row) => pilotChatKey('op', row) === key);
+            const chat = (chatsRef.current || []).find((row) => pilotChatKey(accountRef.current, row) === key);
             const who = chat?.contactName || chat?.contactPhone || item.chatId;
             toastRef.current?.(item.state === 'failed'
                 ? `Сообщение для ${who} не отправлено — откройте этот чат`
@@ -1476,7 +1487,7 @@ function ChatsWorkspace(props) {
     // Заготовке чата из «+» (newChat.js) заметки, карточка и ссылка ни к чему: чата ещё нет.
     const notesEnabled = pilot.enabled && mainTab === 'chats' && Boolean(selected) && !selected.isNew
         && !pilot.capability?.excludedChannelIds?.includes(selected?.channelId);
-    const notes = useInternalNotes({ enabled: notesEnabled, chat: selected, apiBaseUrl, headers });
+    const notes = useInternalNotes({ enabled: notesEnabled, chat: selected, apiBaseUrl, headers, account });
     // Текст голосовых открытого чата — всем, кто читает переписку (wazzup/voice.py).
     const voice = useVoiceTranscripts({ account, chat: mainTab === 'chats' ? selected : null, thread,
         apiBaseUrl, headers });
@@ -1487,20 +1498,20 @@ function ChatsWorkspace(props) {
         && !selected.isNew && !GLOBAL_CHANNEL_IDS.has(selected.channelId);
     const driverCard = useDriverCard({ enabled: driverCardEnabled, chat: selected, apiBaseUrl, headers,
         live: pilot.enabled && pilot.connection === 'live' });
-    // Ждущие ответа — вверху списка (chatListOrder.js); счётчик ведётся только у «op».
-    const waiting = useMemo(() => (account === 'op' ? { items: unread.items, ready: unread.ready } : null),
-        [account, unread.items, unread.ready]);
+    // Ждущие ответа — вверху списка (chatListOrder.js); счётчик ведётся у аккаунтов обработки.
+    const waiting = useMemo(() => (processing ? { items: unread.items, ready: unread.ready } : null),
+        [processing, unread.items, unread.ready]);
     /* Тот же счётчик — в боковой панели портала (chatWaitingBadge.js). Пока
        раздел открыт на «Чатах», число ведёт он своим потоком, а сторож портала
        молчит: второй поток вкладке не нужен. */
-    const countsWaiting = account === 'op' && pilot.enabled && mainTab === 'chats';
-    useEffect(() => (countsWaiting ? claimSectionWaiting() : undefined), [countsWaiting]);
+    const countsWaiting = processing && pilot.enabled && mainTab === 'chats';
+    useEffect(() => (countsWaiting ? claimSectionWaiting(account) : undefined), [countsWaiting, account]);
     useEffect(() => {
-        if (countsWaiting && unread.ready) publishWaiting(unread.chats);
-    }, [countsWaiting, unread.ready, unread.chats]);
+        if (countsWaiting && unread.ready) publishWaiting(unread.chats, 'section', account);
+    }, [countsWaiting, unread.ready, unread.chats, account]);
     const visibleChats = useMemo(() => orderChatList(chats, waiting, {
-        unreadOnly: unreadOnly && pilot.enabled, search: appliedSearch,
-    }), [chats, waiting, unreadOnly, pilot.enabled, appliedSearch]);
+        unreadOnly: unreadOnly && pilot.enabled, search: appliedSearch, account,
+    }), [chats, waiting, unreadOnly, pilot.enabled, appliedSearch, account]);
     // «Ожидают ответа» — про чаты, а не про сообщения с текстом.
     const searchHitsShown = !(unreadOnly && pilot.enabled) && Boolean(appliedSearch) && Boolean(messageSearch.query);
     const selectedChannel = (channels || []).find((channel) => channel.channelId === selected?.channelId);
@@ -1510,7 +1521,7 @@ function ChatsWorkspace(props) {
     const pilotCanSend = pilotChannelCanSend && !writeLock;
     // Каналы «+» считает сервер (wazzup/new_chat.py); писать первыми — то же письмо клиенту.
     const newChatChannelIds = useMemo(() => pilot.capability?.newChatChannelIds || [], [pilot.capability]);
-    const canStartChats = pilot.enabled && account === 'op' && Boolean(pilot.capability?.canSend)
+    const canStartChats = pilot.enabled && processing && Boolean(pilot.capability?.canSend)
         && !writeLock && newChatChannelIds.length > 0;
     useEffect(() => {
         if (pilot.enabled && selected && thread !== null) refreshPilotThread().catch(() => {});
@@ -1523,14 +1534,14 @@ function ChatsWorkspace(props) {
     }, [pilot.enabled, pilotChatKey(account, selected), thread === null, threadLoadingMore]);
 
     // Список аккаунтов нужен переключателю, а у верификатора его нет (и ручка ему закрыта).
-    useEffect(() => { if (!operator) loadAccounts(); loadChannels(); loadChats(); /* eslint-disable-next-line */ }, [apiBaseUrl]);
+    useEffect(() => { if (!operator && !scoped) loadAccounts(); loadChannels(); loadChats(); /* eslint-disable-next-line */ }, [apiBaseUrl]);
 
     /* Переключение аккаунта — это смена источника целиком: каналы, список,
        открытая переписка и поиск относятся к прошлому аккаунту и сбрасываются.
        Ref обновляем сразу, чтобы загрузчики этого же тика пошли в новый аккаунт. */
     const switchAccount = (next) => {
         const key = normalizeWazzupAccount(next);
-        if (operator && key !== 'op') return;
+        if (scoped || (operator && key !== 'op')) return;
         if (key === accountRef.current) return;
         deepLinkRequest.current?.abort();
         clearTimeout(searchDebounce.current);
@@ -1586,7 +1597,7 @@ function ChatsWorkspace(props) {
         let row = null;
         try {
             const { data } = await axios.get(`${apiBaseUrl}/api/wazzup/chats`, {
-                headers: headers(), params: { account: 'op', channel_id: channelId, chat_id: phone, limit: 1 },
+                headers: headers(), params: { account: accountRef.current, channel_id: channelId, chat_id: phone, limit: 1 },
             });
             row = findWazzupChatExact(data.items || [], { channelId, chatId: phone });
         } catch (error) {
@@ -1599,7 +1610,7 @@ function ChatsWorkspace(props) {
     /* Первое сообщение заготовки несёт newChat — им сервер и заводит чат
        (wazzup/new_chat.py). Дальше заготовку заменяет настоящая строка чата. */
     const sendMessage = (message) => enqueueMessage(selected?.isNew
-        && pilotChatKey('op', selected) === pilotChatKey('op', message)
+        && pilotChatKey(account, selected) === pilotChatKey(message.account || account, message)
         ? { ...message, newChat: true, contactName: selected.contactName || undefined } : message);
 
     /* Строка «Сообщений»: чат открывается сразу на найденном. Уже открытый чат,
@@ -1636,8 +1647,8 @@ function ChatsWorkspace(props) {
     useEffect(() => {
         const target = initialChat;
         if (!target) return;
-        const targetAccount = normalizeWazzupAccount(target.account);
-        if (operator && targetAccount !== 'op') {
+        const targetAccount = scoped ? accountScope : normalizeWazzupAccount(target.account);
+        if (!scoped && operator && targetAccount !== 'op') {
             onInitialChatConsumed?.();
             return;
         }
@@ -1749,7 +1760,7 @@ function ChatsWorkspace(props) {
         if (!selected && deepLinkPending.current) return undefined;
         /* Заготовка из «+» в адрес не попадает: такого чата ещё нет, и
            перезагрузка показала бы «не найден» вместо пустого раздела. */
-        syncWazzupChatDeepLink(selected?.isNew ? null : selected, account);
+        syncWazzupChatDeepLink(selected?.isNew ? null : selected, account, sectionView);
         return () => {
             /* Уборку тоже держим за флагом. Она срабатывает не только при
                размонтировании, но и перед КАЖДЫМ следующим прогоном эффекта —
@@ -1757,7 +1768,7 @@ function ChatsWorkspace(props) {
                Без этой проверки метка chat= стиралась там, где перезагрузка
                обязана воспроизвести тот же экран «чат не найден». Уход из
                раздела метку снимает сам App (syncAppViewWithUrl). */
-            if (!deepLinkPending.current) syncWazzupChatDeepLink(null, accountRef.current);
+            if (!deepLinkPending.current) syncWazzupChatDeepLink(null, accountRef.current, sectionView);
         };
     }, [selected?.channelId, selected?.chatId, selected?.isNew, account]);
 
@@ -1850,7 +1861,7 @@ function ChatsWorkspace(props) {
        нужен не для красоты — clipboard.writeText есть только в защищённом
        контексте, и в старом вебвью кнопка иначе молча ничего не делала бы. */
     const copyChatLink = () => {
-        const link = buildWazzupChatLink(selected, account);
+        const link = buildWazzupChatLink(selected, account, sectionView);
         if (!link) { showToast?.('Не удалось собрать ссылку на чат', 'error'); return; }
         const ok = () => showToast?.('Ссылка на чат скопирована', 'success');
         const fallback = () => {
@@ -1926,7 +1937,7 @@ function ChatsWorkspace(props) {
         }
         return null;
     }, [thread]);
-    const selectedUnread = selected ? unread.items[pilotChatKey('op', selected)] : null;
+    const selectedUnread = selected ? unread.items[pilotChatKey(account, selected)] : null;
     const lastInboundAt = useMemo(() => latestInboundTime(thread,
         inboundTime?.key === selectedKey ? inboundTime.at : null), [thread, inboundTime, selectedKey]);
 
@@ -1952,11 +1963,11 @@ function ChatsWorkspace(props) {
                       ...(themed ? chatThemeStyle(chatTheme.applied) : {}) }}>
             <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 px-4 py-3 sm:pl-11 sm:pr-6">
                 <div>
-                    <h2 className="text-lg font-semibold tracking-tight text-slate-900">Архивные чаты</h2>
+                    <h2 className="text-lg font-semibold tracking-tight text-slate-900">{title}</h2>
                     {!operator && (
                         <p className="text-xs text-slate-500">
                             {showArchive ? 'Архив переписки Chat2Desk — только просмотр'
-                                : 'Переписка Wazzup; история хранится 45 дней, более ранняя — в самом Wazzup'}
+                                : subtitle || 'Переписка Wazzup; история хранится 45 дней, более ранняя — в самом Wazzup'}
                         </p>
                     )}
                     {connectionNote && (
@@ -1969,7 +1980,13 @@ function ChatsWorkspace(props) {
                     {/* Аккаунт Wazzup: «Верификаторы» и «Поток» — два разных аккаунта
                         с разной перепиской и своими показателями; переключатель
                         меняет источник всего раздела. Счётчик — чатов в окне хранения. */}
-                    {!operator && <>
+                    {!operator && scoped && (
+                        <div className="flex rounded-xl bg-slate-100 p-1">
+                            {segBtn('chats', MessageSquare, 'Чаты')}
+                            {segBtn('authors', Users, 'Операторы')}
+                        </div>
+                    )}
+                    {!operator && !scoped && <>
                     <div className="flex rounded-xl bg-slate-100 p-1" data-testid="wazzup-account-switch">
                         {accountList.map((a) => {
                             const active = !showArchive && account === a.key;
@@ -2014,7 +2031,7 @@ function ChatsWorkspace(props) {
                     </>}
                     </>}
                     {/* Верификатору — только переписка и «только карточки»; «Потоку» — одна переписка. */}
-                    {operator && !potok && (
+                    {operator && !potok && !scoped && (
                         <div className="flex rounded-xl bg-slate-100 p-1">
                             {segBtn('chats', MessageSquare, 'Чаты')}
                             {segBtn('cards', IdCard, 'Карточки')}
@@ -2121,8 +2138,8 @@ function ChatsWorkspace(props) {
                         )}
                         {(visibleChats || []).map((chat) => {
                             const isSel = selected && selected.chatId === chat.chatId && selected.channelId === chat.channelId;
-                            const draftText = chatListDraft(drafts, pilotChatKey('op', chat), { owner: draftOwner, open: isSel });
-                            const waitingReplies = waitingCount(chat, waiting);
+                            const draftText = chatListDraft(drafts, pilotChatKey(account, chat), { owner: draftOwner, open: isSel });
+                            const waitingReplies = waitingCount(chat, waiting, account);
                             const rowKey = `${chat.channelId}:${chat.chatId}`;
                             // «Чаты по каналам» — только если номер писал больше чем в один канал.
                             const byNumber = chat.channelsCount > 1;
@@ -2145,7 +2162,7 @@ function ChatsWorkspace(props) {
                                                 <span className="shrink-0 text-[11px] text-slate-400">{fmtListDate(chat.lastMessageAt)}</span>
                                             </div>
                                             <div className="mt-1 flex items-center gap-1 text-[13px] leading-5 text-slate-500">
-                                                {problemChats.has(pilotChatKey('op', chat)) && account === 'op' &&
+                                                {problemChats.has(pilotChatKey(account, chat)) && processing &&
                                                     <AlertCircle size={12} className="shrink-0 text-rose-600"
                                                         role="img" aria-label="Есть неотправленное сообщение"
                                                         data-testid="wazzup-chat-send-problem" />}
@@ -2249,7 +2266,7 @@ function ChatsWorkspace(props) {
                                     хранения в портале и осталась только в самом Wazzup. Стоит
                                     проверить номер и поискать вручную.
                                 </span>
-                                {!operator && (
+                                {!operator && !scoped && (
                                 <a href={deepLinkChatUrl || workspaceBase(accounts, account)} target="_blank" rel="noopener noreferrer"
                                    className="mt-1 inline-flex items-center gap-1.5 rounded-full bg-slate-100 px-3 py-1.5 text-[12px] font-semibold text-slate-600 transition hover:bg-slate-200 active:scale-[0.97]">
                                     <ExternalLink size={12} /> {deepLinkChatUrl ? 'Открыть чат в Wazzup' : 'Открыть Wazzup'}
@@ -2284,6 +2301,14 @@ function ChatsWorkspace(props) {
                                     </div>
                                     {/* Карточка водителя — рядом с номером (владелец 16.10.2026):
                                         пустая — окно для ID, заполненная — панель справа. */}
+                                    {scoped && sidePanel && !selected.isNew && (
+                                        <button type="button" onClick={() => setCardPanelOpen((open) => !open)}
+                                            aria-pressed={cardPanelOpen} title="Карточка клиента по номеру чата"
+                                            className={`ml-1 inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1.5 text-[12px] font-semibold transition active:scale-[0.97] ${
+                                                cardPanelOpen ? 'bg-blue-600 text-white' : 'bg-blue-50 text-blue-700 hover:bg-blue-100'}`}>
+                                            <IdCard size={13} /> Карточка
+                                        </button>
+                                    )}
                                     {driverCardEnabled && (
                                         <div className="ml-1 shrink-0">
                                             <DriverCardButton key={`card-button:${selectedKey}`} card={driverCard} chat={selected}
@@ -2321,7 +2346,7 @@ function ChatsWorkspace(props) {
                                         неизвестен, а он стоит в адресе Wazzup: ссылка
                                         собралась бы наугад «как whatsapp» и у чата
                                         другого транспорта вела бы в пустоту. */}
-                                    {selected.chatType && !operator && !selected.isNew && (
+                                    {selected.chatType && !operator && !scoped && !selected.isNew && (
                                         <a href={wazzupChatUrl(selected, accounts, account)} target="_blank" rel="noopener noreferrer"
                                            title="Открыть этот чат в Wazzup (там доступна и история старше 45 дней)"
                                            className="inline-flex items-center gap-1.5 rounded-full bg-slate-100 px-3 py-1.5 text-[12px] font-semibold text-slate-600 transition hover:bg-slate-200 active:scale-[0.97]">
@@ -2399,11 +2424,11 @@ function ChatsWorkspace(props) {
                             </div>
                             <ChatTypingIndicator store={typing} chatKey={selectedKey} threadBox={threadBox} bubble />
                             {notesEnabled && noteComposerKey === selectedKey ? (
-                                <ChatInternalNoteComposer key={selectedKey} chat={selected}
+                                <ChatInternalNoteComposer key={selectedKey} chat={selected} account={account}
                                     apiBaseUrl={apiBaseUrl} headers={headers}
                                     onCancel={() => setNoteComposerKey(null)}
                                     onSaved={(item) => {
-                                        notes.apply({ kind: 'note', account: 'op', channelId: selected.channelId,
+                                        notes.apply({ kind: 'note', account, channelId: selected.channelId,
                                             chatId: selected.chatId, note: item });
                                         setNoteComposerKey(null);
                                         requestAnimationFrame(() => {
@@ -2414,7 +2439,7 @@ function ChatsWorkspace(props) {
                             ) : writeLock && pilotChannelCanSend ? (
                                 <ShiftWriteLock />
                             ) : pilotCanSend && (
-                                <ChatPilotComposer key={pilotChatKey(account, selected)} chat={selected}
+                                <ChatPilotComposer key={pilotChatKey(account, selected)} chat={selected} account={account}
                                     typingEnabled={pilotCanSend && mainTab === 'chats' && !selected.isNew}
                                     firstContact={Boolean(selected.isNew)}
                                     channelTransport={selectedChannel?.transport}
@@ -2431,6 +2456,11 @@ function ChatsWorkspace(props) {
                         </>
                     )}
                 </div>
+                {/* Своя панель раздела со своим аккаунтом («Чаты Тез» — карточка клиента
+                    «Запросов КЦ» по номеру чата): третьей колонкой, как карточка водителя. */}
+                {scoped && sidePanel && selected && !selected.isNew && cardPanelOpen && sidePanel({
+                    chat: selected, account, onClose: () => setCardPanelOpen(false),
+                })}
                 {/* Карточка водителя справа: на широком экране — третьей колонкой
                     рядом с перепиской, на узком — поверх её правого края. */}
                 {driverCardEnabled && cardPanelOpen && (
@@ -2452,7 +2482,7 @@ function ChatsWorkspace(props) {
             )}
             {attachmentAllowed &&
                 <Suspense fallback={<AttachmentViewerFallback message={attachmentSelection.message} onClose={() => setAttachmentSelection(null)} />}>
-                    <ChatAttachmentViewer key={attachmentSelection.key}
+                    <ChatAttachmentViewer key={attachmentSelection.key} account={attachmentSelection.account}
                         apiBaseUrl={apiBaseUrl} headers={headers} chat={attachmentSelection.chat} message={attachmentSelection.message}
                         items={pilot.enabled && !pilot.capability.excludedChannelIds?.includes(attachmentSelection.chat.channelId)
                             ? attachmentSelection.items : attachmentSelection.items.filter((item) => attachmentPreviewKind(item) === 'video')} onSelect={selectAttachment}
@@ -2474,16 +2504,18 @@ function ChatsWorkspace(props) {
  * при входе в портал, поэтому раздел обычно открывается без запроса. */
 /* Состояние замка и смены — общее хранилище workspaceStore.js: у верификатора его
    ведёт ещё и WazzupShiftKeeper, у «Потока» — только раздел. */
-function useGatedWorkspace({ apiBaseUrl, withAccessTokenHeader, user }) {
-    const workspace = useWorkspace(user?.id);
+function useGatedWorkspace({ apiBaseUrl, withAccessTokenHeader, user, accountScope = null }) {
+    // Замок спрашивается про свой аккаунт: у «Чатов Тез» правила доступа свои (wazzup/access.py).
+    const account = accountScope || 'op';
+    const workspace = useWorkspace(user?.id, account);
     const headers = useRef(withAccessTokenHeader);
     headers.current = withAccessTokenHeader;
     useEffect(() => {
         if (workspace.ready) return;
-        configureWorkspace({ apiBaseUrl, ownerId: user?.id, headers: () => headers.current?.() });
+        configureWorkspace({ apiBaseUrl, ownerId: user?.id, account, headers: () => headers.current?.() });
         loadWorkspace();
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [apiBaseUrl, user?.id]);
+    }, [apiBaseUrl, user?.id, account]);
     return workspace;
 }
 
@@ -2555,11 +2587,27 @@ function PotokWorkspace(props) {
     return <ChatsWorkspace {...props} operator potok />;
 }
 
+/* «Чаты Тез» у рядового оператора Тез КЦ (владелец, 18.12.2026): тот же замок с обычным QR от
+ * старшего, что у верификатора, затем окно чатов — без смены и статусов (их у Тез КЦ ведёт телефон),
+ * писать можно сразу. Аккаунт 'tez' — оператору сервер другого не отдаёт. */
+function TezOperatorWorkspace(props) {
+    const workspace = useGatedWorkspace(props);
+    if (!workspace.ready) return <WorkspaceLoading error={workspace.error} />;
+    if (workspace.locked) return <GateScreen><ChatAccessGate /></GateScreen>;
+    return <ChatsWorkspace {...props} operator />;
+}
+
 /* Кому раздел открыт верификатором или «Потоком», сообщает сервер флагами
    профиля (wazzup_chat_operator, wazzup_chat_potok): группа определяется моделью
    группы на сегодня, и портал сам этого не выведет. Окно CRM — флагом сессии
-   wazzup_chat_crm. */
+   wazzup_chat_crm. Раздел со своим аккаунтом («Чаты Тез», accountScope) — флагом
+   tez_chat_operator: рядовой оператор Тез КЦ — за замком, остальные смотрят сразу. */
 export default function WazzupChatsView(props) {
+    if (props.accountScope) {
+        const tezOperator = Boolean(props.user?.tez_chat_operator ?? props.user?.tezChatOperator);
+        if (tezOperator) return <TezOperatorWorkspace key={`${props.accountScope}:${props.user?.id}`} {...props} />;
+        return <ChatsWorkspace key={`${props.accountScope}:${props.user?.id}`} {...props} />;
+    }
     const operator = Boolean(props.user?.wazzup_chat_operator ?? props.user?.wazzupChatOperator);
     const potok = Boolean(props.user?.wazzup_chat_potok ?? props.user?.wazzupChatPotok);
     const crm = Boolean(props.user?.wazzup_chat_crm ?? props.user?.wazzupChatCrm);

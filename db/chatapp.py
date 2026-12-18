@@ -94,7 +94,12 @@ class ChatappMixin:
                 ON CONFLICT (license_id, messenger_type, chat_id, message_id) DO UPDATE SET
                     text = EXCLUDED.text,
                     is_deleted = EXCLUDED.is_deleted,
-                    file_link = EXCLUDED.file_link
+                    file_link = EXCLUDED.file_link,
+                    -- Автор ответа из «Чатов Тез» узнаётся по журналу отправок (tez_chats/attribution.py):
+                    -- повторный сбор переписывает строку, сохранённую раньше, чем отправка подтвердилась.
+                    employee_id = EXCLUDED.employee_id,
+                    app_id = EXCLUDED.app_id,
+                    app_sender = EXCLUDED.app_sender
             """, rows, page_size=200)
         return len(rows)
 

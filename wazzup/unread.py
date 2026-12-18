@@ -5,6 +5,8 @@ therefore clear a prefix without scanning the archive or clearing a later reply.
 """
 from flask import jsonify, request
 
+from .accounts import PROCESSING_ACCOUNTS
+
 
 def init_unread_schema(cursor):
     cursor.execute("""
@@ -76,8 +78,9 @@ def init_unread_schema(cursor):
         DECLARE answered TIMESTAMPTZ; event_time TIMESTAMPTZ;
                 removed INTEGER; inserted INTEGER;
         BEGIN
+            -- Processing accounts only: «Верификаторы» ('op') and «Чаты Тез» ('tez', ChatApp).
             -- Channels processed outside «Чаты ОП» (wazzup/pilot.py EXCLUDED_CHANNELS).
-            IF NEW.account<>'op' OR NEW.chat_type IS DISTINCT FROM 'whatsapp'
+            IF NEW.account NOT IN ('op','tez') OR NEW.chat_type IS DISTINCT FROM 'whatsapp'
                OR NEW.channel_id IN ('99df6893-fb6b-4e1d-a78e-9e6e6b37abb2',
                                      'a4bccb5e-5d41-483d-b7c1-a1079685577d',
                                      '33bc674a-727f-4e2d-b350-da1832ecfdd5',
@@ -197,6 +200,22 @@ def init_unread_schema(cursor):
             END IF;
             RETURN FALSE;
         END $$;
+        -- The same, for any processing account («Чаты Тез», 18.12.2026). The two
+        -- functions above stay for a process still running the previous release.
+        CREATE OR REPLACE FUNCTION wazzup_dismiss_unanswered_for(acc TEXT, cid TEXT, chat TEXT, seen TEXT)
+        RETURNS BOOLEAN LANGUAGE plpgsql AS $$
+        DECLARE current_id TEXT; current_count INTEGER;
+        BEGIN
+            SELECT last_inbound_id,unread_count INTO current_id,current_count FROM wazzup_chat_read_state
+                WHERE account=acc AND channel_id=cid AND chat_id=chat FOR UPDATE;
+            IF current_id=seen AND current_count>0 THEN
+                DELETE FROM wazzup_unanswered_messages WHERE account=acc AND channel_id=cid AND chat_id=chat;
+                UPDATE wazzup_chat_read_state SET unread_count=0,revision=revision+1,updated_at=now()
+                    WHERE account=acc AND channel_id=cid AND chat_id=chat;
+                RETURN TRUE;
+            END IF;
+            RETURN FALSE;
+        END $$;
         -- Who pressed «Ответ не нужен» and when. Retention follows the messages
         -- (db.cleanup_wazzup_messages); no FK to users: the journal outlives a
         -- deleted account the same way the messages do.
@@ -280,7 +299,8 @@ def register_unread_routes(bp, actor, require_api_key, preflight, db, excluded_c
         _, error = actor()
         if error:
             return error
-        if request.args.get('account', 'op') != 'op':
+        account = request.args.get('account', 'op')
+        if account not in PROCESSING_ACCOUNTS:
             return jsonify(error='Недоступный аккаунт'), 403
         # Keyset pagination keeps reconnect snapshots bounded without losing chats.
         after = request.args.get('after', '')
@@ -293,10 +313,10 @@ def register_unread_routes(bp, actor, require_api_key, preflight, db, excluded_c
                     c.last_message_text,c.last_message_is_echo
                 FROM wazzup_chat_read_state s
                 LEFT JOIN wazzup_chats c ON c.account=s.account AND c.channel_id=s.channel_id AND c.chat_id=s.chat_id
-                WHERE s.account='op' AND s.unread_count>0 AND s.channel_id || ':' || s.chat_id > %s"""
+                WHERE s.account=%s AND s.unread_count>0 AND s.channel_id || ':' || s.chat_id > %s"""
                 + (" AND s.channel_id = ANY(%s)" if scope is not None else "")
                 + " ORDER BY s.channel_id || ':' || s.chat_id LIMIT 1001",
-                (after, sorted(scope)) if scope is not None else (after,))
+                (account, after, sorted(scope)) if scope is not None else (account, after))
             rows = cur.fetchall()
         items = []
         for row in rows[:1000]:
@@ -318,8 +338,9 @@ def register_unread_routes(bp, actor, require_api_key, preflight, db, excluded_c
         if error:
             return error
         body = request.get_json(silent=True)
-        if not isinstance(body, dict) or body.get('account') != 'op':
+        if not isinstance(body, dict) or body.get('account') not in PROCESSING_ACCOUNTS:
             return jsonify(error='Недоступный аккаунт'), 403
+        account = body['account']
         cid, chat, seen = (body.get(key) for key in ('channelId','chatId','seenMessageId'))
         if not all(isinstance(v,str) and 0 < len(v) <= 200 for v in (cid,chat,seen)):
             return jsonify(error='Некорректный чат или сообщение'), 400
@@ -329,14 +350,14 @@ def register_unread_routes(bp, actor, require_api_key, preflight, db, excluded_c
             # This is an explicit "Ответ не нужен" action. Opening a chat does
             # not call it. The row lock protects the pending IDs and the count
             # together; a newer unseen inbound makes this dismissal a no-op.
-            cur.execute('SELECT wazzup_dismiss_unanswered_by(%s,%s,%s)', (cid,chat,seen))
+            cur.execute('SELECT wazzup_dismiss_unanswered_for(%s,%s,%s,%s)', (account,cid,chat,seen))
             dismissed = cur.fetchone()
             if dismissed and dismissed[0]:
                 # Who closed the waiting and when — in the same transaction, so
                 # the journal never names a dismissal the counter did not make.
                 cur.execute("""INSERT INTO wazzup_reply_dismissals(account,channel_id,chat_id,message_id,user_id)
-                    VALUES ('op',%s,%s,%s,%s)""", (cid, chat, seen, user[0] if user else None))
+                    VALUES (%s,%s,%s,%s,%s)""", (account, cid, chat, seen, user[0] if user else None))
             cur.execute("""SELECT channel_id,chat_id,unread_count,last_inbound_id,revision
-                FROM wazzup_chat_read_state WHERE account='op' AND channel_id=%s AND chat_id=%s""", (cid,chat))
+                FROM wazzup_chat_read_state WHERE account=%s AND channel_id=%s AND chat_id=%s""", (account,cid,chat))
             row = cur.fetchone()
         return jsonify(item=read_item(row) if row else None)
