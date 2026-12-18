@@ -45,7 +45,15 @@ def test_format_phone():
 # ─── Ссылка на аккаунт Тез ───────────────────────────────────────────────────
 
 @pytest.mark.parametrize('link, expected', [
-    # Два вида ссылок, названные владельцем 12.11.2026.
+    # Новая админка — примеры владельца 18.12.2026.
+    ('https://tez-admin.tezapp.org/#/show-driver?detail=driver%3A70001&view=overview', ('driver', 70001)),
+    ('https://tez-admin.tezapp.org/#/passengers?detail=passenger%3A300001&view=overview', ('client', 300001)),
+    # Как их копируют на самом деле: без https, с другой вкладкой, двоеточием как есть, параметры в другом порядке.
+    ('tez-admin.tezapp.org/#/show-driver?detail=driver%3A70002&view=overview', ('driver', 70002)),
+    ('https://tez-admin.tezapp.org/#/passengers?detail=passenger:300002&view=orders', ('client', 300002)),
+    ('https://tez-admin.tezapp.org/#/show-driver?view=overview&detail=driver%3A70003', ('driver', 70003)),
+    ('  HTTPS://TEZ-ADMIN.TEZAPP.ORG/#/passengers?detail=PASSENGER%3A300003  ', ('client', 300003)),
+    # Прежняя админка (владелец, 12.11.2026): такие ссылки остались в переписке.
     ('https://admin.tezapp.org/admin/drivers/12345', ('driver', 12345)),
     ('https://admin.tezapp.org/admin/clients/67890', ('client', 67890)),
     # Как их копируют из строки браузера на самом деле.
@@ -65,6 +73,14 @@ def test_account_link_is_parsed(link, expected):
     'https://evil.example/admin/drivers/12345', 'https://admin.tezapp.org.evil.example/admin/drivers/1',
     'https://admin.tezapp.org/admin/drivers/1 и ещё текст', 'ftp://admin.tezapp.org/admin/drivers/1',
     'https://admin.tezapp.org/admin/drivers/' + '9' * 13,
+    # Новая админка: не аккаунт, чужой раздел, ID ноль, не число, слишком длинный, чужой сайт.
+    'https://tez-admin.tezapp.org/', 'https://tez-admin.tezapp.org/#/show-driver',
+    'https://tez-admin.tezapp.org/#/show-driver?view=overview', 'https://tez-admin.tezapp.org/#/orders?detail=order%3A5',
+    'https://tez-admin.tezapp.org/#/show-driver?detail=driver%3A0',
+    'https://tez-admin.tezapp.org/#/show-driver?detail=driver%3Aabc',
+    'https://tez-admin.tezapp.org/#/show-driver?detail=driver%3A' + '9' * 13,
+    'https://evil.example/#/show-driver?detail=driver%3A1',
+    'https://tez-admin.tezapp.org.evil.example/#/show-driver?detail=driver%3A1',
 ])
 def test_foreign_links_are_rejected(link):
     with pytest.raises(rules.LinkError):
@@ -74,8 +90,23 @@ def test_foreign_links_are_rejected(link):
 def test_account_url_round_trip():
     for kind, tez_id in (('driver', 12345), ('client', 67890)):
         assert rules.parse_account_link(rules.account_url(kind, tez_id)) == (kind, tez_id)
-    assert rules.account_url('driver', 12345) == 'https://admin.tezapp.org/admin/drivers/12345'
+    # Ровно как в примерах владельца (18.12.2026).
+    assert rules.account_url('driver', 70001) == \
+        'https://tez-admin.tezapp.org/#/show-driver?detail=driver%3A70001&view=overview'
+    assert rules.account_url('client', 300001) == \
+        'https://tez-admin.tezapp.org/#/passengers?detail=passenger%3A300001&view=overview'
     assert rules.account_url('robot', 1) is None and rules.account_url('driver', None) is None
+
+
+def test_admin_base_never_points_to_the_old_admin():
+    # Пусто или прежняя админка в TEZ_ADMIN_URL — ссылки всё равно в новую: прежняя их не откроет.
+    for value in (None, '', '  ', 'https://admin.tezapp.org', 'http://admin.tezapp.org/', 'admin.tezapp.org'):
+        assert rules.admin_base(value) == 'https://tez-admin.tezapp.org'
+    assert rules.admin_base('https://stage-admin.tezapp.org/') == 'https://stage-admin.tezapp.org'
+    assert rules.admin_base('stage-admin.tezapp.org') == 'https://stage-admin.tezapp.org'
+    assert rules.account_url('driver', 7, 'https://admin.tezapp.org/') == rules.account_url('driver', 7)
+    assert rules.account_url('client', 8, 'https://stage-admin.tezapp.org/') == \
+        'https://stage-admin.tezapp.org/#/passengers?detail=passenger%3A8&view=overview'
 
 
 # ─── Состояние карточки ──────────────────────────────────────────────────────
@@ -721,8 +752,8 @@ def test_request_message_names_the_person_and_keeps_the_tail():
     lines = text.split('\n')
     assert lines[0] == '📨 <b>Выплаты → Не пришла выплата</b>'
     assert 'Запрос №15</a> · Финансы' in lines[1] and 'view=client_cards&amp;cc_request=15' in lines[1]
-    assert ('<b>Водитель:</b> Иванов Иван · <a href="https://admin.tezapp.org/admin/drivers/12345">ID 12345</a>'
-            ' · Алматы') in text
+    assert ('<b>Водитель:</b> Иванов Иван · <a href="https://tez-admin.tezapp.org/#/show-driver?detail=driver%3A12345'
+            '&amp;view=overview">ID 12345</a> · Алматы') in text
     assert '<b>Телефон:</b> +7 701 234-56-78' in text
     assert 'Не пришла &lt;выплата&gt; за 10.11' in text
     assert lines[-2] == '🙍 <b>Оператор:</b> Анна Оператор'
@@ -843,7 +874,7 @@ class _Session:
 
 def _config(**extra):
     config = {'enabled': True, 'base_url': 'https://api.tezapp.org', 'path': '/accounts/lookup',
-              'token': 'test-token', 'admin_url': 'https://admin.tezapp.org'}
+              'token': 'test-token', 'admin_url': 'https://tez-admin.tezapp.org'}
     config.update(extra)
     return config
 

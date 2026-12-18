@@ -307,10 +307,17 @@ export const accountTitle = (account) => {
 };
 
 /** Похоже ли вставленное на ссылку из админки Тез — чтобы подсказать раньше сервера.
- *  Окончательно ссылку разбирает сервер (client_cards/rules.py: parse_account_link). */
-export const looksLikeAccountLink = (text) => (
-    /^(https?:\/\/)?admin\.tezapp\.org\/admin\/(drivers|clients)\/\d{1,12}([/?#].*)?$/i.test(String(text || '').trim())
-);
+ *  Новая админка (с 18.12.2026): tez-admin.tezapp.org/#/show-driver?detail=driver%3A70001&view=overview,
+ *  …/#/passengers?detail=passenger%3A300001&view=overview; прежняя — admin.tezapp.org/admin/drivers/<id>,
+ *  …/admin/clients/<id>. Окончательно ссылку разбирает сервер (client_cards/rules.py: parse_account_link). */
+export const looksLikeAccountLink = (text) => {
+    const value = String(text || '').trim();
+    const host = /^(https?:\/\/)?(tez-)?admin\.tezapp\.org(?=[/?#]|$)/i.exec(value);
+    if (!host || /\s/.test(value)) return false;
+    const rest = value.slice(host[0].length);
+    return /^\/?#[^?#]*\?([^#]*&)?detail=(driver|passenger)(%3A|:)\d{1,12}(&|$)/i.test(rest)
+        || /^\/admin\/(drivers|clients)\/\d{1,12}([/?#].*)?$/i.test(rest);
+};
 
 /** Отметка оператора «у звонившего нет аккаунта в Тез» (client_cards/rules.py: KIND_NONE). */
 export const NO_ACCOUNT_LABEL = 'Аккаунта нет';

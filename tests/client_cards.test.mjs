@@ -283,7 +283,16 @@ test('подпись аккаунта и подсказка о ссылке', ()
   assert.equal(accountTitle({ full_name: ' Иванов Иван ', tez_id: 12345 }), 'Иванов Иван · ID 12345');
   assert.equal(accountTitle({ full_name: null, tez_id: 67890 }), 'ID 67890');
   assert.equal(accountTitle(null), '');
-  // Два вида ссылок, названные владельцем 12.11.2026.
+  // Новая админка — примеры владельца 18.12.2026, и как их копируют на самом деле.
+  assert.equal(looksLikeAccountLink('https://tez-admin.tezapp.org/#/show-driver?detail=driver%3A70001&view=overview'), true);
+  assert.equal(looksLikeAccountLink('https://tez-admin.tezapp.org/#/passengers?detail=passenger%3A300001&view=overview'), true);
+  assert.equal(looksLikeAccountLink(' tez-admin.tezapp.org/#/passengers?detail=passenger:300002&view=orders '), true);
+  assert.equal(looksLikeAccountLink('https://tez-admin.tezapp.org/#/show-driver?view=overview&detail=driver%3A70003'), true);
+  assert.equal(looksLikeAccountLink('https://tez-admin.tezapp.org/'), false);
+  assert.equal(looksLikeAccountLink('https://tez-admin.tezapp.org/#/orders?detail=order%3A5'), false);
+  assert.equal(looksLikeAccountLink('https://tez-admin.tezapp.org.evil.example/#/show-driver?detail=driver%3A1'), false);
+  assert.equal(looksLikeAccountLink('https://tez-admin.tezapp.org/#/show-driver?detail=driver%3A1 и текст'), false);
+  // Прежняя админка (владелец, 12.11.2026).
   assert.equal(looksLikeAccountLink('https://admin.tezapp.org/admin/drivers/12345'), true);
   assert.equal(looksLikeAccountLink('https://admin.tezapp.org/admin/clients/67890'), true);
   assert.equal(looksLikeAccountLink(' admin.tezapp.org/admin/drivers/12345/edit?tab=1 '), true);

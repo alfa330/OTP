@@ -12,7 +12,7 @@
 import math
 import re
 from datetime import datetime, timedelta
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 from zoneinfo import ZoneInfo
 
 from common.kz_phone import normalize_kz_phone
@@ -128,15 +128,23 @@ def card_audiences(card):
     return account_audiences(card.get('account_kind')) if card.get('account_id') else None
 
 
-# Раздел админки Тез → вид аккаунта (владелец, 12.11.2026):
-#   https://admin.tezapp.org/admin/drivers/12345   — водитель
-#   https://admin.tezapp.org/admin/clients/67890  — клиент
-_LINK_SECTIONS = {'drivers': KIND_DRIVER, 'clients': KIND_CLIENT}
-_KIND_SECTIONS = {kind: section for section, kind in _LINK_SECTIONS.items()}
-TEZ_ADMIN_HOST = 'admin.tezapp.org'
+# Ссылка на аккаунт в админке Тез. С 18.12.2026 — новая админка (владелец: прежние ссылки «неправильно
+# работают», прислал примеры):
+#   https://tez-admin.tezapp.org/#/show-driver?detail=driver%3A70001&view=overview     — водитель
+#   https://tez-admin.tezapp.org/#/passengers?detail=passenger%3A300001&view=overview  — клиент (пассажир)
+# Аккаунт задаёт параметр detail «вид:ID» в якоре; раздел перед «?» и view — только что открыто на экране.
+# Ссылки прежней админки (владелец, 12.11.2026: admin.tezapp.org/admin/drivers/<id>, …/admin/clients/<id>)
+# принимаем по-прежнему — номер аккаунта в них тот же, а такие ссылки остались в переписке, — но сами
+# их больше не собираем.
+TEZ_ADMIN_HOST = 'tez-admin.tezapp.org'
+OLD_ADMIN_HOST = 'admin.tezapp.org'
+ADMIN_HOSTS = (TEZ_ADMIN_HOST, OLD_ADMIN_HOST)
 DEFAULT_ADMIN_URL = 'https://' + TEZ_ADMIN_HOST
-_LINK_PATH = re.compile(r'^/admin/(drivers|clients)/(\d{1,12})(?:[/?#]|$)')
-LINK_EXAMPLE = '%s/admin/drivers/12345' % DEFAULT_ADMIN_URL
+_KIND_PAGES = {KIND_DRIVER: ('show-driver', 'driver'), KIND_CLIENT: ('passengers', 'passenger')}
+_DETAIL_KINDS = {prefix: kind for kind, (_page, prefix) in _KIND_PAGES.items()}
+_DETAIL = re.compile(r'^(driver|passenger):(\d{1,12})$', re.IGNORECASE)
+_OLD_LINK_SECTIONS = {'drivers': KIND_DRIVER, 'clients': KIND_CLIENT}
+_OLD_LINK_PATH = re.compile(r'^/admin/(drivers|clients)/(\d{1,12})(?:[/?#]|$)')
 LINK_MAX_LENGTH = 500
 
 
@@ -144,13 +152,44 @@ class LinkError(ValueError):
     """Ссылка не ведёт на аккаунт Тез. Текст — для оператора."""
 
 
-def parse_account_link(text, hosts=(TEZ_ADMIN_HOST,)):
+def admin_base(value=None):
+    """Адрес админки для ссылок (TEZ_ADMIN_URL) без «/» на конце; пусто — новая админка.
+
+    Адрес прежней админки отсюда не берём: новые ссылки по нему не откроются, а в окружении
+    он мог остаться с тех пор, как ссылки вели туда.
+    """
+    base = str(value or '').strip().rstrip('/')
+    if base and '://' not in base:
+        base = 'https://' + base
+    host = (urlsplit(base).hostname or '').lower() if base else ''
+    return base if host and host != OLD_ADMIN_HOST else DEFAULT_ADMIN_URL
+
+
+def account_url(kind, tez_id, base=DEFAULT_ADMIN_URL):
+    """Адрес аккаунта в админке Тез, вкладка «Обзор»: водитель — его карточка, клиент — пассажир."""
+    page = _KIND_PAGES.get(kind)
+    if not page or not tez_id:
+        return None
+    return '%s/#/%s?detail=%s%%3A%d&view=overview' % (admin_base(base), page[0], page[1], int(tez_id))
+
+
+LINK_EXAMPLE = account_url(KIND_DRIVER, 12345)
+
+
+def _detail_account(fragment):
+    """Аккаунт из якоря новой админки: «/show-driver?detail=driver%3A70001&view=overview» → ('driver', 70001)."""
+    values = parse_qs(str(fragment or '').partition('?')[2]).get('detail') or ['']
+    found = _DETAIL.match(values[0].strip())
+    return (_DETAIL_KINDS[found.group(1).lower()], int(found.group(2))) if found else None
+
+
+def parse_account_link(text, hosts=ADMIN_HOSTS):
     """Ссылка из админки Тез → (вид, ID). LinkError — это не ссылка на аккаунт.
 
-    Оператор копирует адрес из строки браузера, поэтому принимаем его с хвостами:
-    «/edit», параметры, якорь, без «https://». Чужой сайт и чужой раздел админки
-    не принимаем: ID без вида аккаунта ничего не значит, а закрепить за номером
-    можно только то, что потом откроется.
+    Оператор копирует адрес из строки браузера, поэтому принимаем его как есть: с любой
+    вкладкой (view) и параметрами, без «https://»; ссылку прежней админки — с «/edit»,
+    параметрами и якорем. Чужой сайт и чужой раздел админки не принимаем: ID без вида
+    аккаунта ничего не значит, а закрепить за номером можно только то, что потом откроется.
     """
     raw = str(text or '').strip()
     if not raw:
@@ -162,19 +201,14 @@ def parse_account_link(text, hosts=(TEZ_ADMIN_HOST,)):
     allowed = {str(item).lower() for item in hosts}
     if parts.scheme not in ('http', 'https') or host not in allowed:
         raise LinkError('Нужна ссылка из админки Тез. Пример: %s' % LINK_EXAMPLE)
-    match = _LINK_PATH.match(parts.path or '')
-    if not match or int(match.group(2)) <= 0:
+    account = _detail_account(parts.fragment)
+    if account is None:
+        match = _OLD_LINK_PATH.match(parts.path or '')
+        account = (_OLD_LINK_SECTIONS[match.group(1)], int(match.group(2))) if match else None
+    if account is None or account[1] <= 0:
         raise LinkError('Откройте аккаунт водителя или клиента в админке Тез и скопируйте '
                         'адрес страницы. Пример: %s' % LINK_EXAMPLE)
-    return _LINK_SECTIONS[match.group(1)], int(match.group(2))
-
-
-def account_url(kind, tez_id, base=DEFAULT_ADMIN_URL):
-    """Адрес аккаунта в админке Тез — тот же, что оператор вставлял ссылкой."""
-    section = _KIND_SECTIONS.get(kind)
-    if not section or not tez_id:
-        return None
-    return '%s/admin/%s/%d' % (str(base or DEFAULT_ADMIN_URL).rstrip('/'), section, int(tez_id))
+    return account
 
 
 # Статус аккаунта в ответе TEZ APP (accounts/lookup, их задача TT-2989): код — для логики,

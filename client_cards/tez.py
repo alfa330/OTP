@@ -24,7 +24,8 @@ ENV:
     TEZ_ACCOUNTS_API_URL                  по умолчанию адрес TEZ_DRIVERS_API_URL / api.tezapp.org
     TEZ_ACCOUNTS_API_PATH                 по умолчанию /accounts/lookup
     TEZ_ACCOUNTS_API_TOKEN                по умолчанию TEZ_DRIVERS_API_TOKEN (тот же X-Integration-Token)
-    TEZ_ADMIN_URL                         адрес админки для ссылок, по умолчанию https://admin.tezapp.org
+    TEZ_ADMIN_URL                         адрес админки для ссылок, по умолчанию новая https://tez-admin.tezapp.org
+                                          (прежняя admin.tezapp.org не берётся — rules.admin_base)
 """
 
 import json
@@ -83,7 +84,7 @@ def get_config():
                      or first_orders.DEFAULT_API_URL).rstrip('/'),
         'path': '/' + (os.getenv('TEZ_ACCOUNTS_API_PATH') or DEFAULT_LOOKUP_PATH).strip('/'),
         'token': os.getenv('TEZ_ACCOUNTS_API_TOKEN') or base.get('token'),
-        'admin_url': (os.getenv('TEZ_ADMIN_URL') or rules.DEFAULT_ADMIN_URL).rstrip('/'),
+        'admin_url': rules.admin_base(os.getenv('TEZ_ADMIN_URL')),
     }
 
 

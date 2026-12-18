@@ -1282,7 +1282,7 @@ def return_block(returned_at, marked, prev_uploaded_at):
 def driver_profile_url(driver_id):
     """Ссылка на аккаунт водителя (или клиента) в админке TEZ APP; нет — ''. driver_id у Тез — ID из TEZ APP:
     «123» — водитель, «client:456» — у номера только аккаунт клиента (driver_accounts.py, задача #469, п. 4). Адрес —
-    админка TEZ APP (TEZ_ADMIN_URL, по умолчанию https://admin.tezapp.org), прежний шаблон из окружения
+    админка TEZ APP (TEZ_ADMIN_URL, по умолчанию новая https://tez-admin.tezapp.org), прежний шаблон из окружения
     (TEZ_DRIVER_ADMIN_URL_TEMPLATE) по-прежнему главнее для водителя. ID Яндекса «Активации» ссылкой не станет."""
     return driver_accounts.profile_url(driver_id, os.getenv(DRIVER_URL_TEMPLATE_ENV) or "")
 

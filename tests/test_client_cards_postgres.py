@@ -322,7 +322,7 @@ def _driver(tez_id=12345, **extra):
     return account
 
 
-def _fill(w, ctx, card_id, *, link='https://admin.tezapp.org/admin/drivers/12345', topic=None, comment=None):
+def _fill(w, ctx, card_id, *, link='https://tez-admin.tezapp.org/#/show-driver?detail=driver%3A12345&view=overview', topic=None, comment=None):
     """Заполнить карточку до «можно сохранять»: ссылка на аккаунт и причина."""
     w.svc.attach_link(ctx, card_id, link)
     data = {'topics': [{'category_id': w.orders, 'subcategory_id': topic or w.no_orders}]}
@@ -1010,7 +1010,7 @@ def test_request_goes_to_group_with_files_and_answers_come_back(world):
     root = w.outbox.messages[0]
     assert root['chat_id'] == CHAT_FINANCE and request['tg_message_id'] == root['message_id']
     for part in ('Заказы → Не приходят заказы', 'Запрос №%d' % request['id'], 'Финансы', 'ID 12345',
-                 '/admin/drivers/12345', '+7 701 234-56-78', 'не пришла выплата', 'Анна Оператор', '@fin_lead'):
+                 'detail=driver%3A12345', '+7 701 234-56-78', 'не пришла выплата', 'Анна Оператор', '@fin_lead'):
         assert part in root['text'], part
     assert [(f['name'], f['kind'], f['reply_to']) for f in w.outbox.files] == [
         ('Скрин.png', 'photo', root['message_id']), ('экран.mp4', 'video', root['message_id'])]
@@ -1333,7 +1333,7 @@ def test_requests_list_filters(world):
     w.clock.tick(hours=14)
     card_id = w.svc.open_call(boris, phone=OTHER_PHONE, direction='in', call_key='f2')['card']['id']
     w.svc.call_event(boris, card_id, 'answered')
-    w.svc.attach_link(boris, card_id, 'https://admin.tezapp.org/admin/clients/4321')
+    w.svc.attach_link(boris, card_id, 'https://tez-admin.tezapp.org/#/passengers?detail=passenger%3A4321&view=overview')
     w.svc.save_card(boris, card_id, {'topics': [{'category_id': charges, 'subcategory_id': None}]})
     client_request = _request(w, boris, card_id, destination_id=None,
                               body='Двойное списание за поездку')[0]['request']['id']
@@ -2109,7 +2109,7 @@ def test_api_phone_card_flow(api):
     assert state['pending'] == [] and state['user'] == {'id': ANNA, 'name': 'Анна Оператор'}
     # Черновики: за сколько дней они в списке и есть ли у отдела записи разговоров.
     assert state['records'] is True and state['pending_days'] == service_module.PENDING_DAYS == 7
-    assert state['link_example'] == 'https://admin.tezapp.org/admin/drivers/12345'
+    assert state['link_example'] == 'https://tez-admin.tezapp.org/#/show-driver?detail=driver%3A12345&view=overview'
 
     status, bundle = api.post('/phone/calls', json={'phone': '+7 (701) 234-56-78', 'direction': 'in',
                                                     'call_key': 'api-1'})
@@ -2131,12 +2131,12 @@ def test_api_phone_card_flow(api):
         'exists': True, 'registered_at': '2026-11-05T14:03:00+05:00', 'last_order_at': None}}
 
     status, body = api.post('/cards/%d/account' % card_id, json={'link': 'https://ya.ru'})
-    assert (status, body['code']) == (400, 'CARD_BAD_LINK') and 'admin.tezapp.org' in body['error']
+    assert (status, body['code']) == (400, 'CARD_BAD_LINK') and 'tez-admin.tezapp.org' in body['error']
     status, linked = api.post('/cards/%d/account' % card_id,
-                              json={'link': 'https://admin.tezapp.org/admin/drivers/12345'})
+                              json={'link': 'https://tez-admin.tezapp.org/#/show-driver?detail=driver%3A12345&view=overview'})
     account = linked['account']
     assert status == 200 and account['kind_label'] == 'Водитель' and account['known'] is False
-    assert account['url'] == 'https://admin.tezapp.org/admin/drivers/12345'
+    assert account['url'] == 'https://tez-admin.tezapp.org/#/show-driver?detail=driver%3A12345&view=overview'
     # Профиль из Тез ещё не приходил: ни статуса, ни дат.
     assert (account['status_text'], account['status_tone'], account['deleted_at']) == (None, 'slate', None)
     assert account['link']['origin'] == 'manual' and account['link']['can_unlink'] is True
@@ -2229,7 +2229,7 @@ def test_api_requests_flow(api):
     request = created['request']
     assert request['status_label'] == 'Ждёт ответа' and request['chat_title'] == 'Тез · Финансы'
     assert (request['stage'], request['stage_label'], request['closed']) == ('new', 'Новый', False)
-    assert request['account']['url'].endswith('/admin/drivers/12345') and request['unread'] == 0
+    assert request['account']['url'].endswith('detail=driver%3A12345&view=overview') and request['unread'] == 0
     assert [(m['direction'], bool(m['file']), m['pending']) for m in created['messages']] == [
         ('out', False, False), ('out', True, False)]
     assert created['messages'][1]['file'] == {'name': 'Скрин.png', 'mime': 'image/png', 'size': 3, 'kind': 'photo'}
@@ -2827,7 +2827,7 @@ def test_api_journal_and_report(api):
     status, journal = api.get('/journal', user=HEAD)
     assert status == 200 and len(journal['items']) == 3 and journal['own_only'] is False
     assert journal['from'] == '2026-11-01' and journal['to'] == '2026-11-12'
-    assert journal['items'][0]['account']['url'].startswith('https://admin.tezapp.org/admin/drivers/')
+    assert journal['items'][0]['account']['url'].startswith('https://tez-admin.tezapp.org/#/show-driver?detail=driver%3A')
     # Оператор видит в журнале только свои обращения, какой бы фильтр ни прислал.
     status, mine = api.get('/journal?operator_id=%d' % BORIS)
     assert mine['own_only'] is True and {item['operator_id'] for item in mine['items']} == {ANNA}

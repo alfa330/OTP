@@ -68,9 +68,10 @@ class StoredIdAndLinkTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop('TEZ_ADMIN_URL', None)
             os.environ.pop(dial_service.DRIVER_URL_TEMPLATE_ENV, None)
-            self.assertEqual(dial_service.driver_profile_url('123'), 'https://admin.tezapp.org/admin/drivers/123')
+            # Новая админка TEZ APP (владелец, 18.12.2026) — та же ссылка, что у карточки клиента.
+            self.assertEqual(dial_service.driver_profile_url('123'), 'https://tez-admin.tezapp.org/#/show-driver?detail=driver%3A123&view=overview')
             self.assertEqual(dial_service.driver_profile_url('client:456'),
-                             'https://admin.tezapp.org/admin/clients/456')
+                             'https://tez-admin.tezapp.org/#/passengers?detail=passenger%3A456&view=overview')
             # ID Яндекса «Активации» (32 hex) и пустое — без ссылки, как раньше.
             self.assertEqual(dial_service.driver_profile_url('0f1e2d3c4b5a69788796a5b4c3d2e1f0'), '')
             self.assertEqual(dial_service.driver_profile_url(''), '')
@@ -78,12 +79,18 @@ class StoredIdAndLinkTests(unittest.TestCase):
     def test_admin_address_and_old_template_from_env(self):
         env = {'TEZ_ADMIN_URL': 'https://admin.example.kz/', dial_service.DRIVER_URL_TEMPLATE_ENV: ''}
         with mock.patch.dict(os.environ, env):
-            self.assertEqual(dial_service.driver_profile_url('7'), 'https://admin.example.kz/admin/drivers/7')
+            self.assertEqual(dial_service.driver_profile_url('7'),
+                             'https://admin.example.kz/#/show-driver?detail=driver%3A7&view=overview')
         env[dial_service.DRIVER_URL_TEMPLATE_ENV] = 'https://old.example.kz/d/{driver_id}?x=1'
         with mock.patch.dict(os.environ, env):
             # Прежний шаблон — водителю; у клиента шаблона не было — адрес админки.
             self.assertEqual(dial_service.driver_profile_url('7'), 'https://old.example.kz/d/7?x=1')
-            self.assertEqual(dial_service.driver_profile_url('client:8'), 'https://admin.example.kz/admin/clients/8')
+            self.assertEqual(dial_service.driver_profile_url('client:8'),
+                             'https://admin.example.kz/#/passengers?detail=passenger%3A8&view=overview')
+        # Прежняя админка в окружении не мешает: ссылки всё равно в новую.
+        with mock.patch.dict(os.environ, {'TEZ_ADMIN_URL': 'https://admin.tezapp.org',
+                                          dial_service.DRIVER_URL_TEMPLATE_ENV: ''}):
+            self.assertEqual(dial_service.driver_profile_url('9'), 'https://tez-admin.tezapp.org/#/show-driver?detail=driver%3A9&view=overview')
 
 
 class ResolverQueueTests(unittest.TestCase):

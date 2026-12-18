@@ -9,8 +9,9 @@
 
 Теперь ID берётся у TEZ APP по номеру: метод accounts/lookup (тот же, что у карточки клиента ТП, договор —
 docs/API_REQ_TEZ_ACCOUNTS_2026-11-12.md). Пишется в dial_list_leads.driver_id так:
-  «123»         — аккаунт водителя  → https://admin.tezapp.org/admin/drivers/123
-  «client:456»  — на номере только аккаунт клиента → …/admin/clients/456
+  «123»         — аккаунт водителя  → https://tez-admin.tezapp.org/#/show-driver?detail=driver%3A123&view=overview
+  «client:456»  — на номере только аккаунт клиента → …/#/passengers?detail=passenger%3A456&view=overview
+(до 18.12.2026 ссылки вели в прежнюю админку admin.tezapp.org — /admin/drivers/123, /admin/clients/456).
 Колонка та же, что «ID водителя» у «Активации» (там — ID Яндекса, 32 hex): отделы разные, а ссылку
 (profile_url) из чужого вида не собрать — пройдут только цифры.
 
@@ -35,14 +36,16 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
+from client_cards import rules as card_rules
 from test_numbers import keys as test_keys
 
 log = logging.getLogger(__name__)
 
 PROFILE_TEZ = "tez"
-# Адрес админки — тот же, что у карточки клиента (client_cards/tez.py: TEZ_ADMIN_URL).
+# Адрес админки и вид ссылок — те же, что у карточки клиента (client_cards/rules.py: account_url,
+# client_cards/tez.py: TEZ_ADMIN_URL).
 ADMIN_URL_ENV = "TEZ_ADMIN_URL"
-DEFAULT_ADMIN_URL = "https://admin.tezapp.org"
+DEFAULT_ADMIN_URL = card_rules.DEFAULT_ADMIN_URL
 CLIENT_PREFIX = "client:"
 KIND_DRIVER, KIND_CLIENT = "driver", "client"
 # Аккаунта на номере нет — переспросить через столько дней (водитель мог зарегистрироваться);
@@ -85,7 +88,7 @@ def decode(driver_id):
 
 
 def admin_url():
-    return (os.getenv(ADMIN_URL_ENV) or DEFAULT_ADMIN_URL).strip().rstrip("/") or DEFAULT_ADMIN_URL
+    return card_rules.admin_base(os.getenv(ADMIN_URL_ENV))
 
 
 def profile_url(driver_id, template=""):
@@ -98,7 +101,7 @@ def profile_url(driver_id, template=""):
     template = str(template or "").strip()
     if kind == KIND_DRIVER and template and "{driver_id}" in template:
         return template.replace("{driver_id}", str(number))
-    return f"{admin_url()}/admin/{'clients' if kind == KIND_CLIENT else 'drivers'}/{number}"
+    return card_rules.account_url(kind, number, admin_url()) or ""
 
 
 def pick_account(accounts):

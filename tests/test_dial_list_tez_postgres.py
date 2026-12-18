@@ -515,17 +515,17 @@ def test_tez_app_account_opens_the_driver_or_client_in_the_admin(env, monkeypatc
     assert env.one("SELECT tez_account_error FROM dial_list_leads WHERE phone_norm = '77010000004'")[0] == \
         'TEZ APP не отвечает'
     items = {i["lead_id"]: i for i in env.svc.issue_next_portion(OPERATOR, phone_version=GUARDED)["portion"]["items"]}
-    assert items[ids['77010000001']]["driver"]["profile_url"] == 'https://admin.tezapp.org/admin/drivers/123'
-    assert items[ids['77010000002']]["driver"]["profile_url"] == 'https://admin.tezapp.org/admin/clients/456'
+    assert items[ids['77010000001']]["driver"]["profile_url"] == 'https://tez-admin.tezapp.org/#/show-driver?detail=driver%3A123&view=overview'
+    assert items[ids['77010000002']]["driver"]["profile_url"] == 'https://tez-admin.tezapp.org/#/passengers?detail=passenger%3A456&view=overview'
     assert items[ids['77010000003']]["driver"]["profile_url"] == ''
     # Идущий звонок несёт ту же ссылку (окно итога открывается во время разговора).
     asg = env.one("SELECT id FROM dial_list_assignments WHERE lead_id = %s", (ids['77010000001'],))[0]
     env.svc.start_call(OPERATOR, asg, operator_status='outbound')
     active = env.svc.get_state(OPERATOR, phone_version=GUARDED)["active_attempt"]
-    assert active["driver"]["profile_url"] == 'https://admin.tezapp.org/admin/drivers/123'
+    assert active["driver"]["profile_url"] == 'https://tez-admin.tezapp.org/#/show-driver?detail=driver%3A123&view=overview'
     # Журнал руководителя — та же ссылка.
     journal = {r["id"]: r for r in env.svc.leads_journal(TEZ)["items"]}
-    assert journal[ids['77010000002']]["profile_url"] == 'https://admin.tezapp.org/admin/clients/456'
+    assert journal[ids['77010000002']]["profile_url"] == 'https://tez-admin.tezapp.org/#/passengers?detail=passenger%3A456&view=overview'
     assert journal[ids['77010000003']]["profile_url"] == ''
 
 
