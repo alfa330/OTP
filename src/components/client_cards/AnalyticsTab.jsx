@@ -17,7 +17,7 @@ import { AlarmClock, BarChart3 } from 'lucide-react';
 import InfoHint from '../common/InfoHint';
 import IosDateRangePicker from '../ui/DateRangePicker';
 import { IosSegmented, iosBtnSecondary, iosCard } from '../ui/ios';
-import { almatyToday, errorText, fmtDuration, periodPreset } from './cardRules';
+import { DIRECTION_FILTERS, almatyToday, errorText, fmtDuration, periodPreset } from './cardRules';
 import { periodPresets } from './JournalTab';
 import { EmptyState, Spinner } from './ui';
 
@@ -46,14 +46,17 @@ const Tile = ({ label, value, sub = '', hint = '', alert = false }) => (
 
 const COLUMNS = 'grid-cols-[minmax(160px,1.6fr)_repeat(9,minmax(76px,1fr))]';
 
-export default function AnalyticsTab({ api, departmentId, toast }) {
+export default function AnalyticsTab({ api, departmentId, toast, directions = false }) {
     const [range, setRange] = useState(() => periodPreset('month', almatyToday()));
+    // Входящие и исходящие звонки (18.12.2026) — фильтром; '' — все.
+    const [direction, setDirection] = useState('');
     const [group, setGroup] = useState(GROUPS[0].value);
     const [data, setData] = useState(null);
     const [failed, setFailed] = useState('');
     const [loading, setLoading] = useState(false);
 
-    const params = useMemo(() => ({ department_id: departmentId, from: range.from, to: range.to }), [departmentId, range]);
+    const params = useMemo(() => ({ department_id: departmentId, from: range.from, to: range.to,
+        direction: direction || undefined }), [departmentId, range, direction]);
 
     const load = useCallback(async () => {
         setLoading(true);
@@ -81,7 +84,12 @@ export default function AnalyticsTab({ api, departmentId, toast }) {
             <div className="flex flex-wrap items-center gap-2">
                 <IosDateRangePicker from={range.from} to={range.to} max={almatyToday()} presets={periodPresets()}
                                     onChange={({ from, to }) => { if (from && to) setRange({ from, to }); }} />
-                <span className="text-[12.5px] text-slate-500">запросы, созданные за период</span>
+                {directions && (
+                    <IosSegmented value={direction} options={DIRECTION_FILTERS} onChange={setDirection} ariaLabel="Какие звонки"
+                                  className="h-9" />
+                )}
+                {/* Пояснение к периоду — у правого края: ряд от края до края, как во вкладках рядом (18.12.2026). */}
+                <span className="text-[12.5px] text-slate-500 sm:ml-auto">Считаются запросы, созданные за период</span>
             </div>
 
             {failed && !data && (

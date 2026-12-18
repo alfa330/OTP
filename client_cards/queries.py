@@ -185,10 +185,11 @@ def user_department_id(cursor, user_id):
 # ─── Причины обращения ───────────────────────────────────────────────────────
 
 def categories(cursor, department_id, *, include_inactive=False):
-    """Справочник причин деревом любой глубины: [{id, title, audience, is_active, used, children}].
+    """Справочник причин деревом любой глубины: [{id, title, audience, direction, is_active, used, children}].
 
     audience — чья причина: водителя, клиента или третьего лица (rules.AUDIENCES); ветки
-    приходят одним списком, основные причины каждой — в своём порядке.
+    приходят одним списком, основные причины каждой — в своём порядке. direction — дерево
+    входящих или исходящих звонков (18.12.2026): оба приходят одним списком, делит экран.
 
     used — в скольких обращениях стоит причина или любая её подтема: такую нельзя
     удалить, только скрыть, и редактор говорит это до нажатия, а не ошибкой после.
@@ -199,14 +200,15 @@ def categories(cursor, department_id, *, include_inactive=False):
                (SELECT COUNT(*) FROM client_card_topics t WHERE t.subcategory_id = c.id)
                + (SELECT COUNT(*) FROM client_card_topics t
                    WHERE t.category_id = c.id AND t.subcategory_id IS NULL),
-               c.audience
+               c.audience, c.direction
           FROM client_card_categories c
          WHERE c.department_id = %s
          ORDER BY c.position, c.id
     """, (int(department_id),))
     nodes, parents = {}, []
-    for cat_id, parent_id, title, is_active, position, used, audience in cursor.fetchall():
+    for cat_id, parent_id, title, is_active, position, used, audience, direction in cursor.fetchall():
         nodes[int(cat_id)] = {'id': int(cat_id), 'title': title, 'audience': audience,
+                              'direction': direction or rules.DIRECTION_IN,
                               'is_active': bool(is_active), 'position': int(position),
                               'used': int(used or 0), 'children': []}
         parents.append((int(cat_id), int(parent_id) if parent_id is not None else None))
@@ -241,13 +243,13 @@ def category_index(cursor, department_id):
         SELECT c.id, c.parent_id, c.is_active, c.title,
                EXISTS (SELECT 1 FROM client_card_categories k
                         WHERE k.parent_id = c.id AND k.is_active),
-               c.audience
+               c.audience, c.direction
           FROM client_card_categories c
          WHERE c.department_id = %s
     """, (int(department_id),))
     return {int(row[0]): {'parent_id': int(row[1]) if row[1] is not None else None,
                           'is_active': bool(row[2]), 'title': row[3], 'has_children': bool(row[4]),
-                          'audience': row[5]}
+                          'audience': row[5], 'direction': row[6] or rules.DIRECTION_IN}
             for row in cursor.fetchall()}
 
 
@@ -264,23 +266,26 @@ def get_category(cursor, category_id):
             'title': row[3], 'is_active': bool(row[4]), 'position': int(row[5])}
 
 
-def create_category(cursor, department_id, *, title, parent_id, by, now, audience=rules.AUDIENCE_DEFAULT):
+def create_category(cursor, department_id, *, title, parent_id, by, now, audience=rules.AUDIENCE_DEFAULT,
+                    direction=rules.DIRECTION_IN):
     """Новая причина — в конец своего уровня.
 
-    audience — чья причина (rules.AUDIENCES); у подтемы он всегда тот же, что у причины
-    над ней, присланное значение для неё не читается.
+    audience — чья причина (rules.AUDIENCES), direction — дерево входящих или исходящих звонков
+    (18.12.2026); у подтемы оба всегда те же, что у причины над ней, присланные значения для
+    неё не читаются.
     """
     cursor.execute("""
-        INSERT INTO client_card_categories (department_id, parent_id, title, audience, position,
+        INSERT INTO client_card_categories (department_id, parent_id, title, audience, direction, position,
                                             created_by, created_at, updated_at)
         VALUES (%(dep)s, %(parent)s, %(title)s,
                 COALESCE((SELECT audience FROM client_card_categories WHERE id = %(parent)s), %(audience)s),
+                COALESCE((SELECT direction FROM client_card_categories WHERE id = %(parent)s), %(direction)s),
                 (SELECT COALESCE(MAX(position), 0) + 1 FROM client_card_categories
                   WHERE department_id = %(dep)s AND parent_id IS NOT DISTINCT FROM %(parent)s),
                 %(by)s, %(now)s, %(now)s)
         RETURNING id
     """, {'dep': int(department_id), 'parent': parent_id, 'title': title, 'audience': audience,
-          'by': by, 'now': now})
+          'direction': direction if direction in rules.DIRECTIONS else rules.DIRECTION_IN, 'by': by, 'now': now})
     return int(cursor.fetchone()[0])
 
 
@@ -764,14 +769,18 @@ def history(cursor, department_id, *, account_id=None, phone=None, search=None, 
 
 
 def journal(cursor, department_id, *, operator_id=None, date_from=None, date_to=None, category_id=None,
-            state=None, search=None, now=None, before_id=None, limit=50):
-    """Журнал обращений отдела для портала. operator_id — «только мои» у оператора.
+            state=None, search=None, now=None, before_id=None, limit=50, direction=None):
+    """Журнал обращений отдела для портала. operator_id — «только мои» у оператора;
+    direction — только входящие или только исходящие звонки (18.12.2026).
 
     state: done — заполненные, pending — не заполненные (звонок кончился или завис).
     category_id — причина любого уровня: в журнал попадают и карточки с её подтемами.
     """
     params = {'dep': int(department_id), 'limit': int(limit) + 1}
     where = ["c.department_id = %(dep)s", "c.status <> 'void'"]
+    if direction in rules.DIRECTIONS:
+        params['direction'] = direction
+        where.append("c.direction = %(direction)s")
     if operator_id:
         params['operator'] = int(operator_id)
         where.append("c.operator_id = %(operator)s")
@@ -1130,7 +1139,9 @@ _REQUEST_COLUMNS = ('id', 'department_id', 'card_id', 'destination_id', 'destina
                     # 17.12.2026: своя причина запроса (запрос на каждую причину карточки).
                     'topic_category_id', 'topic_subcategory_id',
                     # 18.12.2026: источник (звонок или чат Тез), ключ партнёра, его номер и чат.
-                    'source', 'source_ref', 'external_id', 'partner_key_id')
+                    'source', 'source_ref', 'external_id', 'partner_key_id',
+                    # 18.12.2026: направление звонка карточки — входящие и исходящие раздельно.
+                    'direction')
 # Участники (присоединившиеся) — подзапросом: по ним решаются права (access.is_participant).
 _REQUEST_SELECT = (', '.join('r.' + column for column in _REQUEST_COLUMNS)
                    + ", ARRAY(SELECT p.user_id FROM client_card_request_participants p"
@@ -1158,7 +1169,7 @@ def _request(row):
 def create_request(cursor, *, department_id, card_id, destination, body, account_id, phone, topic_title,
                    by, by_name, now, request_type=None, fields=None, order_number=None, city=None,
                    accept_due_at=None, resolve_due_at=None, topic=None, source=rules.SOURCE_CARD,
-                   partner_key_id=None, external_id=None, source_ref=None):
+                   partner_key_id=None, external_id=None, source_ref=None, direction=rules.DIRECTION_IN):
     """Новый запрос — в первую колонку доски. destination None — только на доске: в
     Telegram ему уходить некуда (доставка 'none'); с отделом без Telegram-группы — тоже.
 
@@ -1166,6 +1177,7 @@ def create_request(cursor, *, department_id, card_id, destination, body, account
     полей, номер заказа, город обратившегося, когда запрос должны принять и решить.
     source, partner_key_id, external_id, source_ref — откуда запрос (18.12.2026): из карточки
     звонка или из чата Тез через API партнёра, его номер у партнёра и сам чат.
+    direction — входящий или исходящий звонок карточки (18.12.2026); у чата Тез — входящий.
     """
     destination = destination or {}
     request_type = request_type or {}
@@ -1177,9 +1189,9 @@ def create_request(cursor, *, department_id, card_id, destination, body, account
                                           type_id, type_title, fields, order_number, city,
                                           accept_due_at, resolve_due_at, topic_category_id, topic_subcategory_id,
                                           source, partner_key_id, external_id, source_ref,
-                                          last_message_at, created_at, updated_at)
+                                          direction, last_message_at, created_at, updated_at)
         VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                %s, %s, %s, %s, %s, %s)
+                %s, %s, %s, %s, %s, %s, %s)
         RETURNING id
     """, (int(department_id), card_id, destination.get('id'), destination.get('title'), body, account_id, phone,
           topic_title, by, by_name, destination.get('chat_id'), destination.get('chat_title'), delivery,
@@ -1187,7 +1199,8 @@ def create_request(cursor, *, department_id, card_id, destination, body, account
           json.dumps(fields or [], ensure_ascii=False), order_number, city, accept_due_at, resolve_due_at,
           (topic or {}).get('category_id'), (topic or {}).get('subcategory_id'),
           source or rules.SOURCE_CARD, partner_key_id, external_id,
-          json.dumps(source_ref, ensure_ascii=False) if source_ref else None, now, now, now))
+          json.dumps(source_ref, ensure_ascii=False) if source_ref else None,
+          direction if direction in rules.DIRECTIONS else rules.DIRECTION_IN, now, now, now))
     return int(cursor.fetchone()[0])
 
 
@@ -1306,7 +1319,8 @@ def _requests_where(department_ids, *, author_id=None, search=None, filters=None
         assignee             id ответственного или rules.ASSIGNEE_NONE — ещё не приняли;
         city                 город обратившегося;
         overdue              True — только просроченные сейчас;
-        source               rules.SOURCE_CARD | rules.SOURCE_TEZ_CHAT — откуда запрос.
+        source               rules.SOURCE_CARD | rules.SOURCE_TEZ_CHAT — откуда запрос;
+        direction            in | out — направление звонка карточки (18.12.2026).
     """
     params = {}
     where = [_visibility(params, department_ids=department_ids, queue_ids=queue_ids, viewer_id=viewer_id)]
@@ -1365,6 +1379,9 @@ def _requests_where(department_ids, *, author_id=None, search=None, filters=None
     if filters.get('overdue'):
         params['now'] = now or rules.now_almaty()
         where.append(_OVERDUE_NOW_SQL)
+    if filters.get('direction') in rules.DIRECTIONS:
+        params['direction'] = filters['direction']
+        where.append("r.direction = %(direction)s")
     text = str(search or '').strip()
     if text:
         digits = ''.join(ch for ch in text if ch.isdigit())
@@ -1984,7 +2001,8 @@ _ANALYTICS_GROUPS = {
 }
 
 
-def requests_analytics(cursor, department_ids, *, date_from, date_to, now, queue_ids=None, viewer_id=None):
+def requests_analytics(cursor, department_ids, *, date_from, date_to, now, queue_ids=None, viewer_id=None,
+                       direction=None):
     """Аналитика запросов, созданных за [date_from, date_to): итог и разрезы по отделам,
     типам и исполнителям (п. 9: «в разрезе отделов, типов запросов и исполнителей»).
 
@@ -2011,6 +2029,10 @@ def requests_analytics(cursor, department_ids, *, date_from, date_to, now, queue
     """
     base = (" FROM client_card_requests r LEFT JOIN client_card_destinations dst ON dst.id = r.destination_id"
             " WHERE " + visible + " AND r.created_at >= %(date_from)s AND r.created_at < %(date_to)s")
+    if direction in rules.DIRECTIONS:
+        # 18.12.2026: входящие и исходящие — раздельно.
+        params['direction'] = direction
+        base += " AND r.direction = %(direction)s"
     names = ('received', 'resolved', 'cancelled', 'open', 'overdue_now', 'overdue_ever', 'accept_median',
              'reply_median', 'resolve_median', 'reopens')
 
@@ -2228,6 +2250,22 @@ _PERIOD_WHERE = """
      WHERE c.department_id = %(dep)s AND c.status <> 'void'
        AND c.created_at >= %(from)s AND c.created_at < %(to)s
 """
+
+
+def _period_where(params, direction=None):
+    """_PERIOD_WHERE отчёта — и только одно направление звонков, если оно задано (18.12.2026)."""
+    if direction in rules.DIRECTIONS:
+        params['direction'] = direction
+        return _PERIOD_WHERE + "       AND c.direction = %(direction)s\n"
+    return _PERIOD_WHERE
+
+
+def _request_direction(params, direction=None):
+    """Условие на направление запросов отчёта (r.direction) или пусто."""
+    if direction in rules.DIRECTIONS:
+        params['direction'] = direction
+        return " AND r.direction = %(direction)s"
+    return ""
 # Сколько секунд ушло на карточку после конца звонка, и сдана ли она позже срока
 # постобработки. Карточку, сохранённую ещё во время разговора, в среднее не берём.
 _WRAPUP_AVG = """AVG(EXTRACT(EPOCH FROM (c.completed_at - c.ended_at)))
@@ -2302,7 +2340,7 @@ def topic_city_table(rows, index):
             'total': len({item for _node, item, _city in known}), 'unknown': unknown, 'tree': level(None)}
 
 
-def topics_by_city(cursor, department_id, *, date_from, date_to):
+def topics_by_city(cursor, department_id, *, date_from, date_to, direction=None):
     """Отчёт «Тематика по городам» (владелец, 17.12.2026, для главы Тез КЦ): обращения и запросы
     за период [date_from, date_to) — причина × город.
 
@@ -2316,19 +2354,19 @@ def topics_by_city(cursor, department_id, *, date_from, date_to):
         SELECT DISTINCT """ + _CHOSEN + """, c.id, COALESCE(c.city, '')
           FROM client_cards c
           JOIN client_card_topics t ON t.card_id = c.id
-    """ + _PERIOD_WHERE + " AND c.status = 'done'", params)
+    """ + _period_where(params, direction) + " AND c.status = 'done'", params)
     cards = [(int(node), int(card), city) for node, card, city in cursor.fetchall()]
     cursor.execute("""
         SELECT COALESCE(r.topic_subcategory_id, r.topic_category_id), r.id, COALESCE(r.city, '')
           FROM client_card_requests r
          WHERE r.department_id = %(dep)s AND r.created_at >= %(from)s AND r.created_at < %(to)s
-    """, params)
+    """ + _request_direction(params, direction), params)
     requests = [(int(node) if node is not None else None, int(request), city)
                 for node, request, city in cursor.fetchall()]
     return {'cards': topic_city_table(cards, index), 'requests': topic_city_table(requests, index)}
 
 
-def corrections_report(cursor, department_id, *, date_from, date_to, limit=2000):
+def corrections_report(cursor, department_id, *, date_from, date_to, limit=2000, direction=None):
     """Отчёт «Ошибки в категориях» (владелец, 17.12.2026): какие причины ООЗ исправила за
     операторами за период — для тренинга. {items, operators, pairs, total}.
 
@@ -2336,6 +2374,11 @@ def corrections_report(cursor, department_id, *, date_from, date_to, limit=2000)
     pairs — частые пары «выбрал → исправили на»."""
     params = {'dep': int(department_id), 'from': date_from, 'to': date_to, 'limit': int(limit)}
     period = " WHERE c.department_id = %(dep)s AND c.corrected_at >= %(from)s AND c.corrected_at < %(to)s"
+    own_requests = _request_direction(params, direction)
+    if own_requests:
+        # Исправление — у запроса: направление его звонка (18.12.2026).
+        period += (" AND EXISTS (SELECT 1 FROM client_card_requests dr"
+                   " WHERE dr.id = c.request_id AND dr.direction = %(direction)s)")
     cursor.execute("""
         SELECT c.id, c.request_id, c.operator_id, COALESCE(c.operator_name, ''), COALESCE(c.from_title, ''),
                c.to_title, COALESCE(c.corrected_by_name, ''), c.corrected_at
@@ -2351,7 +2394,7 @@ def corrections_report(cursor, department_id, *, date_from, date_to, limit=2000)
         SELECT c.operator_id, MAX(c.operator_name), COUNT(*),
                (SELECT COUNT(*) FROM client_card_requests r
                  WHERE r.department_id = %(dep)s AND r.created_by = c.operator_id
-                   AND r.created_at >= %(from)s AND r.created_at < %(to)s)
+                   AND r.created_at >= %(from)s AND r.created_at < %(to)s""" + own_requests + """)
           FROM client_card_category_corrections c""" + period + """
          GROUP BY c.operator_id
          ORDER BY 3 DESC, 2
@@ -2369,7 +2412,7 @@ def corrections_report(cursor, department_id, *, date_from, date_to, limit=2000)
     return {'items': items, 'operators': operators, 'pairs': pairs, 'total': sum(item['corrections'] for item in operators)}
 
 
-def report(cursor, department_id, *, date_from, date_to):
+def report(cursor, department_id, *, date_from, date_to, direction=None):
     """Отчёт по обращениям за период [date_from, date_to) — причины всех уровней, города.
 
     Считаются звонки, которые состоялись (не void). В разрезах по причинам и городам —
@@ -2379,6 +2422,8 @@ def report(cursor, department_id, *, date_from, date_to):
     без двойного счёта (reason_tree).
     """
     params = {'dep': int(department_id), 'from': date_from, 'to': date_to}
+    # 18.12.2026: отчёт входящих и исходящих — раздельно (direction), без него — оба вместе.
+    period = _period_where(params, direction)
 
     cursor.execute("""
         SELECT COUNT(*),
@@ -2393,7 +2438,7 @@ def report(cursor, department_id, *, date_from, date_to):
                """ + _LATE_COUNT + """,
                COUNT(*) FILTER (WHERE c.status = 'done' AND c.account_id IS NULL AND c.account_kind = 'none')
           FROM client_cards c
-    """ + _PERIOD_WHERE, params)
+    """ + period, params)
     row = cursor.fetchone()
     totals = {
         'calls': int(row[0] or 0), 'done': int(row[1] or 0), 'pending': int(row[2] or 0),
@@ -2409,7 +2454,7 @@ def report(cursor, department_id, *, date_from, date_to):
         SELECT DISTINCT """ + _CHOSEN + """, c.id
           FROM client_cards c
           JOIN client_card_topics t ON t.card_id = c.id
-    """ + _PERIOD_WHERE + " AND c.status = 'done'", params)
+    """ + period + " AND c.status = 'done'", params)
     chosen = [(int(node), int(card)) for node, card in cursor.fetchall()]
     categories_list = reason_tree(chosen, category_index(cursor, department_id))
 
@@ -2419,7 +2464,7 @@ def report(cursor, department_id, *, date_from, date_to):
     cursor.execute("""
         SELECT COALESCE(c.city, ''), COUNT(*)
           FROM client_cards c
-    """ + _PERIOD_WHERE + """ AND c.status = 'done'
+    """ + period + """ AND c.status = 'done'
            AND NOT (c.account_id IS NULL AND c.account_kind IS NOT DISTINCT FROM 'none')
          GROUP BY 1 ORDER BY 2 DESC, 1""", params)
     cities = [{'city': row[0], 'count': int(row[1])} for row in cursor.fetchall()]
@@ -2427,7 +2472,7 @@ def report(cursor, department_id, *, date_from, date_to):
     cursor.execute("""
         SELECT c.created_at::date, COUNT(*), COUNT(*) FILTER (WHERE c.status = 'done')
           FROM client_cards c
-    """ + _PERIOD_WHERE + " GROUP BY 1 ORDER BY 1", params)
+    """ + period + " GROUP BY 1 ORDER BY 1", params)
     days = [{'date': row[0], 'calls': int(row[1]), 'done': int(row[2])} for row in cursor.fetchall()]
 
     cursor.execute("""
@@ -2437,7 +2482,7 @@ def report(cursor, department_id, *, date_from, date_to):
                """ + _WRAPUP_AVG + """,
                """ + _LATE_COUNT + """
           FROM client_cards c
-    """ + _PERIOD_WHERE + " GROUP BY c.operator_id ORDER BY 3 DESC, 2", params)
+    """ + period + " GROUP BY c.operator_id ORDER BY 3 DESC, 2", params)
     operators = [{'id': int(row[0]), 'name': row[1] or '', 'calls': int(row[2]), 'done': int(row[3]),
                   'pending': int(row[4]), 'avg_wrapup_sec': _seconds(row[5]), 'late': int(row[6] or 0)}
                  for row in cursor.fetchall()]
@@ -2448,7 +2493,7 @@ def report(cursor, department_id, *, date_from, date_to):
                    FILTER (WHERE r.first_reply_at IS NOT NULL)
           FROM client_card_requests r
          WHERE r.department_id = %(dep)s AND r.created_at >= %(from)s AND r.created_at < %(to)s
-    """, params)
+    """ + _request_direction(params, direction), params)
     row = cursor.fetchone()
     requests = {'total': int(row[0] or 0), 'active': int(row[1] or 0),
                 'avg_first_reply_sec': _seconds(row[2])}

@@ -14,7 +14,8 @@ import { IosHint, IosSegmented, iosBtnSecondary, iosCard, iosGroupLabel } from '
 import { saveBlobResponse } from './download';
 import { CitiesReport, CorrectionsReport } from './ReportViews';
 import {
-    NO_ACCOUNT_LABEL as NO_ACCOUNT, almatyToday, errorText, fmtSeconds, fmtShare, periodPreset, reportReasonGroups,
+    DIRECTION_FILTERS, NO_ACCOUNT_LABEL as NO_ACCOUNT, almatyToday, errorText, fmtSeconds, fmtShare, periodPreset,
+    reportReasonGroups,
     reportReasonRows,
 } from './cardRules';
 import { periodPresets } from './JournalTab';
@@ -76,15 +77,18 @@ const REPORT_VIEWS = [
     { value: 'corrections', label: 'Ошибки в категориях' },
 ];
 
-export default function ReportTab({ api, departmentId, toast }) {
+export default function ReportTab({ api, departmentId, toast, directions = false }) {
     const [view, setView] = useState('cards');
     const [range, setRange] = useState(() => periodPreset('month', almatyToday()));
+    // Входящие и исходящие звонки (18.12.2026) — фильтром на все три отчёта и выгрузки; '' — все.
+    const [direction, setDirection] = useState('');
     const [data, setData] = useState(null);
     const [failed, setFailed] = useState('');
     const [open, setOpen] = useState(() => new Set());
     const [exporting, setExporting] = useState(false);
 
-    const params = useMemo(() => ({ department_id: departmentId, from: range.from, to: range.to }), [departmentId, range]);
+    const params = useMemo(() => ({ department_id: departmentId, from: range.from, to: range.to,
+        direction: direction || undefined }), [departmentId, range, direction]);
 
     const load = useCallback(async () => {
         try {
@@ -146,14 +150,22 @@ export default function ReportTab({ api, departmentId, toast }) {
 
     return (
         <div className="space-y-4">
-            <div className="flex flex-wrap items-center gap-2.5">
-                <IosSegmented value={view} options={REPORT_VIEWS} onChange={setView} ariaLabel="Какой отчёт" />
-                <IosDateRangePicker from={range.from} to={range.to} max={almatyToday()} presets={periodPresets()}
-                                    onChange={({ from, to }) => { if (from && to) setRange({ from, to }); }} />
-                <button type="button" onClick={exportXlsx} disabled={exporting || (view === 'cards' && (!data || !totals?.calls))}
-                        className={iosBtnSecondary}>
-                    {exporting ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />} Выгрузить в Excel
-                </button>
+            {/* Шапка отчёта — двумя рядами от края до края (владелец, 18.12.2026: «нужно сделать красиво и
+                аккуратно»): какой отчёт — во всю ширину; под ним период и «Какие звонки» слева, выгрузка справа. */}
+            <div className="space-y-2">
+                <IosSegmented value={view} options={REPORT_VIEWS} onChange={setView} ariaLabel="Какой отчёт" stretch />
+                <div className="flex flex-wrap items-center gap-2">
+                    <IosDateRangePicker from={range.from} to={range.to} max={almatyToday()} presets={periodPresets()}
+                                        onChange={({ from, to }) => { if (from && to) setRange({ from, to }); }} />
+                    {directions && (
+                        <IosSegmented value={direction} options={DIRECTION_FILTERS} onChange={setDirection} ariaLabel="Какие звонки"
+                                      className="h-9" />
+                    )}
+                    <button type="button" onClick={exportXlsx} disabled={exporting || (view === 'cards' && (!data || !totals?.calls))}
+                            className={`${iosBtnSecondary} sm:ml-auto`}>
+                        {exporting ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />} Выгрузить в Excel
+                    </button>
+                </div>
             </div>
 
             {view === 'cities' && <CitiesReport api={api} params={params} toast={toast} />}

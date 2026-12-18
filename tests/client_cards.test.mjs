@@ -1118,3 +1118,91 @@ test('звук: только когда «нового» стало больше
   chime.dispose();
   quiet.dispose();
 });
+
+// ─── Исходящие звонки (владелец, 18.12.2026) ─────────────────────────────────
+// «Без какого либо переключения, а просто пометка что это исход, так же фильтры нужные».
+
+test('18.12: у исходящих своё дерево причин; пока оно пустое — причины входящих', async () => {
+  const rules = await import('../src/components/client_cards/cardRules.js');
+  const tree = [
+    { id: 1, title: 'Заказы', audience: 'driver', children: [] }, // без признака — сервер до 18.12: входящие
+    { id: 2, title: 'Жалоба', audience: 'client', direction: 'in', children: [] },
+    { id: 3, title: 'Напоминание', audience: 'driver', direction: 'out', children: [] },
+  ];
+  const ids = (list) => list.map((node) => node.id);
+  assert.deepEqual(ids(rules.categoriesOfDirection(tree, 'in')), [1, 2]);
+  assert.deepEqual(ids(rules.categoriesOfDirection(tree, 'out')), [3]);
+  // Фильтр «Все» ('') — оба дерева.
+  assert.deepEqual(ids(rules.categoriesOfDirection(tree, '')), [1, 2, 3]);
+  // Исходящих ещё нет: карточка исходящего звонка берёт входящие, редактор настроек — нет.
+  assert.deepEqual(ids(rules.categoriesOfDirection(tree.slice(0, 2), 'out')), [1, 2]);
+  assert.deepEqual(rules.categoriesOfDirection(tree.slice(0, 2), 'out', { fallback: false }), []);
+  // Продолжение обращения переносит только причины дерева этого звонка.
+  assert.deepEqual(rules.topicsInTree([{ category_id: 1 }, { category_id: 3 }], rules.categoriesOfDirection(tree, 'out')),
+    [{ category_id: 3 }]);
+});
+
+test('18.12: в общих списках причин у двух деревьев — подпись направления, у одного — без неё', async () => {
+  const rules = await import('../src/components/client_cards/cardRules.js');
+  const tree = [
+    { id: 1, title: 'Запрос', audience: 'driver', direction: 'in', children: [] },
+    { id: 3, title: 'Запрос', audience: 'driver', direction: 'out', children: [] },
+  ];
+  assert.deepEqual(rules.reasonFilterOptions(tree).map((item) => item.label), ['Входящие · Запрос', 'Исходящие · Запрос']);
+  assert.deepEqual(rules.reasonLinkOptions(tree).map((item) => [item.label, item.name]),
+    [['Входящие · Запрос', 'Запрос'], ['Исходящие · Запрос', 'Запрос · исход']]);
+  assert.deepEqual(rules.reasonFilterOptions(rules.categoriesOfDirection(tree, 'out')).map((item) => item.label), ['Запрос']);
+});
+
+test('18.12: фильтр «Какие звонки» уходит серверу и считается среди выбранных фильтров', async () => {
+  const rules = await import('../src/components/client_cards/cardRules.js');
+  assert.deepEqual(rules.DIRECTION_FILTERS.map((item) => [item.value, item.label]),
+    [['', 'Все'], ['in', 'Входящие'], ['out', 'Исходящие']]);
+  assert.equal(rules.EMPTY_REQUEST_FILTERS.direction, '');
+  assert.equal(rules.requestListParams({ filters: { direction: 'out' } }).direction, 'out');
+  assert.equal('direction' in rules.requestListParams({ filters: { direction: '' } }), false);
+  assert.equal('direction' in rules.requestListParams({ filters: { direction: 'всё' } }), false);
+  assert.equal(rules.activeFilterCount({ direction: 'in' }), 1);
+  // Фильтр на виду — в число под «Ещё фильтры» он не входит.
+  assert.equal(rules.moreFilterCount({ direction: 'in' }), 0);
+});
+
+test('18.12: раздел не делится на «Входящие / Исходящие» — фильтр стоит в каждой вкладке', () => {
+  const app = source('../src/App.jsx');
+  assert.doesNotMatch(app, /client_cards_directions/);
+  for (const file of ['RequestsList.jsx', 'JournalTab.jsx', 'AnalyticsTab.jsx', 'ReportTab.jsx']) {
+    assert.match(source(`../src/components/client_cards/${file}`), /options=\{DIRECTION_FILTERS\}/, file);
+  }
+  // Карточка звонка в телефоне — по дереву своего направления.
+  assert.match(source('../src/client_card_embed/CallCard.jsx'), /categoriesOfDirection\(boot\.categories, card\.direction\)/);
+});
+
+test('18.12: фильтр направления и причины исходящих — только у сервера, который их понимает', () => {
+  // Сайт выходит раньше сервера: старый молча пропустил бы фильтр, а исходящую причину записал бы во входящие.
+  const view = source('../src/components/client_cards/ClientCardsView.jsx');
+  assert.match(view, /const directionsOn = Array\.isArray\(boot\?\.directions\)/);
+  assert.equal((view.match(/directions=\{directionsOn\}/g) || []).length, 4);
+  for (const file of ['RequestsList.jsx', 'JournalTab.jsx', 'AnalyticsTab.jsx', 'ReportTab.jsx']) {
+    const text = source(`../src/components/client_cards/${file}`);
+    assert.match(text, /directions = false/, file);
+    assert.match(text, /\{directions && \(\s*(<div[^>]*>\s*)?<IosSegmented value=\{(filters\.)?direction\}/, file);
+  }
+  const settings = source('../src/components/client_cards/SettingsTab.jsx');
+  assert.match(settings, /const directionsOn = Array\.isArray\(boot\.directions\)/);
+  assert.match(settings, /\{directionsOn && \(\s*<Section title="Причины исходящих звонков"/);
+  assert.match(settings, /title=\{directionsOn \? 'Причины входящих звонков' : 'Причины обращений'\}/);
+});
+
+test('18.12: новая причина и подтема сохраняются сами — по Enter и когда поле покинули, без кнопки', () => {
+  // Владелец: «пока не пропишешь нужную тему и не нажмешь + новый, он не сохраняется… чтобы все сохранялось автоматом».
+  const settings = source('../src/components/client_cards/SettingsTab.jsx');
+  const addLine = settings.slice(settings.indexOf('export function AddLine'), settings.indexOf('function ReasonNode'));
+  assert.ok(addLine.length > 200);
+  assert.match(addLine, /onBlur=\{submit\}/);
+  assert.match(addLine, /event\.key === 'Enter' && !event\.shiftKey/);
+  assert.doesNotMatch(addLine, /Добавить|<button/);
+  // Занято другим сохранением — набранное ждёт и уходит следом; не записалось — возвращается в поле.
+  assert.match(addLine, /if \(busy\) \{ queued\.current = true; return; \}/);
+  assert.match(addLine, /if \(!busy && queued\.current\) submit\(\)/);
+  assert.match(addLine, /setText\(\(now\) => \(now\.trim\(\) \? `\$\{raw\}\\n\$\{now\}` : raw\)\)/);
+});

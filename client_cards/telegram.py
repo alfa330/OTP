@@ -75,7 +75,7 @@ def account_line(account, admin_url=rules.DEFAULT_ADMIN_URL):
 def build_request_message(*, request_id, destination_title, body, account=None, phone=None,
                           topic_title=None, author_name=None, mentions=None,
                           admin_url=rules.DEFAULT_ADMIN_URL, type_title=None, fields=None, order_number=None,
-                          source_label=None):
+                          source_label=None, direction=None):
     """Исходное сообщение запроса в группу отдела (HTML Telegram).
 
     Первой строкой — о чём запрос (причина обращения), второй — номер ссылкой и кому
@@ -90,11 +90,13 @@ def build_request_message(*, request_id, destination_title, body, account=None, 
     title = ('<a href="%s">Запрос %s</a>' % (html.escape(link, quote=True), number)
              if link else 'Запрос %s' % number)
     lines = []
+    # Исходящий звонок (18.12.2026): группа отдела видит запросы обоих направлений вместе — с пометкой.
+    where = html.escape(str(destination_title or '')) + (' · исходящий звонок' if direction == rules.DIRECTION_OUT else '')
     if topic_title:
         lines.append('📨 <b>%s</b>' % html.escape(_clip(topic_title, 300)))
-        lines.append('%s · %s' % (title, html.escape(str(destination_title or ''))))
+        lines.append('%s · %s' % (title, where))
     else:
-        lines.append('📨 %s · %s' % (title, html.escape(str(destination_title or ''))))
+        lines.append('📨 %s · %s' % (title, where))
     if type_title:
         lines.append('<b>Тип:</b> %s' % html.escape(_clip(type_title, 160)))
     if source_label:

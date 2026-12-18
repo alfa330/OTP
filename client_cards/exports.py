@@ -85,6 +85,8 @@ REQUEST_COLUMNS = (
     ('Ответственный', 24), ('Оператор', 24), ('Итог / причина отмены', 44), ('Закрыт', 17),
     # 18.12.2026: откуда запрос — «Звонок» (карточка звонка) или «Чат Тез» (API партнёра).
     ('Источник', 14),
+    # 18.12.2026: входящий или исходящий — у ведущих запросы обоих направлений одной доской.
+    ('Направление', 14),
 )
 
 
@@ -113,6 +115,7 @@ def build_requests_workbook(rows, names, labels, *, department_name='', generate
             rules.stage_label(item.get('stage'), (labels or {}).get(item.get('department_id'))),
             item.get('assignee_name') or '', item.get('created_by_name') or '', item.get('resolution') or '',
             item.get('resolved_at'), rules.source_label(item.get('source')),
+            rules.DIRECTION_LABELS.get(item.get('direction'), rules.DIRECTION_LABELS[rules.DIRECTION_IN]),
         ]
         for column, value in enumerate(values, start=1):
             cell = sheet.cell(row=row_index, column=column, value=_clean(value))

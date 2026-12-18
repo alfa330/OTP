@@ -683,7 +683,7 @@ class ClientCardsService:
                     body=text, account_id=card['account_id'], phone=card['phone'], topic_title=topic_title,
                     by=ctx['user_id'], by_name=ctx['name'], now=now, request_type=request_type, fields=snapshot,
                     order_number=order, city=city, accept_due_at=rules.due_at(now, accept_min),
-                    resolve_due_at=rules.due_at(now, resolve_min), topic=topic)
+                    resolve_due_at=rules.due_at(now, resolve_min), topic=topic, direction=card.get('direction'))
                 # Первая строка переписки — сам запрос: он виден в нити и до доставки, а после
                 # неё получает номер сообщения в группе (по нему находится ответ).
                 queries.add_message(cursor, request_id=request_id, direction='out', now=now, body=text,
@@ -849,7 +849,8 @@ class ClientCardsService:
                 type_title=request.get('type_title'), fields=request.get('fields'),
                 order_number=request.get('order_number'),
                 source_label=(' · '.join(part for part in (rules.source_label(source), chat_title) if part)
-                              if source != rules.SOURCE_CARD else None))
+                              if source != rules.SOURCE_CARD else None),
+                direction=request.get('direction'))
             result, error, chat_id = self._send_following(
                 chat_id, lambda target: transport.send_message(target, text))
             now = self._now()
@@ -1657,9 +1658,10 @@ class ClientCardsService:
 
     # ─── Аналитика (IC-370, п. 9) ────────────────────────────────────────────
 
-    def analytics(self, ctx, department_id, *, date_from, date_to):
+    def analytics(self, ctx, department_id, *, date_from, date_to, direction=None):
         """Аналитика запросов отдела за период: тем, кто ведёт все его запросы, — по всему
-        отделу; руководителю отдела-получателя — по его отделам-получателям."""
+        отделу; руководителю отдела-получателя — по его отделам-получателям. direction — только
+        входящие или только исходящие (18.12.2026)."""
         if access.works_board(ctx, department_id):
             scope = {'department_ids': [int(department_id)], 'queue_ids': None}
         else:
@@ -1670,23 +1672,26 @@ class ClientCardsService:
             scope = {'department_ids': [], 'queue_ids': leads}
         with self._cursor() as cursor:
             return queries.requests_analytics(cursor, scope['department_ids'], queue_ids=scope['queue_ids'],
-                                              date_from=date_from, date_to=date_to, now=self._now())
+                                              date_from=date_from, date_to=date_to, now=self._now(),
+                                              direction=direction)
 
     # ─── Отчёты (17.12.2026) ─────────────────────────────────────────────────
 
-    def topics_by_city(self, ctx, department_id, *, date_from, date_to):
+    def topics_by_city(self, ctx, department_id, *, date_from, date_to, direction=None):
         """«Тематика по городам» — обращения и запросы (для главы Тез КЦ): руководителю отдела."""
         if not access.can_manage(ctx, department_id):
             raise CardError('Отчёт отдела вам не открыт', 'CLIENT_CARDS_FORBIDDEN', 403)
         with self._cursor() as cursor:
-            return queries.topics_by_city(cursor, department_id, date_from=date_from, date_to=date_to)
+            return queries.topics_by_city(cursor, department_id, date_from=date_from, date_to=date_to,
+                                          direction=direction)
 
-    def corrections(self, ctx, department_id, *, date_from, date_to):
+    def corrections(self, ctx, department_id, *, date_from, date_to, direction=None):
         """«Ошибки в категориях» — что ООЗ исправила за операторами (тренинг): руководителю отдела."""
         if not access.can_manage(ctx, department_id):
             raise CardError('Отчёт отдела вам не открыт', 'CLIENT_CARDS_FORBIDDEN', 403)
         with self._cursor() as cursor:
-            return queries.corrections_report(cursor, department_id, date_from=date_from, date_to=date_to)
+            return queries.corrections_report(cursor, department_id, date_from=date_from, date_to=date_to,
+                                              direction=direction)
 
     def export_requests(self, ctx, department_id, *, search=None, stage=None, status=None, filters=None,
                         sort=None, limit=5000):

@@ -13,9 +13,9 @@
  * Пояснения — под «i» у подписи, а не строкой под полем: они нужны один раз. «i» — общий InfoHint
  * портала: его пузырёк не режется краем карточки.
  */
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-    ArrowDown, ArrowUp, ChevronDown, Eye, EyeOff, Loader2, Pencil, Plus, Send, Trash2,
+    ArrowDown, ArrowUp, Check, ChevronDown, Eye, EyeOff, Loader2, Pencil, Plus, Send, Trash2,
 } from 'lucide-react';
 
 import InfoHint from '../common/InfoHint';
@@ -23,7 +23,10 @@ import CustomSelect from '../ui/CustomSelect';
 import { IosBadge, IosSegmented, IosToggle, iosBtnGhost, iosBtnSecondary, iosCard, iosGroupLabel, iosInput } from '../ui/ios';
 import TypeEditor, { SlaInput } from './TypeEditor';
 import { TezLinksSettings } from './TezLinks';
-import { AUDIENCES, audienceLabel, errorText, fmtMinutes, fmtWhen, pickedNames, reasonLinkOptions, reasonsOfAudience } from './cardRules';
+import {
+    AUDIENCES, audienceLabel, categoriesOfDirection, errorText, fmtMinutes, fmtWhen, pickedNames, reasonLinkOptions,
+    reasonsOfAudience,
+} from './cardRules';
 
 const Section = ({ title, hint = '', right = null, children }) => (
     <section className="space-y-1.5">
@@ -122,22 +125,67 @@ function NameRow({ item, busy, depth = 0, first, last, onRename, onMove, onToggl
     );
 }
 
-function AddLine({ placeholder, busy, onAdd, depth = 0 }) {
+/* Поле «новая причина», «новая подтема», «новый отдел» — сохраняется само (владелец, 18.12.2026: «пока не
+   пропишешь нужную тему и не нажмешь + новый, он не сохраняется… чтобы все сохранялось автоматом»): по Enter
+   и когда поле покинули — кликом в другое место, в соседнюю ветку, на другую вкладку. Кнопки «Добавить» нет,
+   как нет «Сохранить» у остальных настроек. Поле сразу пустеет под следующее название; не сохранилось —
+   текст возвращается в поле, а ошибка — тостом. Если в этот миг сохраняется другое, набранное ждёт и уходит
+   следом. Вставленный список — по строке на название. */
+const SAVED_MARK_MS = 2000;
+
+export function AddLine({ placeholder, busy, onAdd, depth = 0 }) {
     const [text, setText] = useState('');
+    // '' | 'saving' | 'saved' — отметка справа: что набранное записано.
+    const [status, setStatus] = useState('');
+    const latest = useRef('');
+    latest.current = text;
+    const sending = useRef(false);
+    const queued = useRef(false);
+    const savedTimer = useRef(null);
+    useEffect(() => () => clearTimeout(savedTimer.current), []);
     const submit = () => {
-        // Вставленный список — по строке на название.
-        const titles = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
-        if (!titles.length) return;
-        onAdd(titles).then((ok) => { if (ok) setText(''); });
+        const raw = latest.current;
+        const titles = raw.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+        if (!titles.length || sending.current) return;
+        // Идёт другое сохранение (раздел пишет по одному) — отправить, как только оно кончится.
+        if (busy) { queued.current = true; return; }
+        queued.current = false;
+        sending.current = true;
+        clearTimeout(savedTimer.current);
+        setStatus('saving');
+        setText('');
+        Promise.resolve(onAdd(titles)).then((ok) => {
+            if (ok) {
+                setStatus('saved');
+                savedTimer.current = setTimeout(() => setStatus(''), SAVED_MARK_MS);
+                return;
+            }
+            setStatus('');
+            // Не записалось: набранное — обратно в поле, ничего не теряется.
+            setText((now) => (now.trim() ? `${raw}\n${now}` : raw));
+        }, () => {
+            setStatus('');
+            setText((now) => (now.trim() ? `${raw}\n${now}` : raw));
+        }).finally(() => { sending.current = false; });
     };
+    useEffect(() => {
+        if (!busy && queued.current) submit();
+    });
     return (
-        <div className="flex items-start gap-2 py-2 pr-3" style={levelPad(depth)}>
-            <textarea value={text} rows={1} onChange={(event) => setText(event.target.value)} placeholder={placeholder}
-                      onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); submit(); } }}
-                      className={`${iosInput} min-h-[36px] flex-1 resize-none py-1.5`} />
-            <button type="button" onClick={submit} disabled={busy || !text.trim()} className={`${iosBtnSecondary} py-1.5`}>
-                <Plus size={14} /> Добавить
-            </button>
+        <div className="py-2 pr-3" style={levelPad(depth)} data-add-line="">
+            {/* Поле — во всю ширину, как строки над ним; отметка «Сохраняем… / Сохранено» — внутри поля у
+                правого края, на месте прежней кнопки: ряд не прыгает и не обрывается раньше края карточки. */}
+            <div className="relative">
+                <textarea value={text} rows={1} onChange={(event) => setText(event.target.value)} placeholder={placeholder}
+                          aria-label={placeholder} onBlur={submit}
+                          onKeyDown={(event) => { if (event.key === 'Enter' && !event.shiftKey) { event.preventDefault(); submit(); } }}
+                          className={`${iosInput} block min-h-[36px] w-full resize-none py-1.5 pr-28`} />
+                <span className={`pointer-events-none absolute right-3 top-0 flex h-9 items-center gap-1 text-[12px] ${
+                    status === 'saved' ? 'text-emerald-600' : 'text-slate-400'}`} role="status" aria-live="polite">
+                    {status === 'saving' && <><Loader2 size={13} className="animate-spin" aria-hidden="true" /> Сохраняем…</>}
+                    {status === 'saved' && <><Check size={13} aria-hidden="true" /> Сохранено</>}
+                </span>
+            </div>
         </div>
     );
 }
@@ -203,6 +251,8 @@ export default function SettingsTab({ api, boot, toast, onBoot, onReload }) {
     const [opened, setOpened] = useState(() => new Set());
     // Чьи причины открыты в редакторе: у водителей, клиентов и третьих лиц свои ветки.
     const [audience, setAudience] = useState(AUDIENCES[0].value);
+    // У причин исходящих звонков (18.12.2026) — свой выбор ветки.
+    const [outAudience, setOutAudience] = useState(AUDIENCES[0].value);
     const [provideId, setProvideId] = useState('');
 
     const run = async (name, work, apply) => {
@@ -246,7 +296,12 @@ export default function SettingsTab({ api, boot, toast, onBoot, onReload }) {
         move,
     };
     const reasonDepth = boot.limits?.category_depth || 5;
-    const reasons = reasonsOfAudience(boot.categories, audience);
+    // Входящие и исходящие звонки — свои деревья причин (18.12.2026), двумя блоками, без переключения.
+    const inCategories = categoriesOfDirection(boot.categories, 'in', { fallback: false });
+    const outCategories = categoriesOfDirection(boot.categories, 'out', { fallback: false });
+    // Причины исходящих — только у сервера, который их понимает (поле directions в boot): сайт выходит
+    // раньше сервера, старый записал бы исходящую причину во входящие.
+    const directionsOn = Array.isArray(boot.directions);
 
     const chatOptions = [{ value: '', label: 'Группа не выбрана' },
         ...(boot.chats || []).map((chat) => ({ value: String(chat.chat_id), label: chat.title }))];
@@ -257,21 +312,41 @@ export default function SettingsTab({ api, boot, toast, onBoot, onReload }) {
         .map((item) => ({ value: String(item.id), label: item.name }));
 
     // «Причины обращений» — и у ООЗ, которой открыта только эта часть настроек (17.12.2026).
+    const reasonTree = (direction, tree, who, setWho) => {
+        const reasons = reasonsOfAudience(tree, who);
+        return (
+            <>
+                {direction === 'out' && !tree.length && (
+                    <p className="px-1 text-[12.5px] text-slate-500">
+                        Причин исходящих звонков ещё нет — пока карточка исходящего звонка показывает причины входящих.
+                    </p>
+                )}
+                {reasons.map((category, index) => (
+                    <ReasonNode key={category.id} node={category} siblings={reasons} index={index} depth={0}
+                                parentId={null} maxDepth={reasonDepth} busy={Boolean(busy)} opened={opened}
+                                onOpen={toggleOpened} actions={reasonActions} />
+                ))}
+                <AddLine key={`${direction}:${who}`} busy={Boolean(busy)}
+                         placeholder={`Новая основная причина ${AUDIENCES.find((item) => item.value === who)?.whose}${direction === 'out' ? ' для исходящих звонков' : ''} — или вставьте список, по строке на причину`}
+                         onAdd={(titles) => run('category', () => api.createCategory({ department_id: departmentId, audience: who, direction, titles }), categoriesApply)} />
+            </>
+        );
+    };
     const reasonsSection = (
         <>
-        {/* ── Причины обращений ─────────────────────────────────────────── */}
-        <Section title="Причины обращений"
+        {/* ── Причины обращений: входящие и исходящие звонки ─────────────── */}
+        <Section title={directionsOn ? 'Причины входящих звонков' : 'Причины обращений'}
                  hint={`У водителей, клиентов и третьих лиц свои причины — переключатель справа. Оператор видит причины того, чей аккаунт выбран в карточке; если звонит не сам водитель или клиент, переключает на «Третье лицо»; если отмечено «Аккаунта нет», сам называет, кто звонит. Причины — дерево: основная причина (например, «Запрос», «Консультация», «Жалоба», «Предложение») → подтема → подтема подтемы, до ${reasonDepth} уровней; оператор выбирает последний уровень своей ветки. По причинам строятся отчёт и алерты. Скрытую причину оператор не видит вместе с её подтемами, но в прошлых обращениях она остаётся.`}
                  right={<IosSegmented size="xs" value={audience} options={AUDIENCES} onChange={setAudience} ariaLabel="Чьи причины" />}>
-            {reasons.map((category, index) => (
-                <ReasonNode key={category.id} node={category} siblings={reasons} index={index} depth={0}
-                            parentId={null} maxDepth={reasonDepth} busy={Boolean(busy)} opened={opened}
-                            onOpen={toggleOpened} actions={reasonActions} />
-            ))}
-            <AddLine key={audience} busy={Boolean(busy)}
-                     placeholder={`Новая основная причина ${AUDIENCES.find((item) => item.value === audience)?.whose} — или вставьте список, по строке на причину`}
-                     onAdd={(titles) => run('category', () => api.createCategory({ department_id: departmentId, audience, titles }), categoriesApply)} />
+            {reasonTree('in', inCategories, audience, setAudience)}
         </Section>
+        {directionsOn && (
+        <Section title="Причины исходящих звонков"
+                 hint="Своё дерево причин для исходящих звонков: карточка исходящего звонка в iCORE Phone показывает его, а пока оно пустое — причины входящих. Устроено так же: у водителей, клиентов и третьих лиц свои причины, основная причина → подтемы. Запросы по исходящим звонкам помечены «Исход», а в списках и отчётах их отбирает фильтр «Исходящие»."
+                 right={<IosSegmented size="xs" value={outAudience} options={AUDIENCES} onChange={setOutAudience} ariaLabel="Чьи причины исходящих звонков" />}>
+            {reasonTree('out', outCategories, outAudience, setOutAudience)}
+        </Section>
+        )}
         </>
     );
     // Правит только причины (ООЗ): остальные настройки отдела ему не открыты — их и не показываем.

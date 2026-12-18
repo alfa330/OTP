@@ -260,6 +260,8 @@ def public_request(item, accounts=None, admin_url=None, labels=None, viewer_id=N
         'topic_category_id': item.get('topic_category_id'), 'topic_subcategory_id': item.get('topic_subcategory_id'),
         # Присоединившиеся (17.12.2026): сколько их и среди них ли смотрящий.
         'participants_count': len(item.get('participant_ids') or ()),
+        # Направление звонка карточки (18.12.2026): у ведущих одна доска, у исходящих — пометка «Исход».
+        'direction': item.get('direction') or rules.DIRECTION_IN,
         'joined': viewer_id is not None and int(viewer_id) in {int(x) for x in item.get('participant_ids') or ()},
         # «Есть новое» для смотрящего: автору — ответ или статус, получателю — его уведомление.
         'fresh': bool((own and int(item.get('author_unread_count') or 0) > 0) or item.get('notice')),
@@ -515,6 +517,10 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
                 # запросы, — сотруднику его связи, руководителю — связи отдела (/partner/links).
                 'tez_links': bool(partner is not None
                                   and queries.department_code(cursor, department_id) == partner.department_code()),
+                # Входящие и исходящие звонки (18.12.2026): по этому полю сайт показывает фильтр
+                # «Входящие / Исходящие» и причины исходящих. Сайт выходит раньше сервера: старый
+                # сервер пропустил бы фильтр молча, а исходящую причину записал бы во входящие.
+                'directions': list(rules.DIRECTIONS),
             }
             if edit_categories and not edit_settings:
                 payload['limits'] = {'category_depth': rules.CATEGORY_MAX_DEPTH}
@@ -754,6 +760,15 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
         except ValueError:
             return None
 
+    def _direction():
+        """Направление раздела из адреса (18.12.2026): in | out; нет — оба вместе."""
+        return rules.normalize_direction(request.args.get('direction'))
+
+    def _with_direction(name):
+        """Название отдела в выгрузке — с направлением, если она только по нему: «Тез КЦ · исходящие»."""
+        direction = _direction()
+        return '%s · %s' % (name, rules.DIRECTION_TITLES[direction].lower()) if direction and name else name
+
     def _list_filters():
         """Фильтры списка «Запросы» из адреса. Неизвестное значение — фильтра нет."""
         date_from, date_to = _day(request.args.get('from')), _day(request.args.get('to'))
@@ -776,6 +791,8 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
             'overdue': request.args.get('overdue') in ('1', 'true'),
             # 18.12.2026: источник — «Звонок» (карточка) или «Чат Тез» (API партнёра).
             'source': request.args.get('source') if request.args.get('source') in rules.SOURCES else None,
+            # 18.12.2026: фильтр «Входящие / Исходящие» — направление звонка карточки.
+            'direction': _direction(),
         }
 
     def _request_detail(detail, delivery_error=None):
@@ -1020,6 +1037,8 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
             audience = rules.normalize_audience(data.get('audience'))
         except ValueError as error:
             return _bad(str(error), 'CLIENT_CARDS_BAD_AUDIENCE')
+        # Дерево входящих или исходящих звонков (18.12.2026); подтема берёт его у причины над собой.
+        direction = rules.normalize_direction(data.get('direction')) or rules.DIRECTION_IN
         now = rules.now_almaty()
         with db._get_cursor() as cursor:
             if parent_id is not None:
@@ -1032,7 +1051,7 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
                                 'CLIENT_CARDS_TOO_DEEP')
             for title in titles:
                 queries.create_category(cursor, department_id, title=title, parent_id=parent_id,
-                                        audience=audience, by=ctx['user_id'], now=now)
+                                        audience=audience, direction=direction, by=ctx['user_id'], now=now)
             return jsonify(_categories_payload(cursor, department_id)), 201
 
     @cards_route('/categories/<int:category_id>', methods=('PATCH', 'DELETE'))
@@ -1280,7 +1299,7 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
             return _bad('Аналитика по запросам вам не открыта', 'CLIENT_CARDS_FORBIDDEN', 403)
         date_from, date_to = _period()
         start, end = _bounds(date_from, date_to)
-        data = service.analytics(ctx, department_id, date_from=start, date_to=end)
+        data = service.analytics(ctx, department_id, date_from=start, date_to=end, direction=_direction())
         return jsonify(dict(data, **{'from': date_from.isoformat(), 'to': date_to.isoformat()}))
 
     @cards_route('/alerts/test', methods=('POST',))
@@ -1319,7 +1338,7 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
             cards, has_more = queries.journal(
                 cursor, department_id, operator_id=operator_id, date_from=start, date_to=end,
                 category_id=_int(request.args.get('category_id')), state=state,
-                search=request.args.get('q'), before_id=_int(request.args.get('before')))
+                search=request.args.get('q'), before_id=_int(request.args.get('before')), direction=_direction())
             names = queries.account_names(cursor, [card['account_id'] for card in cards])
             requests = queries.card_requests(cursor, [card['id'] for card in cards])
         admin_url = service.admin_url()
@@ -1341,9 +1360,9 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
         date_from, date_to = _period()
         start, end = _bounds(date_from, date_to)
         with db._get_cursor() as cursor:
-            data = queries.report(cursor, department_id, date_from=start, date_to=end)
+            data = queries.report(cursor, department_id, date_from=start, date_to=end, direction=_direction())
             names = queries.departments(cursor, [department_id])
-        return department_id, date_from, date_to, data, (names[0]['name'] if names else '')
+        return department_id, date_from, date_to, data, _with_direction(names[0]['name'] if names else '')
 
     @cards_route('/report')
     def client_cards_report(ctx):
@@ -1358,19 +1377,19 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
         start, end = _bounds(date_from, date_to)
         with db._get_cursor() as cursor:
             names = queries.departments(cursor, [department_id])
-        return department_id, date_from, date_to, start, end, (names[0]['name'] if names else '')
+        return department_id, date_from, date_to, start, end, _with_direction(names[0]['name'] if names else '')
 
     @cards_route('/report/cities')
     def client_cards_report_cities(ctx):
         """«Тематика по городам» (17.12.2026, для главы Тез КЦ): обращения и запросы, причина × город."""
         department_id, date_from, date_to, start, end, _name = _report_period(ctx)
-        data = service.topics_by_city(ctx, department_id, date_from=start, date_to=end)
+        data = service.topics_by_city(ctx, department_id, date_from=start, date_to=end, direction=_direction())
         return jsonify(dict(data, **{'from': date_from.isoformat(), 'to': date_to.isoformat()}))
 
     @cards_route('/report/cities/export')
     def client_cards_report_cities_export(ctx):
         department_id, date_from, date_to, start, end, name = _report_period(ctx)
-        data = service.topics_by_city(ctx, department_id, date_from=start, date_to=end)
+        data = service.topics_by_city(ctx, department_id, date_from=start, date_to=end, direction=_direction())
         stream = exports.build_cities_workbook(data, department_name=name, date_from=date_from, date_to=date_to,
                                                generated_by=ctx['name'], generated_at=rules.now_almaty())
         return send_file(stream, mimetype=XLSX_MIME, as_attachment=True,
@@ -1380,14 +1399,14 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
     def client_cards_report_corrections(ctx):
         """«Ошибки в категориях» (17.12.2026): что ООЗ исправила за операторами — для тренинга."""
         department_id, date_from, date_to, start, end, _name = _report_period(ctx)
-        data = service.corrections(ctx, department_id, date_from=start, date_to=end)
+        data = service.corrections(ctx, department_id, date_from=start, date_to=end, direction=_direction())
         data['items'] = [dict(item, corrected_at=_iso(item['corrected_at'])) for item in data['items']]
         return jsonify(dict(data, **{'from': date_from.isoformat(), 'to': date_to.isoformat()}))
 
     @cards_route('/report/corrections/export')
     def client_cards_report_corrections_export(ctx):
         department_id, date_from, date_to, start, end, name = _report_period(ctx)
-        data = service.corrections(ctx, department_id, date_from=start, date_to=end)
+        data = service.corrections(ctx, department_id, date_from=start, date_to=end, direction=_direction())
         stream = exports.build_corrections_workbook(data, department_name=name, date_from=date_from,
                                                     date_to=date_to, generated_by=ctx['name'],
                                                     generated_at=rules.now_almaty())

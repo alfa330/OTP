@@ -149,3 +149,10 @@ test('первый кадр вкладки: статусы, поиск и «за
   // Знает ли сервер фильтры, выяснится по его ответу: до него — ни периода, ни выпадашек.
   assert.doesNotMatch(html, /aria-label="Кто обращался"|aria-label="Порядок строк"|aria-label="Telegram-группа"/);
 });
+
+test('18.12: запросы обоих направлений в одном списке — у исходящего пометка «Исход»', () => {
+  const props = { userId: 60, staff: true, canMove: true, onOpen: noop, onOpenMenu: noop };
+  assert.match(text(render(RequestRow, { ...props, request: { ...REQUEST, direction: 'out' } })), /Исход/);
+  assert.doesNotMatch(text(render(RequestRow, { ...props, request: { ...REQUEST, direction: 'in' } })), /Исход/);
+  assert.doesNotMatch(text(render(RequestRow, { ...props, request: REQUEST })), /Исход/);
+});

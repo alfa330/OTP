@@ -28,8 +28,8 @@ import ReasonPicker from '../components/client_cards/ReasonPicker';
 import { AutoHeight, useAppear } from '../components/client_cards/motion';
 import {
     ACCOUNT_STATUS_CLASSES, AUDIENCES, NO_ACCOUNT_LABEL, accountOriginHint, accountRowLines, accountTitle,
-    callerOptions, cardAudience, errorText, fmtDate, looksLikeAccountLink, reasonsOfAudience, requestTitle,
-    tezNotice, toggleTopic, topicLabel, topicsOfAudience, topicsPayload,
+    callerOptions, cardAudience, categoriesOfDirection, errorText, fmtDate, looksLikeAccountLink, reasonsOfAudience,
+    requestTitle, tezNotice, toggleTopic, topicLabel, topicsOfAudience, topicsPayload,
 } from '../components/client_cards/cardRules';
 import { mainButtonLabel } from '../components/client_cards/cardRequestDraft';
 import CardRequests from './CardRequests';
@@ -308,10 +308,13 @@ export default function CallCard({
     // аккаунта; звонит не он сам — оператор переключает на «Третье лицо». При «Аккаунта нет»
     // звонящего называет оператор. Переключателя нет, когда выбирать не из чего.
     const accountKind = account?.kind || '';
-    const whoOptions = useMemo(() => callerOptions(boot.categories, accountKind), [boot.categories, accountKind]);
+    // Причины направления звонка (18.12.2026): у исходящих своё дерево, пока оно пустое — причины входящих.
+    const cardCategories = useMemo(() => categoriesOfDirection(boot.categories, card.direction),
+        [boot.categories, card.direction]);
+    const whoOptions = useMemo(() => callerOptions(cardCategories, accountKind), [cardCategories, accountKind]);
     const audience = cardAudience({
-        options: whoOptions, picked: callerKind, topics, categories: boot.categories, accountKind });
-    const reasons = useMemo(() => reasonsOfAudience(boot.categories, audience), [boot.categories, audience]);
+        options: whoOptions, picked: callerKind, topics, categories: cardCategories, accountKind });
+    const reasons = useMemo(() => reasonsOfAudience(cardCategories, audience), [cardCategories, audience]);
     // Аккаунт сменили с водителя на клиента (или наоборот) — причины чужой ветки уходят и с
     // экрана: сервер снял их с карточки в том же действии.
     useEffect(() => {
@@ -449,15 +452,15 @@ export default function CallCard({
                                 </div>
                             )}
                         </AutoHeight>
-                        {!boot.categories?.length && (
+                        {!cardCategories.length && (
                             <p className="text-[12.5px] text-slate-500">
                                 Причины ещё не заведены — их добавляет руководитель в разделе «Запросы КЦ» → «Настройки».
                             </p>
                         )}
-                        {boot.categories?.length > 0 && !audience && (
+                        {cardCategories.length > 0 && !audience && (
                             <p className="text-[12.5px] text-slate-500">Выберите, кто звонит, — у каждого свои причины.</p>
                         )}
-                        {boot.categories?.length > 0 && audience && !reasons.length && (
+                        {cardCategories.length > 0 && audience && !reasons.length && (
                             <p className="text-[12.5px] text-slate-500">
                                 Причины для {AUDIENCES.find((item) => item.value === audience)?.many} ещё не заведены — их добавляет руководитель в разделе «Запросы КЦ» → «Настройки».
                             </p>

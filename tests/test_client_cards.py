@@ -1369,3 +1369,16 @@ def test_line_operators_see_every_request_of_their_department():
     colleague = {'created_by': 31, 'department_id': TEZ, 'stage': 'in_work', 'assignee_id': None}
     assert access.can_view_request(anna, colleague) and not access.can_move_request(anna, colleague)
 
+
+
+def test_direction_from_address_and_outgoing_mark_in_group():
+    """«Запросы КЦ → Входящие / Исходящие» (владелец, 18.12.2026): направление из адреса; в группе отдела
+    запросы обоих направлений вместе — у запроса исходящего звонка пометка."""
+    assert [rules.normalize_direction(value) for value in ('in', ' OUT ', 'Out', '', None, 'both')] == [
+        'in', 'out', 'out', None, None, None]
+    text = telegram.build_request_message(request_id=15, destination_title='Финансы', body='Нет выплаты',
+                                          topic_title='Выплаты', direction='out')
+    assert text.split('\n')[1].endswith('Финансы · исходящий звонок')
+    plain = telegram.build_request_message(request_id=15, destination_title='Финансы', body='Нет выплаты',
+                                           topic_title='Выплаты', direction='in')
+    assert plain.split('\n')[1].endswith('Финансы') and 'исходящий' not in plain

@@ -40,14 +40,14 @@ import {
 
 import CustomSelect from '../ui/CustomSelect';
 import IosDateRangePicker from '../ui/DateRangePicker';
-import { IosMenuPopover, IosModal, iosBtnSecondary, iosCard } from '../ui/ios';
+import { IosSegmented, IosMenuPopover, IosModal, iosBtnSecondary, iosCard } from '../ui/ios';
 import { periodPresets } from './JournalTab';
 import { Thread } from './RequestsPanel';
 import {
-    CLOSED_STAGES, DESTINATION_NONE, EMPTY_REQUEST_FILTERS, KIND_FILTERS, REQUEST_SORTS, REQUEST_SORT_CREATED,
-    REQUEST_SORT_UPDATED, SOURCE_FILTERS, STAGE_OPEN, STAGE_TONES, activeFilterCount, almatyToday, appendRows,
-    applyRequest, assigneeOptions, dueInfo, errorText, fmtWhen, isChatRequest, isFreshFor, listDestinationFilter,
-    mergeRows, moreFilterCount, pageCursor, reasonFilterOptions,
+    CLOSED_STAGES, DESTINATION_NONE, DIRECTION_FILTERS, EMPTY_REQUEST_FILTERS, KIND_FILTERS, REQUEST_SORTS,
+    REQUEST_SORT_CREATED, REQUEST_SORT_UPDATED, SOURCE_FILTERS, STAGE_OPEN, STAGE_TONES, activeFilterCount, almatyToday,
+    appendRows, applyRequest, assigneeOptions, categoriesOfDirection, dueInfo, errorText, fmtWhen, isChatRequest,
+    isFreshFor, listDestinationFilter, mergeRows, moreFilterCount, pageCursor, reasonFilterOptions,
     requestListParams, requestPerson, requestTimers, shiftCounts, shortTopic, stageFilters, timerLine,
 } from './cardRules';
 import { saveBlobResponse } from './download';
@@ -168,6 +168,11 @@ const ChatMark = ({ request }) => (isChatRequest(request) ? (
         <MessagesSquare size={13} aria-hidden="true" />
     </span>
 ) : null);
+// Исходящий звонок (18.12.2026): запросы обоих направлений в одном списке — у исходящих пометка.
+const OutgoingMark = () => (
+    <span className="shrink-0 rounded-full bg-indigo-50 px-1.5 py-px text-[10.5px] font-medium text-indigo-700 ring-1 ring-inset ring-indigo-200"
+          title="Запрос по исходящему звонку">Исход</span>
+);
 
 export const RequestRow = ({ request, userId, staff, canMove, onOpen, onOpenMenu, onTake = null, taking = false, now = null }) => {
     // «Есть новое»: автору — ответ или статус, получателю — его уведомление (сервер: fresh).
@@ -176,6 +181,7 @@ export const RequestRow = ({ request, userId, staff, canMove, onOpen, onOpenMenu
     const topic = request.type_title || shortTopic(request.topic_title);
     const where = request.destination_title || '';
     const movable = request.can_move ?? canMove;
+    const outgoing = request.direction === 'out';
     const open = () => onOpen(request);
     return (
         <div role="button" tabIndex={0} onClick={open} data-request-row={request.id}
@@ -192,6 +198,7 @@ export const RequestRow = ({ request, userId, staff, canMove, onOpen, onOpenMenu
                     {fresh && <span className="h-2 w-2 shrink-0 rounded-full bg-blue-600" aria-label="Есть новое" />}
                     <span className="shrink-0 text-[13.5px] font-semibold tabular-nums text-slate-900">№{request.id}</span>
                     <ChatMark request={request} />
+                    {outgoing && <OutgoingMark />}
                     <span className="min-w-0 flex-1 truncate text-[12px] tabular-nums text-slate-500">{fmtWhen(request.created_at)}</span>
                     <StageCell request={request} canMove={movable} onOpenMenu={onOpenMenu} compact />
                 </div>
@@ -207,8 +214,10 @@ export const RequestRow = ({ request, userId, staff, canMove, onOpen, onOpenMenu
                 <div className="flex min-w-0 items-start gap-1.5">
                     {fresh && <span className="mt-[7px] h-2 w-2 shrink-0 rounded-full bg-blue-600" aria-label="Есть новое" />}
                     <div className="min-w-0">
-                        <div className="flex items-center gap-1 text-[13.5px] font-semibold tabular-nums text-slate-900">
-                            №{request.id} <ChatMark request={request} />
+                        <div className="flex items-center gap-1.5">
+                            <span className="text-[13.5px] font-semibold tabular-nums text-slate-900">№{request.id}</span>
+                            <ChatMark request={request} />
+                            {outgoing && <OutgoingMark />}
                         </div>
                         <div className="truncate text-[12px] tabular-nums text-slate-500">{fmtWhen(request.created_at)}</div>
                     </div>
@@ -243,7 +252,7 @@ const NO_IDS = [];
 export default function RequestsList({
     api, toast, departmentId = null, canMove = false, staff: staffView = null, userId = null, stages = [], categories = [],
     destinations: allDestinations = NO_IDS, seesAll = true, myQueueIds = NO_IDS, limits = null, focusRequestId = null,
-    onFocusHandled = null, onUnread = null, onOpenCard = null, canExport = false, sourceFilter = false,
+    onFocusHandled = null, onUnread = null, onOpenCard = null, canExport = false, sourceFilter = false, directions = false,
 }) {
     // Таймеры строк тикают раз в полминуты — без перечитывания списка.
     const [nowMs, setNowMs] = useState(() => Date.now());
@@ -476,8 +485,9 @@ export default function RequestsList({
     // Причина любого уровня: выбрали «Заказы» — в списке и запросы по всем её подтемам.
     const categoryOptions = useMemo(() => [
         { value: '', label: 'Все причины' },
-        ...reasonFilterOptions(categories).map((item) => ({ value: String(item.id), label: item.label })),
-    ], [categories]);
+        // Выбраны исходящие или входящие — и причины только их дерева.
+        ...reasonFilterOptions(categoriesOfDirection(categories, filters.direction)).map((item) => ({ value: String(item.id), label: item.label })),
+    ], [categories, filters.direction]);
     const destinationOptions = useMemo(() => [
         { value: '', label: 'Все отделы' },
         ...destinations.map((item) => ({ value: String(item.id), label: item.title })),
@@ -517,72 +527,88 @@ export default function RequestsList({
         <div className="space-y-3">
             <StageStrip items={strip} value={stage} onChange={setStage} />
 
-            <div className="flex flex-wrap items-center gap-2">
-                <label className="relative block w-full sm:w-60">
-                    <Search size={14} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" aria-hidden="true" />
-                    <input value={query} onChange={(event) => setQuery(event.target.value)}
-                           placeholder="Номер, телефон, ID, текст" aria-label="Поиск запросов"
-                           className="h-9 w-full rounded-xl bg-white pl-8 pr-8 text-[13px] text-slate-900 ring-1 ring-slate-200/70 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/70" />
-                    {query && (
-                        <button type="button" aria-label="Очистить поиск" onClick={() => setQuery('')}
-                                className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600">
-                            <X size={14} />
-                        </button>
-                    )}
-                </label>
-                {/* Фильтры: на компьютере — в один ряд с поиском, на телефоне — сеткой в две колонки
-                    (обёртка там сетка, а шире 640 px её нет: display: contents). На виду — период, отдел,
-                    исполнитель и «Просроченные»; остальные — по кнопке «Ещё фильтры». */}
-                {full && (
-                    <div className="grid w-full grid-cols-2 gap-2 sm:contents">
-                        <div className="min-w-0 [&>div>button]:w-full sm:[&>div>button]:w-auto">
-                            <IosDateRangePicker from={filters.from} to={filters.to} max={almatyToday()} presets={periodOptions()}
-                                                onChange={({ from, to }) => setFilters((prev) => ({ ...prev, from: from || '', to: to || '' }))} />
-                        </div>
-                        {destinationFilter.shown && (
-                            <CustomSelect variant="ios" value={filters.destinationId} onChange={setFilter('destinationId')}
-                                          options={destinationOptions} className="min-w-0 sm:w-44" ariaLabel="Отдел-получатель" />
-                        )}
-                        {staff && (
-                            <CustomSelect variant="ios" searchable value={filters.assignee} onChange={setFilter('assignee')}
-                                          options={peopleOptions} className="min-w-0 sm:w-48" ariaLabel="Исполнитель" />
-                        )}
-                        <button type="button" aria-pressed={Boolean(filters.overdue)}
-                                onClick={() => setFilters((prev) => ({ ...prev, overdue: !prev.overdue }))}
-                                className={`inline-flex h-9 items-center justify-center gap-1.5 rounded-xl px-3 text-[13px] font-medium ring-1 ring-inset transition active:scale-[0.98] ${
-                                    filters.overdue ? 'bg-rose-50 text-rose-700 ring-rose-200' : 'bg-white text-slate-600 ring-slate-200/70 hover:bg-slate-50'}`}>
-                            <AlarmClock size={14} aria-hidden="true" /> Просроченные
-                        </button>
-                        <button type="button" aria-expanded={moreOpen} onClick={() => setMoreOpen((prev) => !prev)}
-                                className={`inline-flex h-9 items-center justify-center gap-1.5 rounded-xl px-3 text-[13px] font-medium ring-1 ring-inset transition active:scale-[0.98] ${
-                                    moreOpen || hiddenPicked ? 'bg-blue-50 text-blue-700 ring-blue-200' : 'bg-white text-slate-600 ring-slate-200/70 hover:bg-slate-50'}`}>
-                            <SlidersHorizontal size={14} aria-hidden="true" /> Ещё фильтры
-                            {hiddenPicked > 0 && <span className="tabular-nums">· {hiddenPicked}</span>}
-                        </button>
-                        {filtered && (
-                            <button type="button" onClick={() => setFilters(EMPTY_REQUEST_FILTERS)}
-                                    className="justify-self-start rounded-lg px-2 py-1.5 text-[12.5px] font-medium text-blue-600 transition hover:bg-blue-50">
-                                Сбросить
+            {/* Фильтры — двумя рядами от края до края (владелец, 18.12.2026: «почему это не симметрично, нужно
+                сделать красиво и аккуратно»). Первый ряд: поиск (тянется на свободное место), период, «Какие звонки»
+                и отдел; второй: исполнитель, «Просроченные» и «Ещё фильтры» слева, порядок, выгрузка и «Обновить»
+                справа. На телефоне фильтры — сеткой в две колонки. Остальные фильтры — по кнопке «Ещё фильтры». */}
+            <div className="space-y-2">
+                <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                    <label className="relative block min-w-0 sm:flex-1">
+                        <Search size={14} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" aria-hidden="true" />
+                        <input value={query} onChange={(event) => setQuery(event.target.value)}
+                               placeholder="Номер, телефон, ID, текст" aria-label="Поиск запросов"
+                               className="h-9 w-full rounded-xl bg-white pl-8 pr-8 text-[13px] text-slate-900 ring-1 ring-slate-200/70 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500/70" />
+                        {query && (
+                            <button type="button" aria-label="Очистить поиск" onClick={() => setQuery('')}
+                                    className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600">
+                                <X size={14} />
                             </button>
                         )}
-                    </div>
-                )}
-                <div className="ml-auto flex w-full items-center gap-2 sm:w-auto">
+                    </label>
                     {full && (
-                        <CustomSelect variant="ios" value={sort} onChange={(value) => setSort(value || REQUEST_SORT_CREATED)}
-                                      options={REQUEST_SORTS} className="min-w-0 flex-1 sm:w-48 sm:flex-none" ariaLabel="Порядок строк" />
+                        <div className="grid grid-cols-2 gap-2 sm:flex sm:shrink-0 sm:items-center">
+                            <div className="min-w-0 [&>div>button]:w-full sm:[&>div>button]:w-auto">
+                                <IosDateRangePicker from={filters.from} to={filters.to} max={almatyToday()} presets={periodOptions()}
+                                                    onChange={({ from, to }) => setFilters((prev) => ({ ...prev, from: from || '', to: to || '' }))} />
+                            </div>
+                            {/* Входящие и исходящие звонки (18.12.2026) — фильтром, без деления раздела. */}
+                            {directions && (
+                                <div className="col-span-2 min-w-0 sm:col-span-1">
+                                    <IosSegmented value={filters.direction} options={DIRECTION_FILTERS} ariaLabel="Какие звонки" className="h-9"
+                                                  onChange={(value) => setFilters((prev) => ({ ...prev, direction: value || '' }))} />
+                                </div>
+                            )}
+                            {destinationFilter.shown && (
+                                <CustomSelect variant="ios" value={filters.destinationId} onChange={setFilter('destinationId')}
+                                              options={destinationOptions} className="col-span-2 min-w-0 sm:col-span-1 sm:w-44" ariaLabel="Отдел-получатель" />
+                            )}
+                        </div>
                     )}
-                    {/* Выгрузка списком (17.12.2026, для главы ООЗ) — с теми же фильтрами и поиском. */}
-                    {canExport && full && (
-                        <button type="button" onClick={exportList} disabled={exporting} title="Выгрузить в Excel с этими фильтрами"
-                                className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-xl bg-white px-3 text-[13px] font-medium text-slate-700 ring-1 ring-slate-200/70 transition hover:bg-slate-50 disabled:opacity-60">
-                            {exporting ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />} Выгрузить
+                </div>
+                <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                    {full && (
+                        <div className="grid grid-cols-2 gap-2 sm:flex sm:items-center">
+                            {staff && (
+                                <CustomSelect variant="ios" searchable value={filters.assignee} onChange={setFilter('assignee')}
+                                              options={peopleOptions} className="col-span-2 min-w-0 sm:col-span-1 sm:w-48" ariaLabel="Исполнитель" />
+                            )}
+                            <button type="button" aria-pressed={Boolean(filters.overdue)}
+                                    onClick={() => setFilters((prev) => ({ ...prev, overdue: !prev.overdue }))}
+                                    className={`inline-flex h-9 items-center justify-center gap-1.5 rounded-xl px-3 text-[13px] font-medium ring-1 ring-inset transition active:scale-[0.98] ${
+                                        filters.overdue ? 'bg-rose-50 text-rose-700 ring-rose-200' : 'bg-white text-slate-600 ring-slate-200/70 hover:bg-slate-50'}`}>
+                                <AlarmClock size={14} aria-hidden="true" /> Просроченные
+                            </button>
+                            <button type="button" aria-expanded={moreOpen} onClick={() => setMoreOpen((prev) => !prev)}
+                                    className={`inline-flex h-9 items-center justify-center gap-1.5 rounded-xl px-3 text-[13px] font-medium ring-1 ring-inset transition active:scale-[0.98] ${
+                                        moreOpen || hiddenPicked ? 'bg-blue-50 text-blue-700 ring-blue-200' : 'bg-white text-slate-600 ring-slate-200/70 hover:bg-slate-50'}`}>
+                                <SlidersHorizontal size={14} aria-hidden="true" /> Ещё фильтры
+                                {hiddenPicked > 0 && <span className="tabular-nums">· {hiddenPicked}</span>}
+                            </button>
+                            {filtered && (
+                                <button type="button" onClick={() => setFilters(EMPTY_REQUEST_FILTERS)}
+                                        className="justify-self-start rounded-lg px-2 py-1.5 text-[12.5px] font-medium text-blue-600 transition hover:bg-blue-50">
+                                    Сбросить
+                                </button>
+                            )}
+                        </div>
+                    )}
+                    <div className="flex w-full items-center gap-2 sm:ml-auto sm:w-auto">
+                        {full && (
+                            <CustomSelect variant="ios" value={sort} onChange={(value) => setSort(value || REQUEST_SORT_CREATED)}
+                                          options={REQUEST_SORTS} className="min-w-0 flex-1 sm:w-48 sm:flex-none" ariaLabel="Порядок строк" />
+                        )}
+                        {/* Выгрузка списком (17.12.2026, для главы ООЗ) — с теми же фильтрами и поиском. */}
+                        {canExport && full && (
+                            <button type="button" onClick={exportList} disabled={exporting} title="Выгрузить в Excel с этими фильтрами"
+                                    className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-xl bg-white px-3 text-[13px] font-medium text-slate-700 ring-1 ring-slate-200/70 transition hover:bg-slate-50 disabled:opacity-60">
+                                {exporting ? <Loader2 size={14} className="animate-spin" /> : <Download size={14} />} Выгрузить
+                            </button>
+                        )}
+                        <button type="button" onClick={() => load()} disabled={loading} aria-label="Обновить список" title="Обновить"
+                                className="ml-auto grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-white text-slate-500 ring-1 ring-slate-200/70 transition hover:text-slate-700 disabled:opacity-60">
+                            <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />
                         </button>
-                    )}
-                    <button type="button" onClick={() => load()} disabled={loading} aria-label="Обновить список" title="Обновить"
-                            className="ml-auto grid h-9 w-9 shrink-0 place-items-center rounded-xl bg-white text-slate-500 ring-1 ring-slate-200/70 transition hover:text-slate-700 disabled:opacity-60">
-                        <RefreshCw size={14} className={loading ? 'animate-spin' : ''} />
-                    </button>
+                    </div>
                 </div>
             </div>
 

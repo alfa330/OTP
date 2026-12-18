@@ -688,6 +688,10 @@ _ADDED_COLUMNS = [
     ('client_card_requests', 'external_id', 'VARCHAR(128)'),
     ('client_card_requests', 'source_ref', 'JSONB'),
     ('client_card_request_messages', 'via', 'VARCHAR(16)'),
+    # 18.12.2026: исходящее направление отдельно от входящего — у причин своё дерево, у запроса —
+    # направление звонка его карточки (списки, «Аналитика» и отчёты по нему).
+    ('client_card_categories', 'direction', "VARCHAR(8) NOT NULL DEFAULT 'in'"),
+    ('client_card_requests', 'direction', "VARCHAR(8) NOT NULL DEFAULT 'in'"),
 ]
 
 # Чем заполнить только что добавленный столбец у строк, живших до него: запросы, закрытые
@@ -699,6 +703,13 @@ _BACKFILL = {
                                    WHEN 'answered' THEN 'in_work' ELSE 'new' END,
                stage_changed_at = COALESCE(resolved_at, updated_at),
                stage_changed_by = resolved_by, stage_changed_by_name = resolved_by_name
+    """,
+    # Запросы, созданные до 18.12.2026, — с направлением звонка своей карточки.
+    ('client_card_requests', 'direction'): """
+        UPDATE client_card_requests r
+           SET direction = c.direction
+          FROM client_cards c
+         WHERE c.id = r.card_id AND c.direction <> r.direction
     """,
 }
 

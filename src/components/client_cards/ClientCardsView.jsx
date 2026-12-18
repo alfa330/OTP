@@ -122,6 +122,8 @@ export default function ClientCardsView({ apiBaseUrl, withAccessTokenHeader, sho
     // «Обращения» — руководителю и оператору с карточкой; ведущему доску своих обращений нет.
     const canJournal = boot?.can_journal !== false;
     const canAnalytics = Boolean(boot?.can_analytics);
+    // Сервер понимает фильтр «Входящие / Исходящие» и причины исходящих звонков (18.12.2026).
+    const directionsOn = Array.isArray(boot?.directions);
     const tabs = useMemo(() => [
         { value: 'requests', label: 'Запросы', count: boot?.unread_requests || undefined },
         canJournal && { value: 'journal', label: 'Обращения' },
@@ -192,6 +194,8 @@ export default function ClientCardsView({ apiBaseUrl, withAccessTokenHeader, sho
 
             {notifyOpen && <NotifyPanel api={api} toast={toast} tezLinks={Boolean(boot.tez_links)} />}
 
+            {/* Входящие и исходящие звонки (18.12.2026): фильтр «Входящие / Исходящие» — только у сервера, который
+                его понимает (поле directions в boot): сайт выходит раньше сервера, старый пропустил бы фильтр молча. */}
             {!notifyOpen && active === 'requests' && (
                 <RequestsList key={departmentId} api={api} toast={toast} departmentId={departmentId}
                               canMove={Boolean(boot.can_move)} staff={boot.staff ?? Boolean(boot.can_move)}
@@ -200,19 +204,20 @@ export default function ClientCardsView({ apiBaseUrl, withAccessTokenHeader, sho
                               seesAll={boot.sees_all_requests ?? true} myQueueIds={boot.my_queue_ids || []}
                               canExport={Boolean(boot.can_export)}
                               sourceFilter={Object.prototype.hasOwnProperty.call(boot, 'tez_links')}
+                              directions={directionsOn}
                               focusRequestId={focus} onFocusHandled={clearFocus} onOpenCard={setCardId}
                               onUnread={(count) => setBoot((prev) => (prev && prev.unread_requests !== count
                                   ? { ...prev, unread_requests: count } : prev))} />
             )}
             {!notifyOpen && active === 'analytics' && canAnalytics && (
-                <AnalyticsTab api={api} departmentId={departmentId} toast={toast} />
+                <AnalyticsTab api={api} departmentId={departmentId} toast={toast} directions={directionsOn} />
             )}
             {cardId && <CardDetail api={api} cardId={cardId} onClose={() => setCardId(null)} />}
             {!notifyOpen && active === 'journal' && (
-                <JournalTab api={api} departmentId={departmentId} categories={boot.categories} toast={toast}
+                <JournalTab api={api} departmentId={departmentId} categories={boot.categories} toast={toast} directions={directionsOn}
                             onOpenRequest={(id) => { setFocus(id); chooseTab('requests'); }} />
             )}
-            {!notifyOpen && active === 'report' && canManage && <ReportTab api={api} departmentId={departmentId} toast={toast} />}
+            {!notifyOpen && active === 'report' && canManage && <ReportTab api={api} departmentId={departmentId} toast={toast} directions={directionsOn} />}
             {!notifyOpen && active === 'settings' && settingsTab && (
                 <SettingsTab api={api} boot={boot} toast={toast} onBoot={mergeBoot} onReload={() => load(departmentId)} />
             )}

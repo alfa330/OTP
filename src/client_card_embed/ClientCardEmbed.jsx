@@ -38,9 +38,9 @@ import RequestsPanel from '../components/client_cards/RequestsPanel';
 import { createCardsApi } from '../components/client_cards/cardsApi';
 import { createRequestChime } from '../components/client_cards/requestSounds';
 import {
-    NO_ACCOUNT_LABEL, accountTitle, autoAccountId, autoPickWaitsForTez, errorText, eventIsForCall, fmtClock, fmtWhen,
-    parseCallMessage, pickBeforeTez,
-    topicLabel, topicsOfAudience, topicsPayload, wrapupLeft,
+    NO_ACCOUNT_LABEL, accountTitle, autoAccountId, autoPickWaitsForTez, categoriesOfDirection, errorText, eventIsForCall,
+    fmtClock, fmtWhen, parseCallMessage, pickBeforeTez,
+    topicLabel, topicsInTree, topicsOfAudience, topicsPayload, wrapupLeft,
 } from '../components/client_cards/cardRules';
 import { StateBadge } from '../components/client_cards/ui';
 import QrUnlockPanel from '../embed/QrUnlockPanel';
@@ -596,7 +596,9 @@ export default function ClientCardEmbed() {
         // (или «Третьего лица»): у водителей и клиентов они свои, а с одного номера звонят
         // и те и другие.
         const kind = now.bundle.account?.kind;
-        const inherited = kind ? topicsOfAudience(picked.topics, boot?.categories, kind) : picked.topics;
+        // И только из дерева причин этого звонка (18.12.2026): у входящих и исходящих они свои.
+        const own = topicsInTree(picked.topics, categoriesOfDirection(boot?.categories, now.bundle.card.direction));
+        const inherited = kind ? topicsOfAudience(own, boot?.categories, kind) : own;
         if (!now.bundle.card.topics.length && inherited.length) body.topics = topicsPayload(inherited);
         try {
             const { data } = await api.saveCard(now.bundle.card.id, body);

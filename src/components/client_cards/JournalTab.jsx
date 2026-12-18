@@ -13,7 +13,8 @@ import IosDateRangePicker from '../ui/DateRangePicker';
 import { IosBadge, IosSegmented, iosBtnSecondary, iosCard, iosInput } from '../ui/ios';
 import CardDetail from './CardDetail';
 import {
-    almatyToday, cardAccountText, errorText, fmtWhen, periodPreset, reasonFilterOptions, requestBadge, topicLabel,
+    DIRECTION_FILTERS, almatyToday, cardAccountText, categoriesOfDirection, errorText, fmtWhen, periodPreset,
+    reasonFilterOptions, requestBadge, topicLabel,
 } from './cardRules';
 import { EmptyState, Spinner, StateBadge } from './ui';
 
@@ -34,9 +35,11 @@ export const periodPresets = () => {
     ];
 };
 
-export default function JournalTab({ api, departmentId, categories, toast, onOpenRequest }) {
+export default function JournalTab({ api, departmentId, categories, toast, onOpenRequest, directions = false }) {
     const [range, setRange] = useState(() => periodPreset('week', almatyToday()));
     const [state, setState] = useState('');
+    // Входящие и исходящие звонки (18.12.2026) — фильтром; '' — все.
+    const [direction, setDirection] = useState('');
     const [categoryId, setCategoryId] = useState('');
     const [query, setQuery] = useState('');
     const [search, setSearch] = useState('');
@@ -52,8 +55,8 @@ export default function JournalTab({ api, departmentId, categories, toast, onOpe
 
     const params = useMemo(() => ({
         department_id: departmentId, from: range.from, to: range.to, state: state || undefined,
-        category_id: categoryId || undefined, q: search || undefined,
-    }), [departmentId, range, state, categoryId, search]);
+        category_id: categoryId || undefined, q: search || undefined, direction: direction || undefined,
+    }), [departmentId, range, state, categoryId, search, direction]);
 
     const load = useCallback(async () => {
         try {
@@ -85,22 +88,36 @@ export default function JournalTab({ api, departmentId, categories, toast, onOpe
     // У водителей, клиентов и третьих лиц причины свои — в подписи сказано, чья.
     const categoryOptions = useMemo(() => [
         { value: '', label: 'Все причины' },
-        ...reasonFilterOptions(categories).map((item) => ({ value: String(item.id), label: item.label })),
-    ], [categories]);
+        ...reasonFilterOptions(categoriesOfDirection(categories, direction)).map((item) => ({ value: String(item.id), label: item.label })),
+    ], [categories, direction]);
 
     return (
         <div className="space-y-3">
-            <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center">
-                <IosDateRangePicker from={range.from} to={range.to} max={almatyToday()} presets={periodPresets()}
-                                    onChange={({ from, to }) => { if (from && to) setRange({ from, to }); }} />
-                <IosSegmented value={state} options={STATE_OPTIONS} onChange={setState} ariaLabel="Какие обращения показать" />
-                <CustomSelect variant="ios" searchable value={categoryId} onChange={setCategoryId} options={categoryOptions}
-                              className="lg:w-64" ariaLabel="Причина обращения" />
-                <label className="relative block lg:flex-1">
-                    <Search size={14} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" aria-hidden="true" />
-                    <input value={query} onChange={(event) => setQuery(event.target.value)}
-                           placeholder="Телефон, ID аккаунта, причина, текст" className={`${iosInput} bg-white pl-8 ring-1 ring-slate-200/70`} />
-                </label>
+            {/* Фильтры — двумя рядами от края до края, как во вкладке «Запросы» (владелец, 18.12.2026: «нужно
+                сделать красиво и аккуратно»): поиск (тянется), период и «Какие звонки»; ниже — заполненность слева,
+                причина справа. На телефоне — столбиком. */}
+            <div className="space-y-2">
+                <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                    <label className="relative block min-w-0 sm:flex-1">
+                        <Search size={14} className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-slate-400" aria-hidden="true" />
+                        <input value={query} onChange={(event) => setQuery(event.target.value)}
+                               placeholder="Телефон, ID аккаунта, причина, текст" className={`${iosInput} bg-white pl-8 ring-1 ring-slate-200/70`} />
+                    </label>
+                    <div className="flex flex-wrap items-center gap-2 sm:shrink-0 sm:flex-nowrap">
+                        <IosDateRangePicker from={range.from} to={range.to} max={almatyToday()} presets={periodPresets()}
+                                            onChange={({ from, to }) => { if (from && to) setRange({ from, to }); }} />
+                        {directions && (
+                            <IosSegmented value={direction} options={DIRECTION_FILTERS} onChange={setDirection} ariaLabel="Какие звонки"
+                                          className="h-9" />
+                        )}
+                    </div>
+                </div>
+                <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                    <IosSegmented value={state} options={STATE_OPTIONS} onChange={setState} ariaLabel="Какие обращения показать"
+                                  className="h-9" />
+                    <CustomSelect variant="ios" searchable value={categoryId} onChange={setCategoryId} options={categoryOptions}
+                                  className="sm:w-64" ariaLabel="Причина обращения" />
+                </div>
             </div>
 
             {failed && (

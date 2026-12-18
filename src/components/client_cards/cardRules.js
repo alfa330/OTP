@@ -192,6 +192,52 @@ export const audienceLabel = (value) => AUDIENCES.find((item) => item.value === 
 // Причина без признака — из ответа сервера, который веток ещё не знает: это ветка водителей.
 const audienceOf = (node) => node?.audience || 'driver';
 
+// ─── Направление звонка (18.12.2026) ──────────────────────────────────────────
+// Входящие и исходящие звонки (18.12.2026): у исходящих своё дерево причин. Причина без признака —
+// из ответа сервера, который направлений ещё не знает: это дерево входящих.
+const directionOf = (node) => (node?.direction === 'out' ? 'out' : 'in');
+const DIRECTION_NAMES = { in: 'Входящие', out: 'Исходящие' };
+
+/** Фильтр «Какие звонки» в «Запросах», «Обращениях», «Аналитике» и «Отчёте» (владелец, 18.12.2026:
+ *  «без какого либо переключения, а просто пометка что это исход, так же фильтры нужные»). */
+// «Все», а не «Все звонки»: в списке запросов есть и запросы из чата Тез — у них направление входящее.
+export const DIRECTION_FILTERS = [
+    { value: '', label: 'Все' },
+    { value: 'in', label: 'Входящие' },
+    { value: 'out', label: 'Исходящие' },
+];
+
+/** Дерево причин одного направления — основные причины с этим direction. У исходящих, пока
+ *  их дерево пустое, — причины входящих (fallback; редактор настроек берёт без подмены).
+ *  direction пусто — оба дерева вместе (экран без деления на направления). */
+export const categoriesOfDirection = (categories, direction, { fallback = true } = {}) => {
+    const list = categories || [];
+    if (direction !== 'in' && direction !== 'out') return list;
+    const own = list.filter((node) => directionOf(node) === direction);
+    if (own.length || !fallback || direction === 'in') return own;
+    return list.filter((node) => directionOf(node) === 'in');
+};
+
+/** Причины из прошлого обращения — только из дерева этой карточки (у входящих и исходящих свои). */
+export const topicsInTree = (topics, tree) => {
+    const ids = new Set((tree || []).map((node) => node.id));
+    return (topics || []).filter((topic) => ids.has(topic.category_id));
+};
+
+/** Деревья причин списком: одно, если причины одного направления (подпись не нужна), иначе
+ *  входящие, потом исходящие — с подписью направления: названия в них повторяются. */
+const directionTrees = (categories) => {
+    const list = categories || [];
+    const out = list.filter((node) => directionOf(node) === 'out');
+    if (!out.length || out.length === list.length) {
+        return [{ direction: out.length ? 'out' : 'in', prefix: '', tree: list }];
+    }
+    return [
+        { direction: 'in', prefix: `${DIRECTION_NAMES.in} · `, tree: list.filter((node) => directionOf(node) === 'in') },
+        { direction: 'out', prefix: `${DIRECTION_NAMES.out} · `, tree: out },
+    ];
+};
+
 /** Основные причины одной ветки, в порядке справочника. */
 export const reasonsOfAudience = (categories, audience) => (
     (categories || []).filter((node) => audienceOf(node) === audience)
@@ -243,30 +289,32 @@ export const cardAudience = ({ options, picked = '', topics, categories, account
 
 /** Причины для фильтра журнала: [{id, label}] — ветки подряд. Когда причины есть не в
  *  одной ветке, подпись начинается с «Водитель ·» / «Клиент ·»: названия в них повторяются. */
-export const reasonFilterOptions = (categories) => {
-    const named = reasonAudiences(categories).length > 1;
+export const reasonFilterOptions = (categories) => directionTrees(categories).flatMap(({ prefix, tree }) => {
+    const named = reasonAudiences(tree).length > 1;
     return AUDIENCES.flatMap(({ value, label }) => (
-        flattenReasons(reasonsOfAudience(categories, value))
-            .map((item) => ({ id: item.id, label: named ? `${label} · ${item.label}` : item.label }))
+        flattenReasons(reasonsOfAudience(tree, value))
+            .map((item) => ({ id: item.id, label: `${prefix}${named ? `${label} · ` : ''}${item.label}` }))
     ));
-};
+});
 
 /** «Ветки причин» отдела и типа в «Настройках» (17.12.2026): все узлы дерева полными путями —
  *  [{value, label, name}]; label — для списка («Водитель · Запрос → L2 (ООЗ)»), name — коротко для
  *  поля («L2 (ООЗ) · водитель»): одинаковые названия у водителя и клиента так не путаются. */
-export const reasonLinkOptions = (categories) => {
-    const named = reasonAudiences(categories).length > 1;
+export const reasonLinkOptions = (categories) => directionTrees(categories).flatMap(({ direction, prefix, tree }) => {
+    const named = reasonAudiences(tree).length > 1;
     return AUDIENCES.flatMap(({ value, label }) => (
-        flattenReasons(reasonsOfAudience(categories, value)).map((item) => {
+        flattenReasons(reasonsOfAudience(tree, value)).map((item) => {
             const last = String(item.label).split(PATH_SEPARATOR).pop();
+            const short = named ? `${last} · ${label.toLowerCase()}` : last;
             return {
                 value: String(item.id),
-                label: named ? `${label} · ${item.label}` : item.label,
-                name: named ? `${last} · ${label.toLowerCase()}` : last,
+                label: `${prefix}${named ? `${label} · ` : ''}${item.label}`,
+                // Исходящие рядом с входящими (18.12.2026): короткое имя в поле — с пометкой.
+                name: prefix && direction === 'out' ? `${short} · исход` : short,
             };
         })
     ));
-};
+});
 
 /** Причины отчёта по веткам: [{audience, label, categories}] — только ветки с обращениями. */
 export const reportReasonGroups = (categories) => (
@@ -594,7 +642,7 @@ export const ASSIGNEE_ME = 'me';
 export const ASSIGNEE_NONE = 'none';
 export const EMPTY_REQUEST_FILTERS = Object.freeze({
     from: '', to: '', authorId: '', categoryId: '', kind: '', destinationId: '',
-    typeId: '', assignee: '', city: '', overdue: false, source: '',
+    typeId: '', assignee: '', city: '', overdue: false, source: '', direction: '',
 });
 export const KIND_FILTERS = [
     { value: '', label: 'Все аккаунты' },
@@ -644,6 +692,7 @@ export const requestListParams = ({ departmentId = null, stage = STAGE_ALL, sear
     if (picked.city) params.city = picked.city;
     if (picked.overdue) params.overdue = 1;
     if (picked.source) params.source = picked.source;
+    if (picked.direction === 'in' || picked.direction === 'out') params.direction = picked.direction;
     return params;
 };
 
@@ -651,7 +700,8 @@ export const requestListParams = ({ departmentId = null, stage = STAGE_ALL, sear
 export const activeFilterCount = (filters) => {
     const picked = { ...EMPTY_REQUEST_FILTERS, ...(filters || {}) };
     return [picked.from || picked.to, picked.authorId, picked.categoryId, picked.kind, picked.destinationId,
-        picked.typeId, picked.assignee, picked.city, picked.overdue, picked.source].filter(Boolean).length;
+        picked.typeId, picked.assignee, picked.city, picked.overdue, picked.source, picked.direction]
+        .filter(Boolean).length;
 };
 
 /** Сколько выбрано из фильтров под «Ещё фильтры» — число на самой кнопке, чтобы скрытый

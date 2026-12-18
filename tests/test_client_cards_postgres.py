@@ -16,7 +16,7 @@ import os
 import uuid
 from datetime import datetime, timedelta
 from io import BytesIO
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 import pytest
 from openpyxl import load_workbook
@@ -2444,7 +2444,7 @@ def test_api_management(api):
                                                                        'is_active': False})
     node = next(node for node in body['categories'] if node['id'] == account_id)
     assert node['children'][0] == {'id': sub_id, 'title': 'Блокировка аккаунта', 'audience': rules.KIND_DRIVER,
-                                   'is_active': False, 'position': 1, 'used': 0, 'children': []}
+                                   'direction': 'in', 'is_active': False, 'position': 1, 'used': 0, 'children': []}
     # Ветка клиентов: основная причина заводится со своим признаком, подтема берёт его у неё.
     status, body = api.post('/categories', user=HEAD, json={'title': 'Поездка', 'audience': rules.KIND_CLIENT})
     trip = body['categories'][-1]
@@ -3199,3 +3199,90 @@ def test_ic370_api_settings_types_and_actions(api):
     status, notify = api.put('/notify', user=EXEC_ONE, json={'kinds': ['overdue', 'bogus']})
     # Исполнитель Один — руководитель L2: просрочка ему доступна, выдуманный вид отброшен.
     assert status == 200 and notify['kinds'] == ['overdue'] and notify['has_telegram'] is True
+
+
+# ─── Входящие и исходящие (владелец, 18.12.2026) ─────────────────────────────
+
+def test_api_outgoing_direction_is_separate(api):
+    """Исходящие звонки (владелец, 18.12.2026: «такой же вид запросов только для исход направления и
+    отдельный отчёт по ним», затем «без какого либо переключения, а просто пометка что это исход, так же
+    фильтры нужные»): у исходящих своё дерево причин, запрос помнит направление звонка карточки; списки,
+    «Аналитика» и отчёты фильтруются по направлению, без фильтра — оба вместе; в группе отдела и в
+    выгрузке — пометка исходящего звонка."""
+    w = api.w
+    anna = w.ctx(ANNA)
+    # Сайт показывает фильтр и причины исходящих только у сервера, который их понимает.
+    assert api.get('', user=HEAD)[1]['directions'] == ['in', 'out']
+    # Своё дерево исходящих: основная причина с направлением, подтема берёт его у причины над собой.
+    status, body = api.post('/categories', user=HEAD, json={'title': 'Напоминание', 'direction': 'out'})
+    assert status == 201
+    remind = next(node for node in body['categories'] if node['title'] == 'Напоминание')
+    assert remind['direction'] == 'out'
+    status, body = api.post('/categories', user=HEAD, json={'titles': ['Не вышел на линию', 'Не отвечает'],
+                                                         'parent_id': remind['id'], 'direction': 'in'})
+    children = next(node for node in body['categories'] if node['id'] == remind['id'])['children']
+    assert [(node['title'], node['direction']) for node in children] == [('Не вышел на линию', 'out'),
+                                                                          ('Не отвечает', 'out')]
+    assert next(node for node in body['categories'] if node['id'] == w.orders)['direction'] == 'in'
+
+    # Входящий и исходящий звонки — по обращению и запросу в отдел с Telegram-группой.
+    inbound = _ready_card(w, anna, key='dir-in')
+    outbound = w.svc.open_call(anna, phone=OTHER_PHONE, direction='out', call_key='dir-out')['card']['id']
+    w.svc.call_event(anna, outbound, 'answered')
+    w.svc.attach_link(anna, outbound, 'https://tez-admin.tezapp.org/#/show-driver?detail=driver%3A12345&view=overview')
+    w.svc.save_card(anna, outbound, {'topics': [{'category_id': remind['id'], 'subcategory_id': children[0]['id']}]})
+    for card_id in (inbound, outbound):
+        w.svc.call_event(anna, card_id, 'ended')
+        w.svc.complete_card(anna, card_id)
+    in_request = api.post('/requests', json={'card_id': inbound, 'destination_id': w.finance,
+                                             'body': 'Входящий: нет заказов'})[1]['request']
+    out_request = api.post('/requests', json={'card_id': outbound, 'destination_id': w.finance,
+                                              'body': 'Исходящий: не вышел на линию'})[1]['request']
+    assert (in_request['direction'], out_request['direction']) == ('in', 'out')
+    roots = {message['text'].split('\n')[1] for message in w.outbox.messages if 'Запрос №' in message['text']}
+    assert any('Запрос №%d<' % out_request['id'] in line and line.endswith('Финансы · исходящий звонок')
+               for line in roots)
+    assert any('Запрос №%d<' % in_request['id'] in line and line.endswith('Финансы') for line in roots)
+
+    def ids(path, user=HEAD):
+        status, body = api.get(path, user=user)
+        assert status == 200, body
+        return {item['id'] for item in body['items']}
+
+    # Списки — по направлению пункта меню; без него — оба вместе (одна доска ведущего).
+    assert ids('/requests?status=active&direction=out') == {out_request['id']}
+    assert ids('/requests?status=active&direction=in') == {in_request['id']}
+    assert ids('/requests?status=active', user=BOARDER) == {in_request['id'], out_request['id']}
+    assert ids('/journal?direction=out') == {outbound}
+    assert ids('/journal?direction=in') == {inbound}
+    assert ids('/journal') == {inbound, outbound}
+
+    # Отчёты и «Аналитика» — тоже раздельно.
+    report = api.get('/report?direction=out', user=HEAD)[1]
+    assert (report['totals']['calls'], report['totals']['incoming'], report['totals']['outgoing']) == (1, 0, 1)
+    assert [node['title'] for node in report['categories']] == ['Напоминание']
+    assert report['requests']['total'] == 1
+    both = api.get('/report', user=HEAD)[1]
+    assert (both['totals']['incoming'], both['totals']['outgoing'], both['requests']['total']) == (1, 1, 2)
+    cities = api.get('/report/cities?direction=in', user=HEAD)[1]
+    assert (cities['cards']['total'], cities['requests']['total']) == (1, 1)
+    assert [node['title'] for node in cities['cards']['tree']] == ['Заказы']
+    assert api.get('/analytics?direction=out', user=HEAD)[1]['total']['received'] == 1
+    assert api.get('/analytics', user=HEAD)[1]['total']['received'] == 2
+
+    # Исправленная причина исходящего запроса — в «Ошибках» исходящих, не входящих.
+    status, fixed = api.post('/requests/%d/topic' % out_request['id'], user=HEAD,
+                             json={'category_id': remind['id'], 'subcategory_id': children[1]['id']})
+    assert status == 200 and fixed['request']['topic_title'] == 'Напоминание → Не отвечает'
+    assert api.get('/report/corrections?direction=out', user=HEAD)[1]['total'] == 1
+    corrected_in = api.get('/report/corrections?direction=in', user=HEAD)[1]
+    assert corrected_in['total'] == 0 and corrected_in['operators'] == []
+
+    # Выгрузки: название — с направлением; у списка запросов — колонка «Направление» после «Источника».
+    status, response = api.get('/report/cities/export?direction=out', user=HEAD)
+    assert status == 200 and 'исходящие' in unquote(response.headers['Content-Disposition'])
+    status, response = api.get('/requests/export', user=BOARDER)
+    sheet = load_workbook(BytesIO(response.get_data()))['Запросы']
+    assert (sheet['R1'].value, sheet['S1'].value) == ('Источник', 'Направление')
+    calls = {sheet.cell(row=row, column=1).value: sheet.cell(row=row, column=19).value for row in (2, 3)}
+    assert calls == {in_request['id']: 'Входящий', out_request['id']: 'Исходящий'}

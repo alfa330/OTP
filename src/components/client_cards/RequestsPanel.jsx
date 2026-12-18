@@ -24,9 +24,9 @@ import CustomSelect from '../ui/CustomSelect';
 import { IosSegmented, iosBtnGhost, iosBtnPrimary, iosBtnSecondary, iosInput } from '../ui/ios';
 import { resolveRequestFile } from './cardsApi';
 import {
-    CLOSED_STAGES, REQUEST_FILTERS, dueInfo, errorText, fieldValueText, fmtSize, fmtWhen, historyLine, isFreshFor, isMine,
-    quoteOf, reasonLeafOptions, requestLink, requestTimers, requestTitle, senderColor, sourceLine, topicFromValue,
-    uploadsProblem,
+    CLOSED_STAGES, REQUEST_FILTERS, categoriesOfDirection, dueInfo, errorText, fieldValueText, fmtSize, fmtWhen,
+    historyLine, isFreshFor, isMine, quoteOf, reasonLeafOptions, requestLink, requestTimers, requestTitle, senderColor,
+    sourceLine, topicFromValue, uploadsProblem,
 } from './cardRules';
 import { EmptyState, GrowingTextarea, PickedFiles, RequestBadge, Spinner } from './ui';
 
@@ -271,7 +271,9 @@ export function Thread({
         .filter((item) => !item.hidden || item.value === request?.stage)
         .map((item) => ({ value: item.value, label: item.label })), [stageList, request?.stage]);
     // Причины для «Исправить причину» — до ранних выходов: хуки идут в одном порядке на каждом рендере.
-    const reasonOptions = useMemo(() => reasonLeafOptions(categories), [categories]);
+    // Из дерева направления звонка запроса (18.12.2026): у исходящих свои причины.
+    const reasonOptions = useMemo(() => reasonLeafOptions(categoriesOfDirection(categories, request?.direction)),
+        [categories, request?.direction]);
 
     if (failed) {
         return (
