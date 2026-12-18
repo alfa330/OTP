@@ -23427,9 +23427,24 @@ def _ensure_imported_call_audio(imported_id, rec=None, again=False):
             logging.exception("binotel on-demand record fetch failed (imported_call=%s)", imported_id)
             return None
     if notes.endswith(':cdr'):
-        # Записи отдела продаж портал сам не достаёт: файловый сервер виден только из
-        # корпоративной сети, файл приносит мост по заказу (cdr_audio_jobs). Пока его
-        # нет — честное «запись ещё готовится», а не поход в Oktell по отделу. Заказ,
+        # Запись до переезда АТС (11.12.2026) мост не привезёт: новая станция её не писала. Она
+        # либо в архиве в облаке — тогда копия сразу, без моста, — либо её нет нигде (18.12.2026:
+        # мост завис, и журнал не открывал звонки за 7.12, лежавшие в архиве; cdr/before_move.py).
+        try:
+            from cdr import before_move, queries as cdr_queries
+            with db._get_cursor() as cursor:
+                job = cdr_queries.audio_job_for_imported(cursor, imported_id)
+            state, audio_path = before_move.settle(db, cdr_queries, job, _cdr_archived_audio,
+                                                    _cdr_copy_archived_audio, logging)
+            if state == 'done':
+                return audio_path
+            if state == 'missing':
+                return None
+        except Exception:
+            logging.exception("cdr archive lookup failed (imported_call=%s)", imported_id)
+        # Записи новой станции портал сам не достаёт: она пускает только адрес шлюза, файл
+        # приносит мост по заказу (cdr_audio_jobs). Пока его нет — честное «запись ещё
+        # готовится», а не поход в Oktell по отделу. Заказ,
         # сгоревший на отказах, при этом возвращается в очередь: причина (прокси, сервер
         # записей) к моменту, когда человек нажал «слушать», обычно уже устранена. А ждущий
         # своей очереди встаёт вперёд остальных: человек уже у экрана.

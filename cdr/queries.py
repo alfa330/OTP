@@ -1336,6 +1336,15 @@ def audio_job(cursor, job_id):
     return _audio_job_row(row) if row else None
 
 
+def audio_job_for_imported(cursor, imported_call_id):
+    """Заказ записи строки пула целиком (как audio_job) или None: журналу нужно не только его
+    состояние, но и сам заказ — записи до переезда АТС портал закрывает сам (cdr/before_move.py)."""
+    cursor.execute("SELECT " + ', '.join(_AUDIO_JOB_COLUMNS) +
+                   " FROM cdr_audio_jobs WHERE imported_call_id = %s", (int(imported_call_id),))
+    row = cursor.fetchone()
+    return _audio_job_row(row) if row else None
+
+
 def mark_audio_done(cursor, job_id, audio_path, audio_bytes):
     cursor.execute("""
         UPDATE cdr_audio_jobs

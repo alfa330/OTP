@@ -110,6 +110,7 @@ class _Queries:
         self.ordered = []
         self.claims = []
         self.queue = []
+        self.marks = []
         self.last_seen = '2026-12-15T14:10:40'
 
     def load_access_context(self, cursor, user_id):
@@ -140,6 +141,14 @@ class _Queries:
     def audio_job(self, cursor, job_id):
         return dict(self.job) if job_id == self.job['id'] else None
 
+    def mark_audio_done(self, cursor, job_id, audio_path, audio_bytes):
+        self.marks.append(('done', job_id, audio_path, audio_bytes))
+        self.job.update(status='done', audio_path=audio_path, error=None)
+
+    def mark_audio_failed(self, cursor, job_id, error, missing=False):
+        self.marks.append(('failed', job_id, error, missing))
+        self.job.update(status='missing' if missing else 'pending', error=error)
+
     def claim_audio_jobs(self, cursor, agent_id, limit=3):
         # queue — что очередь ответит на каждый взгляд по порядку: заказ или None («пусто»).
         self.claims.append((agent_id, limit))
@@ -159,7 +168,7 @@ class _RouteCase(unittest.TestCase):
         self.signed = []
         self.client = self.make_client()
 
-    def make_client(self, sign_audio='default', portal_url=PORTAL):
+    def make_client(self, sign_audio='default', portal_url=PORTAL, archived_audio=None, copy_archived_audio=None):
         def sign(audio_path):
             self.signed.append(audio_path)
             return 'https://storage.test/%s?sig=1' % audio_path
@@ -169,7 +178,8 @@ class _RouteCase(unittest.TestCase):
             build_cors_preflight_response=lambda: ('', 204),
             resolve_requester=lambda: (7, None, None),
             sign_audio=sign if sign_audio == 'default' else sign_audio,
-            audio_ttl_seconds=900, portal_url=portal_url))
+            audio_ttl_seconds=900, portal_url=portal_url,
+            archived_audio=archived_audio, copy_archived_audio=copy_archived_audio))
         app.config['TESTING'] = True
         return app.test_client()
 
@@ -256,6 +266,71 @@ class StateTests(_RouteCase):
 
     def test_unknown_order(self):
         self.assertEqual(self.state(99).status_code, 404)
+
+
+class BeforeMoveRouteTests(_RouteCase):
+    """Запись до переезда АТС (11.12.2026) — из архива сразу, без моста (cdr/before_move.py).
+
+    18.12.2026: мост завис, и старые записи ждали его без конца, хотя станция их не отдаст: до
+    переезда она их не писала, а в архиве в облаке они лежали."""
+
+    DEC7 = ('http://192.168.88.251/recordings/2026/12/07/'
+            'out-4242*+77015550001-6740-20261207-101500-1796600000.1.wav')
+    ARCHIVED = ('otp-freepbx-archive/2026/12/07/out-4242*+77015550001-6740-20261207-101500-1796600000.1.wav',
+                1103084)
+
+    def setUp(self):
+        super().setUp()
+        self.queries.touch['recording_url'] = self.DEC7
+        self.queries.job['recording_url'] = self.DEC7
+        self.asked = []
+        self.answer = self.ARCHIVED
+
+    def archive_client(self):
+        def archived_audio(recording_url):
+            self.asked.append(recording_url)
+            if isinstance(self.answer, Exception):
+                raise self.answer
+            return self.answer
+        return self.make_client(archived_audio=archived_audio,
+                                copy_archived_audio=lambda *args: self.fail('«Касаниям» копия не нужна'))
+
+    def test_click_plays_the_archive_at_once(self):
+        data = self.order(self.archive_client()).get_json()
+        self.assertEqual((data['state'], data['url']), ('ready', 'https://storage.test/%s?sig=1' % self.ARCHIVED[0]))
+        self.assertEqual(self.asked, [self.DEC7])
+        self.assertEqual(self.queries.marks, [('done', 31, self.ARCHIVED[0], 1103084)])
+        self.assertNotIn('bridge_connected', data, 'мост тут ни при чём — и молчащий не мешает')
+
+    def test_absent_everywhere_is_said_at_once(self):
+        self.answer = None
+        data = self.order(self.archive_client()).get_json()
+        self.assertEqual((data['state'], data['message']), ('missing', R.TEXT_OLD_STATION))
+        self.assertEqual([mark[0] for mark in self.queries.marks], ['failed'])
+        self.assertIs(self.queries.marks[0][3], True, '«нет файла» — финал, мосту не передаётся')
+
+    def test_archive_outage_waits_for_the_bridge_as_before(self):
+        self.answer = RuntimeError('403 Forbidden')
+        data = self.order(self.archive_client()).get_json()
+        self.assertEqual((data['state'], data['bridge_connected']), ('waiting', True))
+        self.assertEqual(self.queries.marks, [])
+
+    def test_waiting_old_order_settles_on_the_next_look(self):
+        """Заказ, поставленный до выкладки, ждёт моста: опрос экрана решает его сам."""
+        client = self.archive_client()
+        data = client.get('/api/cdr/recording/31').get_json()
+        self.assertEqual((data['state'], data['url']), ('ready', 'https://storage.test/%s?sig=1' % self.ARCHIVED[0]))
+
+    def test_new_station_and_settled_orders_are_not_looked_up(self):
+        self.queries.touch['recording_url'] = self.queries.job['recording_url'] = REC
+        client = self.archive_client()
+        self.assertEqual(self.order(client).get_json()['state'], 'waiting')
+        self.queries.job.update(recording_url=self.DEC7, status='missing')
+        self.assertEqual(client.get('/api/cdr/recording/31').get_json()['state'], 'missing')
+        self.queries.job.update(status='pending', attempts=1, error='сервер записей ответил 502')
+        self.assertEqual(client.get('/api/cdr/recording/31').get_json()['state'], 'failed')
+        self.assertEqual(self.asked, [], 'в архив — только за ждущей записью до переезда')
+        self.assertEqual(self.queries.marks, [])
 
 
 class LongPollTests(_RouteCase):

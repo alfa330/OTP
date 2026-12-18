@@ -60,7 +60,7 @@ from io import BytesIO
 
 from flask import Blueprint, g, jsonify, request, send_file
 
-from . import (access, agent_auth, config, directory as directory_mod, inbound_report,
+from . import (access, agent_auth, before_move, config, directory as directory_mod, inbound_report,
                inbound_staffing, lead_queries, lead_report, leads as leads_mod, lines as lines_mod,
                missed_config, no_operator, queries, queue_facts, recordings, report, schema,
                staffing_queries, sync, touches as touches_mod, zones)
@@ -462,6 +462,18 @@ def build_cdr_blueprint(*, db, require_api_key, build_cors_preflight_response,
         # крутить «забираем» до бесконечности.
         return dict(out, bridge_connected=_bridge_view(bridge)['connected'])
 
+    def _settle_before_move(job):
+        """Ждущий заказ записи до переезда АТС решается без моста: архив или «нет нигде»
+        (cdr/before_move.py). → свежая строка заказа, если решилось, иначе та же."""
+        if not job or recordings.state_of(job) != recordings.WAITING:
+            return job
+        state, _audio_path = before_move.settle(db, queries, job, archived_audio,
+                                                copy_archived_audio, log)
+        if not state:
+            return job
+        with db._get_cursor() as cursor:
+            return queries.audio_job(cursor, job['id']) or job
+
     @cdr_route('/recording', methods=('POST',))
     def cdr_recording_order(ctx):
         """Человек нажал «запись»: ссылка сразу, если запись уже в облаке, иначе — срочный заказ
@@ -485,6 +497,7 @@ def build_cdr_blueprint(*, db, require_api_key, build_cors_preflight_response,
             return jsonify({"error": "Такого звонка в «Касаниях» нет",
                             "code": "CDR_TOUCH_NOT_FOUND"}), 404
         touch['operator'], touch['direction'] = resolve(touch['ext'], touch['started_at'])
+        job = _settle_before_move(job)
         out = _recording_out(job, bridge) if job else {
             'id': None, 'state': recordings.MISSING, 'message': recordings.TEXT_NO_TALK}
         return jsonify(dict(out, call={
@@ -502,7 +515,7 @@ def build_cdr_blueprint(*, db, require_api_key, build_cors_preflight_response,
         if not job:
             return jsonify({"error": "Такой записи не заказывали",
                             "code": "CDR_RECORDING_NOT_FOUND"}), 404
-        return jsonify(_recording_out(job, bridge))
+        return jsonify(_recording_out(_settle_before_move(job), bridge))
 
     # ── роуты раздела ────────────────────────────────────────────────────────
 
@@ -1276,31 +1289,13 @@ def build_cdr_blueprint(*, db, require_api_key, build_cors_preflight_response,
 
         → (audio_path, None) — нашлась, заказ закрыт; (None, причина) — в архиве есть, но копия не
         вышла: повторить; (None, None) — в архиве нет или архив не ответил: заказ закрывается
-        «нет файла», как раньше. Наружу не бросает: архив — запасной путь, не обязательный."""
-        if archived_audio is None:
-            return None, None
-        try:
-            found = archived_audio(job['recording_url'])
-        except Exception:  # noqa: BLE001 — недоступный архив не должен ронять приём отказа
-            log.warning('Касания: архив записей не ответил по %s', job['linkedid'], exc_info=True)
-            return None, None
-        if not found:
-            return None, None
-        audio_path, size = found
-        imported_call_id = job.get('imported_call_id')
-        if imported_call_id is not None:
-            if copy_archived_audio is None:
-                return None, None
-            try:
-                audio_path = copy_archived_audio(audio_path, job['linkedid'], imported_call_id)
-            except Exception as exc:  # noqa: BLE001
-                log.warning('Касания: запись %s из архива не скопировалась: %s', job['linkedid'], exc)
-                return None, 'портал: запись из архива не сохранилась: %s' % str(exc)[:300]
-        with db._get_cursor() as cursor:
-            queries.mark_audio_done(cursor, job['id'], audio_path, size)
-        log.info('Касания: запись %s взята из архива (станции её нет), %d байт, %s', job['linkedid'],
-                 int(size or 0), 'копия для журнала' if imported_call_id is not None else 'без копии')
-        return audio_path, None
+        «нет файла», как раньше. Наружу не бросает: архив — запасной путь, не обязательный.
+        Сам поход в архив — общий с ручками записи (cdr/before_move.py)."""
+        outcome, audio_path, reason = before_move.take_from_archive(
+            db, queries, job, archived_audio, copy_archived_audio, log)
+        if outcome == before_move.FOUND:
+            return audio_path, None
+        return None, (reason if outcome == before_move.COPY_FAILED else None)
 
     @agent_route('/agent/audio')
     def audio(payload):

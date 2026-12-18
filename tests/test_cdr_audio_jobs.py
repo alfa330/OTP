@@ -360,6 +360,123 @@ class AudioRouteTests(unittest.TestCase):
         self.assertEqual(self.recorder.failed, [(7, 'сервер записей ответил 502', False)])
 
 
+OLD_REC = ('http://192.168.88.251/recordings/2026/12/07/'
+           'out-4242*+77015550001-6740-20261207-101500-1796600000.1.wav')
+NEW_REC = ('http://192.168.88.251/recordings/2026/12/15/'
+           'out-4242*+77015550001-6740-20261215-101500-1797300000.1.wav')
+ARCHIVED_OLD = ('otp-freepbx-archive/2026/12/07/out-4242*+77015550001-6740-20261207-101500-1796600000.1.wav',
+                1103084)
+
+
+class _JobMarks:
+    """Двойник cdr.queries для cdr/before_move.py: только то, чем он закрывает заказ."""
+
+    def __init__(self):
+        self.done = []
+        self.failed = []
+
+    def mark_audio_done(self, cursor, job_id, audio_path, audio_bytes):
+        self.done.append((job_id, audio_path, audio_bytes))
+
+    def mark_audio_failed(self, cursor, job_id, error, missing=False):
+        self.failed.append((job_id, error, missing))
+
+
+class BeforeMoveTests(unittest.TestCase):
+    """Запись до переезда АТС (11.12.2026 04:19) — из архива сразу или «нет нигде», без моста.
+
+    18.12.2026: мост завис, и журнал оценок не открывал звонки за 7.12, хотя они лежали в архиве:
+    портал шёл в архив, только услышав от моста «файла нет»."""
+
+    def job(self, **fields):
+        job = {'id': 7829, 'linkedid': LINKEDID, 'recording_url': OLD_REC, 'imported_call_id': 22913,
+               'status': 'pending', 'attempts': 0, 'audio_path': None, 'error': None, 'requested_by': None}
+        job.update(fields)
+        return job
+
+    def settle(self, job, found=ARCHIVED_OLD, error=None, copy_error=None, copy=True):
+        from cdr import before_move
+        self.marks, self.asked, self.copied = _JobMarks(), [], []
+        log = mock.Mock()
+
+        def archived_audio(recording_url):
+            self.asked.append(recording_url)
+            if error:
+                raise error
+            return found
+
+        def copy_archived_audio(archive_path, linkedid, imported_call_id):
+            self.copied.append((archive_path, linkedid, imported_call_id))
+            if copy_error:
+                raise copy_error
+            return 'my-app-audio-uploads/uploads/freepbx-%s.wav' % linkedid
+        answer = before_move.settle(_FakeDb(), self.marks, job, archived_audio,
+                                    copy_archived_audio if copy else None, log)
+        log.exception.assert_not_called()
+        return answer
+
+    def test_journal_record_before_the_move_is_copied_from_the_archive(self):
+        state, path = self.settle(self.job())
+        self.assertEqual((state, path), ('done', 'my-app-audio-uploads/uploads/freepbx-%s.wav' % LINKEDID))
+        self.assertEqual(self.asked, [OLD_REC])
+        self.assertEqual(self.copied, [(ARCHIVED_OLD[0], LINKEDID, 22913)], 'журналу — копия, не сам архив')
+        self.assertEqual(self.marks.done, [(7829, path, 1103084)])
+        self.assertEqual(self.marks.failed, [])
+
+    def test_section_record_before_the_move_plays_the_archive_object(self):
+        state, path = self.settle(self.job(imported_call_id=None, requested_by=3))
+        self.assertEqual((state, path), ('done', ARCHIVED_OLD[0]))
+        self.assertEqual(self.copied, [], '«Касаниям» копия не нужна')
+        self.assertEqual(self.marks.done, [(7829, ARCHIVED_OLD[0], 1103084)])
+
+    def test_orders_burnt_on_bridge_errors_are_settled_too(self):
+        """11–15.12 мост не доставал станцию: заказы журнала за 1–10.12 сгорели «error», и в архив
+        за ними никто не пошёл, хотя записи там есть (330 строк на 18.12)."""
+        for status in ('error', 'missing', 'running'):
+            state, _path = self.settle(self.job(status=status, attempts=3, error='No route to host'))
+            self.assertEqual(state, 'done', status)
+
+    def test_absent_everywhere_is_said_at_once(self):
+        from cdr import before_move, recordings
+        state, path = self.settle(self.job(), found=None)
+        self.assertEqual((state, path), ('missing', None))
+        self.assertEqual(self.marks.failed, [(7829, before_move.NOT_IN_ARCHIVE, True)], 'финал, не повтор')
+        self.assertEqual(self.marks.done, [])
+        self.assertEqual(recordings.message_of({'status': 'missing', 'recording_url': OLD_REC}),
+                         recordings.TEXT_OLD_STATION, 'человеку — «осталась на старом хранилище»')
+        # Уже закрытый «нет файла» заново не пишется: экран спрашивает часто.
+        self.assertEqual(self.settle(self.job(status='missing'), found=None), ('missing', None))
+        self.assertEqual(self.marks.failed, [])
+
+    def test_archive_outage_leaves_the_order_to_the_bridge(self):
+        self.assertEqual(self.settle(self.job(), error=RuntimeError('403 Forbidden')), (None, None))
+        self.assertEqual((self.marks.done, self.marks.failed), ([], []), 'не ответил — не значит «нет»')
+
+    def test_copy_failure_leaves_the_order_to_the_bridge(self):
+        self.assertEqual(self.settle(self.job(), copy_error=RuntimeError('облако недоступно')), (None, None))
+        self.assertEqual((self.marks.done, self.marks.failed), ([], []))
+        self.assertEqual(self.settle(self.job(), copy=False), (None, None), 'копировать нечем — архив журналу не отдаём')
+        self.assertEqual(self.marks.done, [])
+
+    def test_new_station_records_still_go_to_the_bridge(self):
+        self.assertEqual(self.settle(self.job(recording_url=NEW_REC)), (None, None))
+        self.assertEqual(self.asked, [], 'запись новой станции везёт мост — в архиве её нет')
+
+    def test_ready_garbage_and_empty_orders_are_left_alone(self):
+        for job in (self.job(status='done', audio_path='b/x.wav'), self.job(recording_url='http://x/чужое.wav'),
+                    self.job(recording_url=None), None):
+            self.assertEqual(self.settle(job), (None, None), job)
+            self.assertEqual(self.asked, [])
+
+    def test_day_of_the_move_is_decided_by_the_minute(self):
+        from cdr import before_move
+        day = 'http://x/recordings/2026/12/11/external-6740-+77015550001-20261211-%s-1.1.wav'
+        self.assertTrue(before_move.is_before_move(day % '031500'))
+        self.assertFalse(before_move.is_before_move(day % '091500'))
+        self.assertTrue(before_move.is_before_move('http://x/recordings/2026/11/20/q-3001-+77015550001-x.wav'),
+                        'нет времени в имени — решает папка дня')
+
+
 class ArchiveNameTests(unittest.TestCase):
     """Имя объекта в архиве — `ГГГГ/ММ/ДД/<файл как на станции>`, хост ссылки не важен."""
 
@@ -503,6 +620,75 @@ class WiringTests(unittest.TestCase):
         self.assertEqual(target.rewrite.call_args_list[1].kwargs['token'], 'дальше')
         self.assertEqual(target.content_type, 'audio/wav')
         space['db'].set_imported_call_audio_path.assert_called_once_with(555, path)
+
+    def test_journal_takes_records_before_the_move_from_the_archive_itself(self):
+        """Настоящая _ensure_imported_call_audio: запись до переезда АТС — копия из архива сразу,
+        мост не нужен; нет её в архиве — «нет файла» сразу; запись новой станции — заказ мосту."""
+        body = self.source[self.source.index('def _ensure_imported_call_audio('):]
+        body = body[:body.index('\n\n\n')]
+
+        @contextmanager
+        def cursor():
+            yield object()
+        asked, copied = [], []
+        found = {'answer': ARCHIVED_OLD}
+
+        def archived_audio(recording_url):
+            asked.append(recording_url)
+            if isinstance(found['answer'], Exception):
+                raise found['answer']
+            return found['answer']
+
+        def copy_archived_audio(archive_path, linkedid, imported_call_id):
+            copied.append((archive_path, linkedid, imported_call_id))
+            return 'records/uploads/freepbx-%s.wav' % linkedid
+        logging_mock = mock.Mock()
+        space = {'db': mock.Mock(_get_cursor=cursor), 'logging': logging_mock,
+                 '_cdr_archived_audio': archived_audio, '_cdr_copy_archived_audio': copy_archived_audio}
+        exec(body, space)  # noqa: S102 — своя функция из своего исходника
+        rec = {'audio_path': None, 'external_id': LINKEDID, 'notes': 'distribution:auto:cdr', 'operator_id': 717}
+        job = {'id': 7829, 'linkedid': LINKEDID, 'recording_url': OLD_REC, 'imported_call_id': 22913,
+               'status': 'pending', 'attempts': 0, 'audio_path': None, 'error': None, 'requested_by': None}
+
+        def run(job_now):
+            with mock.patch('cdr.queries.audio_job_for_imported', return_value=job_now) as lookup, \
+                    mock.patch('cdr.queries.mark_audio_done') as done, \
+                    mock.patch('cdr.queries.mark_audio_failed') as failed, \
+                    mock.patch('cdr.queries.retry_audio_job', return_value=False) as retry, \
+                    mock.patch('cdr.queries.hurry_audio_job') as hurry:
+                answer = space['_ensure_imported_call_audio'](22913, rec)
+                self.assertEqual(lookup.call_args.args[1], 22913)
+                return answer, done, failed, retry, hurry
+
+        answer, done, failed, retry, hurry = run(job)
+        self.assertEqual(answer, 'records/uploads/freepbx-%s.wav' % LINKEDID)
+        self.assertEqual(copied, [(ARCHIVED_OLD[0], LINKEDID, 22913)])
+        self.assertEqual(done.call_args.args[1:], (7829, answer, 1103084))
+        retry.assert_not_called()
+        hurry.assert_not_called()
+        logging_mock.exception.assert_not_called()
+
+        found['answer'] = None
+        answer, done, failed, retry, hurry = run(job)
+        self.assertIsNone(answer)
+        self.assertEqual(failed.call_args.kwargs, {'missing': True})
+        retry.assert_not_called()
+        hurry.assert_not_called()
+
+        found['answer'] = RuntimeError('архив не ответил')
+        answer, done, failed, retry, hurry = run(job)
+        self.assertIsNone(answer)
+        retry.assert_called_once()
+        hurry.assert_called_once()
+        done.assert_not_called()
+
+        asked.clear()
+        answer, done, failed, retry, hurry = run(dict(job, recording_url=NEW_REC))
+        self.assertIsNone(answer)
+        self.assertEqual(asked, [], 'новую станцию в архиве не ищем')
+        retry.assert_called_once()
+        hurry.assert_called_once()
+        logging_mock.exception.assert_not_called()
 
     def test_nightly_distribution_for_sales_exists_and_skips_verifiers(self):
         """Третье зеркало норма-добора: источник 'cdr' у отдела продаж, прогон после ночного
