@@ -68,9 +68,9 @@ export default function FaTmzForm({ open, person, row = null, api, toast, onClos
             <div className="space-y-4">
                 {!editing && (
                     <Field label="Наименование" required error={fields.name}>
-                        <input className={`${FIELD} ${fields.name ? FIELD_INVALID : ''}`} value={name} list="fa-tmz-names" autoFocus
+                        <input className={`${FIELD} ${fields.name ? FIELD_INVALID : ''}`} value={name} list="tmz-name-options" autoFocus
                                placeholder="Например, Наушники" maxLength={120} onChange={(event) => setName(event.target.value)} />
-                        <datalist id="fa-tmz-names">
+                        <datalist id="tmz-name-options">
                             {COMMON_NAMES.map((item) => <option key={item} value={item} />)}
                         </datalist>
                     </Field>
