@@ -659,14 +659,21 @@ export function FaScanFind({ api, canBind = false, onClose, onOpenAsset }) {
     );
 }
 
-/* Поле штрихкода в формах бухгалтерии: ввести руками (или USB-сканером) либо снять камерой. */
+/* Поле штрихкода в формах бухгалтерии: ввести руками (или USB-сканером) либо снять камерой.
+   В поле обычно уже стоит код — выданный порталом или прежний: при входе в поле он выделяется целиком,
+   и USB-сканер старой наклейки его заменяет, а не дописывает свой код в конец. */
 export function BarcodeField({ value, onChange, invalid = false, autoFocus = false }) {
     const [scanning, setScanning] = useState(false);
+    // Щелчок мышью сам снимает выделение на отпускании кнопки — первое отпускание после входа гасим.
+    const justFocused = useRef(false);
     return (
         <div className="relative">
             <input className={`${FIELD} pr-12 tabular-nums ${invalid ? FIELD_INVALID : ''}`} value={value || ''} maxLength={64}
                    placeholder="Отсканируйте или введите" autoComplete="off" spellCheck={false} autoFocus={autoFocus}
-                   aria-label="Штрихкод наклейки" onChange={(event) => onChange(event.target.value.replace(/\s+/g, ''))} />
+                   aria-label="Штрихкод наклейки" onChange={(event) => onChange(event.target.value.replace(/\s+/g, ''))}
+                   onFocus={(event) => { justFocused.current = true; event.target.select(); }}
+                   onMouseUp={(event) => { if (justFocused.current) event.preventDefault(); justFocused.current = false; }}
+                   onBlur={() => { justFocused.current = false; }} />
             <button type="button" onClick={() => setScanning(true)} aria-label="Снять штрихкод камерой"
                     className="absolute right-1.5 top-1/2 grid h-8 w-8 -translate-y-1/2 place-items-center rounded-lg text-blue-600 transition hover:bg-blue-50 active:scale-95">
                 <ScanBarcode size={18} />

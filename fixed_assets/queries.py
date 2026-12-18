@@ -472,6 +472,28 @@ def set_barcode(cursor, asset_id, barcode):
                    (barcode, int(asset_id)))
 
 
+def new_barcode(cursor, *, keep=None, attempts=20):
+    """Свободный штрихкод портала (rules.generated_barcode) — номер из последовательности fa_barcode_seq.
+
+    keep — код, который человек уже напечатал из формы приёма, а форму не сохранил (закрыл, обновил
+    страницу): пока он свободен, форма получает его снова — наклейка на ОС остаётся верной. Принимается
+    только код из ряда портала и уже выданный последовательностью: «забронировать» будущий номер нельзя.
+    Код, который кто-то привязал руками (ряд «29» у чужой наклейки), пропускается."""
+    kept = rules.generated_number(keep)
+    if kept:
+        cursor.execute("SELECT last_value, is_called FROM fa_barcode_seq")
+        last_value, is_called = cursor.fetchone()
+        code = rules.generated_barcode(kept)
+        if is_called and kept <= int(last_value) and not barcode_taken(cursor, code):
+            return code
+    for _attempt in range(attempts):
+        cursor.execute("SELECT nextval('fa_barcode_seq')")
+        code = rules.generated_barcode(cursor.fetchone()[0])
+        if not barcode_taken(cursor, code):
+            return code
+    raise rules.FaError('Не удалось выдать штрихкод — попробуйте ещё раз', code='FA_BARCODE_BUSY', status=503)
+
+
 def last_inventory_number(cursor):
     cursor.execute("SELECT inventory_number FROM fa_assets ORDER BY id DESC LIMIT 1")
     row = cursor.fetchone()

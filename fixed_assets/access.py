@@ -184,7 +184,8 @@ def can_correct(ctx, asset):
 
 def can_set_barcode(ctx, asset):
     """Привязать штрихкод с наклейки — бухгалтерия, в любой момент, пока ОС на учёте: наклейку клеят
-    и меняют не только при приёме, а ОС, принятые раньше, надо связать с их наклейками."""
+    и меняют не только при приёме, а ОС, принятые раньше, надо связать с их наклейками. Она же создаёт
+    штрихкод портала и печатает наклейку."""
     return bool(is_keeper(ctx) and asset and asset.get('status') == rules.ASSET_ACTIVE)
 
 
@@ -359,6 +360,8 @@ def capabilities(ctx):
     return {
         'tabs': tabs(ctx),
         'can_intake': can_intake(ctx),
+        # Штрихкод портала: форма приёма подставляет его сама, карточке ОС без наклейки — «Создать».
+        'can_generate_barcode': is_keeper(ctx),
         'create_kinds': creatable_kinds(ctx),
         'can_run_dismissal': can_run_dismissal(ctx),
         'can_edit_settings': can_edit_settings(ctx),

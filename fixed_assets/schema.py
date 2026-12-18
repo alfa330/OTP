@@ -9,6 +9,7 @@
     fa_files           фото ОС и сканы актов (в бакете)
     fa_events          история: кто, когда, что сделал, какие файлы приложил
     fa_settings        настройки раздела (реквизиты организации и комиссия для актов)
+    fa_barcode_seq     номера штрихкодов, которые выдаёт портал (rules.generated_barcode)
 
 Решения, которые видны в DDL:
 
@@ -25,6 +26,11 @@
 
 * **Инвентарный номер уникален без учёта регистра** — двух одинаковых не бывает. Штрихкод тоже:
   по нему ОС находят сканом, и один код не может вести к двум карточкам.
+
+* **Штрихкод портала — из последовательности, а не «последний + 1».** Наклейку печатают прямо из
+  формы приёма, до сохранения: две формы, открытые разом, обязаны получить разные коды, иначе две
+  напечатанные наклейки поведут к одной карточке. nextval раздаёт номера без гонки; номер открытой и
+  брошенной формы просто пропадает.
 
 * **Реквизиты организации — в базе, не в коде.** Название, БИН, руководитель и комиссия нужны
   на бумаге (форма ДА-3), но репозиторий открытый: их вписывает бухгалтерия в настройках.
@@ -216,6 +222,11 @@ _COLUMNS = (
     "ALTER TABLE fa_assets ADD COLUMN IF NOT EXISTS barcode VARCHAR(64)",
 )
 
+_SEQUENCES = (
+    # BIGINT по умолчанию: номер штрихкода — до десяти цифр, в INTEGER не влезает.
+    "CREATE SEQUENCE IF NOT EXISTS fa_barcode_seq",
+)
+
 _INDEXES = (
     "CREATE UNIQUE INDEX IF NOT EXISTS fa_categories_name_uq ON fa_categories (lower(name))",
     "CREATE UNIQUE INDEX IF NOT EXISTS fa_assets_inventory_uq ON fa_assets (lower(inventory_number))",
@@ -275,8 +286,8 @@ def statements():
         'reviewers': _in(rules.REVIEWERS),
         'file_kinds': _in(rules.FILE_KINDS),
     }
-    return ([statement.format(**params) for statement in _TABLES] + list(_COLUMNS) + list(_INDEXES)
-            + list(_IMMUTABLE_EVENTS))
+    return ([statement.format(**params) for statement in _TABLES] + list(_COLUMNS) + list(_SEQUENCES)
+            + list(_INDEXES) + list(_IMMUTABLE_EVENTS))
 
 
 def seed_categories(cursor):

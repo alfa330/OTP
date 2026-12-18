@@ -292,8 +292,61 @@ class CleanValuesTests(unittest.TestCase):
                          'Изменён штрихкод')
         self.assertEqual(rules.event_label('barcode_set', {'from': '2000000056784', 'to': None}), 'Снят штрихкод')
         self.assertEqual(rules.event_label('barcode_set', None), 'Снят штрихкод')
+        self.assertEqual(rules.event_label('barcode_set', {'from': None, 'to': '2900000000015', 'generated': True}),
+                         'Создан штрихкод')
         self.assertEqual(rules.event_label('moved', {'to': 'x'}), 'Перемещено')
         self.assertEqual(rules.event_label('no_such_kind'), 'no_such_kind')
+
+    def test_ean_check_digit_matches_real_stickers(self):
+        # Наклейки бухгалтерии (ряд 1С «2000000…») и общеизвестный EAN-13.
+        for code in ('2000000039275', '2000000056784', '4006381333931', '4601234567893'):
+            with self.subTest(code=code):
+                self.assertEqual(rules.ean_check_digit(code[:12]), code[12])
+                self.assertTrue(rules.is_ean13(code))
+        self.assertEqual(rules.ean_check_digit('1234567'), '0')         # EAN-8 12345670
+        for bad in ('2000000039274', '200000003927', '20000000392750', '2000000O39275', '', None):
+            with self.subTest(bad=bad):
+                self.assertFalse(rules.is_ean13(bad))
+        for bad in ('', '12a', '١٢٣'):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                rules.ean_check_digit(bad)
+
+    def test_portal_barcode_is_its_own_ean13_row(self):
+        """Владелец 18.12.2026: штрихкод генерируется вместе с номером. Ряд портала «29…» не пересекается
+        с наклейками, которые бухгалтерия печатала до портала («2000000…»)."""
+        first = rules.generated_barcode(1)
+        self.assertEqual(first[:12], '290000000001')
+        self.assertTrue(rules.is_ean13(first))
+        self.assertEqual(rules.generated_barcode(rules.GENERATED_BARCODE_MAX)[:12], '299999999999')
+        for number in (1, 7, 42, 123456, rules.GENERATED_BARCODE_MAX):
+            with self.subTest(number=number):
+                code = rules.generated_barcode(number)
+                self.assertEqual((len(code), code[:2]), (13, '29'))
+                self.assertEqual(rules.generated_number(code), number)
+                self.assertEqual(rules.generated_number(' %s ' % code), number)
+                self.assertEqual(rules.clean_barcode(code), code)
+        self.assertNotEqual(rules.generated_barcode(24219)[:7], '2000000')
+        for foreign in ('2000000039275', '2900000000016', '290000000001', '2900000000000', 'abc', None):
+            with self.subTest(foreign=foreign):
+                self.assertIsNone(rules.generated_number(foreign))
+        for out_of_range in (0, -1, rules.GENERATED_BARCODE_MAX + 1):
+            with self.subTest(number=out_of_range), self.assertRaises(rules.FaError) as caught:
+                rules.generated_barcode(out_of_range)
+            self.assertEqual(caught.exception.code, 'FA_BARCODE_EXHAUSTED')
+
+    def test_barcode_sequence_is_created_with_the_schema(self):
+        statements = schema.statements()
+        sequence = [index for index, sql in enumerate(statements) if 'CREATE SEQUENCE IF NOT EXISTS fa_barcode_seq' in sql]
+        self.assertEqual(len(sequence), 1)
+        # Последовательность — BIGINT по умолчанию: номер ряда портала — до десяти цифр.
+        self.assertNotIn(' AS INTEGER', statements[sequence[0]].upper())
+
+    def test_keepers_generate_barcodes(self):
+        self.assertTrue(access.capabilities(ctx(department='accounting'))['can_generate_barcode'])
+        self.assertTrue(access.capabilities(ctx(is_super=True))['can_generate_barcode'])
+        for viewer in (ctx(department='it'), ctx(department='hr'), ctx(headed=[5]), ctx(has_assets=True)):
+            with self.subTest(viewer=viewer):
+                self.assertFalse(access.capabilities(viewer)['can_generate_barcode'])
 
     def test_id_list_keeps_order_and_drops_repeats(self):
         self.assertEqual(rules.clean_id_list([5, '3', 5, 8]), [5, 3, 8])

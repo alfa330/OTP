@@ -16,10 +16,12 @@ bot_schedule2 был бы циклом (так же устроены mail/, parc
     GET    /context                    права, вкладки, справочники, счётчик «Ждут меня»
     GET    /people                     сотрудники для выбора
     GET    /assets                     реестр / «Мои ОС» / выбор ОС в запрос
-    GET    /assets/next-number         подсказка инвентарного номера
+    GET    /assets/next-number         подсказки формы приёма: инвентарный номер и новый штрихкод
+    GET    /assets/lookup              ОС по скану наклейки (штрихкод, инвентарный или серийный номер)
     GET    /assets/<id>                карточка ОС: описание, фото, акты, история
     POST   /assets                     приём в учёт (бухгалтерия): карточка + запрос приёма
     PATCH  /assets/<id>                исправление карточки, пока открыт приём
+    POST   /assets/<id>/barcode        привязать, снять или создать (generate) штрихкод наклейки
     GET    /requests                   запросы: «Ждут меня», мои, все видимые
     GET    /requests/<id>              карточка запроса
     POST   /requests                   новый запрос (черновик или сразу отправка)
@@ -380,11 +382,15 @@ def build_fixed_assets_blueprint(*, db, require_api_key, build_cors_preflight_re
 
     @route('/assets/next-number')
     def fa_next_number(ctx):
+        """Подсказки формы приёма: инвентарный номер — следующий за последним, и новый штрихкод портала.
+        Наклейку с ним печатают прямо из формы, до сохранения: её же снимают на фото «инвентарный номер».
+        ?barcode= — код, напечатанный в прошлый раз, но не сохранённый: вернётся, пока свободен."""
         if not access.can_intake(ctx):
             _forbid('Инвентарный номер присваивает бухгалтерия')
         with db._get_cursor() as cursor:
             last = queries.last_inventory_number(cursor)
-        return _ok({'last': last, 'suggestion': rules.next_inventory_number(last)})
+            barcode = queries.new_barcode(cursor, keep=request.args.get('barcode'))
+        return _ok({'last': last, 'suggestion': rules.next_inventory_number(last), 'barcode': barcode})
 
     @route('/assets/<int:asset_id>')
     def fa_asset(asset_id, ctx):
@@ -444,10 +450,12 @@ def build_fixed_assets_blueprint(*, db, require_api_key, build_cors_preflight_re
 
     @route('/assets/<int:asset_id>/barcode', methods=('POST',))
     def fa_asset_barcode(asset_id, ctx):
-        """Привязать (или снять) штрихкод наклейки. Бухгалтерия, в любой момент, пока ОС на учёте:
-        ОС, принятые до наклеек, связывают с наклейками позже. Пишется в историю."""
+        """Привязать (или снять) штрихкод наклейки — или создать новый штрихкод портала (generate: ОС
+        без наклейки получает код, и наклейку печатают из карточки). Бухгалтерия, в любой момент, пока
+        ОС на учёте: ОС, принятые до наклеек, связывают с наклейками позже. Пишется в историю."""
         data = _payload()
-        barcode = rules.clean_barcode(data.get('barcode'))
+        generate = rules.clean_bool(data.get('generate'))
+        barcode = None if generate else rules.clean_barcode(data.get('barcode'))
         actor = _actor(ctx)
         with db._get_cursor() as cursor:
             asset = queries.read_asset(cursor, asset_id, for_update=True)
@@ -455,9 +463,17 @@ def build_fixed_assets_blueprint(*, db, require_api_key, build_cors_preflight_re
                 _not_found('ОС не найдено')
             if not access.can_set_barcode(ctx, asset):
                 _forbid('Штрихкод привязывает бухгалтерия, пока ОС на учёте', code='FA_BARCODE_FORBIDDEN')
-            if (barcode or None) == (asset.get('barcode') or None):
+            if generate:
+                # Создать — только ОС без штрихкода: второе нажатие не подменит код, наклейку с которым,
+                # может быть, уже напечатали. Сменить код — «Изменить» (снять и привязать другой).
+                if asset.get('barcode'):
+                    raise rules.FaError('У ОС уже есть штрихкод %s' % asset['barcode'], code='FA_BARCODE_EXISTS',
+                                        status=409)
+                barcode = queries.new_barcode(cursor)
+            elif (barcode or None) == (asset.get('barcode') or None):
                 raise rules.FaError('Штрихкод тот же', code='FA_UNCHANGED', status=409)
-            _barcode_free(cursor, barcode, exclude_id=asset_id)
+            else:
+                _barcode_free(cursor, barcode, exclude_id=asset_id)
             try:
                 queries.set_barcode(cursor, asset_id, barcode)
             except Exception as exc:  # noqa: BLE001
@@ -465,8 +481,10 @@ def build_fixed_assets_blueprint(*, db, require_api_key, build_cors_preflight_re
                     raise rules.FaError('Штрихкод %s уже привязан к другому ОС' % barcode,
                                         code='FA_BARCODE_TAKEN', status=409) from exc
                 raise
-            queries.add_event(cursor, 'barcode_set', actor, asset_id=asset_id,
-                              payload={'from': asset.get('barcode'), 'to': barcode})
+            payload = {'from': asset.get('barcode'), 'to': barcode}
+            if generate:
+                payload['generated'] = True
+            queries.add_event(cursor, 'barcode_set', actor, asset_id=asset_id, payload=payload)
             view = _asset_views(ctx, [queries.read_asset(cursor, asset_id)])[0]
         return _ok({'asset': view})
 

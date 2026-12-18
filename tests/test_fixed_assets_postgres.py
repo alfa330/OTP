@@ -454,6 +454,92 @@ def test_accounting_binds_a_sticker_to_an_asset_any_time(api):
     assert asset_card(api, SALES_HEAD, asset_id)['can_set_barcode'] is False
 
 
+def next_number(api, user=ACCOUNTANT, **params):
+    response = api.as_(user).get('/assets/next-number', **params)
+    assert response.status_code == 200, response.get_json()
+    return response.get_json()
+
+
+def test_intake_form_gets_a_fresh_portal_barcode_with_the_number(api):
+    """Владелец 18.12.2026: раздел «сразу генерировал и штрих код». Форма приёма получает вместе с номером
+    новый EAN-13 из ряда портала — две открытые разом формы получают разные коды (наклейки печатают до
+    сохранения), и код с наклейки потом находит ОС сканом."""
+    first, second = next_number(api)['barcode'], next_number(api, CHIEF)['barcode']
+    assert first != second
+    for code in (first, second):
+        assert len(code) == 13 and code.startswith(rules.GENERATED_BARCODE_PREFIX) and rules.is_ean13(code), code
+    asset = intake(api, barcode=first)['asset']
+    assert asset['barcode'] == first
+    found = api.as_(ACCOUNTANT).get('/assets/lookup', code=first).get_json()
+    assert [item['id'] for item in found['items']] == [asset['id']]
+    # Код, уже привязанный к ОС, форма больше не получает — ни новым, ни «напечатанным прежде».
+    assert next_number(api, barcode=first)['barcode'] not in (first, second)
+    assert api.as_(IT).get('/assets/next-number').status_code == 403
+
+
+def test_printed_but_unsaved_barcode_comes_back_to_the_form(api):
+    """Наклейку напечатали из формы, а форму закрыли, не сохранив: следующая форма просит тот же код
+    (?barcode=) и получает его, пока он свободен. Чужой ряд, ещё не выданный номер и мусор — не бронируются."""
+    printed = next_number(api)['barcode']
+    assert next_number(api, barcode=printed)['barcode'] == printed
+    assert next_number(api, barcode=' %s ' % printed)['barcode'] == printed
+    future = rules.generated_barcode(rules.generated_number(printed) + 500)
+    for asked in (future, '2000000039275', 'мусор', printed[:-1] + str((int(printed[-1]) + 1) % 10)):
+        assert next_number(api, barcode=asked)['barcode'] != asked, asked
+    asset_id = new_asset(api, barcode=printed)
+    assert asset_id
+    assert next_number(api, barcode=printed)['barcode'] != printed
+
+
+def test_generated_barcode_skips_a_code_someone_bound_by_hand(api, db):
+    """Ряд «29» может оказаться у чужой наклейки, привязанной руками: такой код портал не выдаёт второй раз."""
+    with db._get_cursor() as cur:
+        cur.execute("SELECT last_value, is_called FROM fa_barcode_seq")
+        last_value, is_called = cur.fetchone()
+    upcoming = rules.generated_barcode(int(last_value) + 1 if is_called else int(last_value))
+    new_asset(api, barcode=upcoming)
+    issued = next_number(api)['barcode']
+    assert issued != upcoming and rules.generated_number(issued) > rules.generated_number(upcoming)
+
+
+def test_accounting_creates_a_barcode_for_an_asset_without_a_sticker(api, db):
+    """ОС, принятое без наклейки, получает штрихкод портала из карточки («Создать») — с записью в истории.
+    Второе нажатие код не подменяет: наклейку с ним, может быть, уже напечатали."""
+    asset_id = new_asset(api)
+    with_code = new_asset(api, barcode='2000000056784')
+
+    def generate(user, target, expect):
+        response = api.as_(user).post('/assets/%d/barcode' % target, {'generate': True})
+        assert response.status_code == expect, response.get_json()
+        return response.get_json()
+
+    assert generate(HR, asset_id, 403)['code'] == 'FA_BARCODE_FORBIDDEN'
+    assert generate(SALES_HEAD, asset_id, 403)['code'] == 'FA_BARCODE_FORBIDDEN'
+    code = generate(ACCOUNTANT, asset_id, 200)['asset']['barcode']
+    assert rules.generated_number(code), code
+    again = generate(ACCOUNTANT, asset_id, 409)
+    assert again['code'] == 'FA_BARCODE_EXISTS' and code in again['error']
+    assert generate(CHIEF, with_code, 409)['code'] == 'FA_BARCODE_EXISTS'
+    assert asset_card(api, CHIEF, asset_id)['asset']['barcode'] == code
+    event = asset_card(api, CHIEF, asset_id)['events'][0]
+    assert event['kind'] == 'barcode_set' and event['payload'] == {'from': None, 'to': code, 'generated': True}
+    assert event['label'] == 'Создан штрихкод'
+    found = api.as_(ACCOUNTANT).get('/assets/lookup', code=code).get_json()
+    assert [item['id'] for item in found['items']] == [asset_id]
+    # Списанному ОС наклейка не нужна.
+    gone = new_asset(api)
+    with db._get_cursor() as cur:
+        cur.execute("UPDATE fa_assets SET status = 'written_off' WHERE id = %s", (gone,))
+    assert generate(ACCOUNTANT, gone, 403)['code'] == 'FA_BARCODE_FORBIDDEN'
+
+
+def test_who_generates_barcodes(api):
+    new_asset(api)                                  # за HOLDER числится ОС — раздел ему открыт
+    for user, can in ((SUPER, True), (CHIEF, True), (ACCOUNTANT, True), (HR, False), (IT, False), (SALES_HEAD, False),
+                      (HOLDER, False)):
+        assert api.as_(user).get('/context').get_json()['capabilities']['can_generate_barcode'] is can, user
+
+
 # ─── Перемещение ─────────────────────────────────────────────────────────────
 
 def test_transfer_goes_through_every_step_and_moves_the_asset_only_when_closed(api):
