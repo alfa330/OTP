@@ -68,11 +68,24 @@ export const GrowingTextarea = ({ value, onChange, maxRows = 6, className = '', 
         const node = ref.current;
         if (!node) return;
         node.style.height = 'auto';
-        const line = parseFloat(window.getComputedStyle(node).lineHeight) || 20;
-        node.style.height = `${Math.min(node.scrollHeight, line * maxRows + 22)}px`;
+        const style = window.getComputedStyle(node);
+        const line = parseFloat(style.lineHeight) || 20;
+        // Рамка поля входит в его высоту (border-box): без неё у поля с рамкой (переписка запроса, как в ChatApp)
+        // уже на первой строке появляется полоса прокрутки. Прокрутка — только когда текст выше потолка.
+        const border = (parseFloat(style.borderTopWidth) || 0) + (parseFloat(style.borderBottomWidth) || 0);
+        const limit = line * maxRows + 22;
+        node.style.height = `${Math.min(node.scrollHeight, limit) + border}px`;
+        node.style.overflowY = node.scrollHeight > limit ? 'auto' : 'hidden';
     }, [value, maxRows]);
     return (
         <textarea ref={ref} rows={1} value={value} onChange={(event) => onChange(event.target.value)}
                   className={`resize-none ${className}`} {...props} />
     );
 };
+
+// Исходящий звонок (18.12.2026): запросы обоих направлений в одном списке — у исходящих пометка. Общая для
+// списка «Запросы», реестра и правой панели запроса.
+export const OutgoingMark = () => (
+    <span className="shrink-0 rounded-full bg-indigo-50 px-1.5 py-px text-[10.5px] font-medium text-indigo-700 ring-1 ring-inset ring-indigo-200"
+          title="Запрос по исходящему звонку">Исход</span>
+);

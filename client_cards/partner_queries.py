@@ -271,10 +271,11 @@ def request_versions(cursor, request_ids):
     ids = sorted({int(x) for x in request_ids or () if x})
     if not ids:
         return {}
+    # Внутренние комментарии (rules.MESSAGE_NOTE) партнёру не видны — и версию не двигают.
     cursor.execute("""
         SELECT request_id, MAX(id) FROM client_card_request_messages
-         WHERE request_id = ANY(%s) GROUP BY request_id
-    """, (ids,))
+         WHERE request_id = ANY(%s) AND direction <> %s GROUP BY request_id
+    """, (ids, rules.MESSAGE_NOTE))
     return {int(row[0]): int(row[1] or 0) for row in cursor.fetchall()}
 
 
@@ -432,9 +433,9 @@ def unemitted_messages(cursor, request_id):
     присланные самим партнёром (via), не в счёт."""
     cursor.execute("SELECT " + ', '.join('m.' + column for column in _EMIT_COLUMNS) + """
           FROM client_card_request_messages m
-         WHERE m.request_id = %s AND m.via IS DISTINCT FROM %s
+         WHERE m.request_id = %s AND m.via IS DISTINCT FROM %s AND m.direction <> %s
            AND NOT EXISTS (SELECT 1 FROM client_card_partner_emitted e WHERE e.message_id = m.id)
-         ORDER BY m.id""", (int(request_id), rules.VIA_PARTNER))
+         ORDER BY m.id""", (int(request_id), rules.VIA_PARTNER, rules.MESSAGE_NOTE))
     return [dict(zip(_EMIT_COLUMNS, row)) for row in cursor.fetchall()]
 
 
@@ -459,10 +460,10 @@ def pending_emit_requests(cursor, *, since, before, limit=200):
           JOIN client_card_requests r ON r.id = m.request_id
          WHERE r.partner_key_id IS NOT NULL
            AND m.created_at >= %s AND m.created_at < %s
-           AND m.via IS DISTINCT FROM %s
+           AND m.via IS DISTINCT FROM %s AND m.direction <> %s
            AND NOT EXISTS (SELECT 1 FROM client_card_partner_emitted e WHERE e.message_id = m.id)
          LIMIT %s
-    """, (since, before, rules.VIA_PARTNER, int(limit)))
+    """, (since, before, rules.VIA_PARTNER, rules.MESSAGE_NOTE, int(limit)))
     return [int(row[0]) for row in cursor.fetchall()]
 
 

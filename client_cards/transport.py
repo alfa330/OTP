@@ -85,8 +85,11 @@ def send_message(chat_id, text, *, reply_to_message_id=None):
 
 
 def send_file(chat_id, *, name, data, mime=None, kind=None, reply_to_message_id=None, caption=None):
-    """Файл в группу: фото — картинкой, видео — видео, остальное — документом."""
+    """Файл в группу: фото — картинкой, видео — видео, остальное — документом. Фото хранятся в WebP
+    (files.to_webp) — в группу оно уходит JPEG: так Telegram показывает его фотографией, а не стикером."""
     kind = kind or files.file_kind(name, mime)
+    if kind == files.KIND_PHOTO:
+        data, name, mime = files.telegram_photo(data, name, mime)
     if kind == files.KIND_PHOTO and len(data) <= PHOTO_MAX_BYTES:
         method, field = 'sendPhoto', 'photo'
     elif kind == files.KIND_VIDEO:

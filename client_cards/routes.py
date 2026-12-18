@@ -277,8 +277,9 @@ def public_request(item, accounts=None, admin_url=None, labels=None, viewer_id=N
     }
 
 
-def public_message(item, delivered=True, labels=None):
-    """delivered — запрос ходит через Telegram-группу (иначе «не дошло до группы» не бывает)."""
+def public_message(item, delivered=True, labels=None, url=None):
+    """delivered — запрос ходит через Telegram-группу (иначе «не дошло до группы» не бывает). url — временная
+    ссылка на наше фото (service.photo_urls): переписка показывает его сразу; width/height — место под него."""
     return {
         'id': item['id'], 'direction': item['direction'], 'body': item.get('body') or '',
         'author_name': item.get('author_name'), 'author_user_id': item.get('author_user_id'),
@@ -286,7 +287,8 @@ def public_message(item, delivered=True, labels=None):
         'tg_message_id': item.get('tg_message_id'),
         'reply_to_tg_message_id': item.get('reply_to_tg_message_id'),
         'file': ({'name': item.get('file_name'), 'mime': item.get('file_mime'), 'size': item.get('file_size'),
-                  'kind': item.get('file_kind')} if item.get('file_ref') else None),
+                  'kind': item.get('file_kind'), 'width': item.get('file_width'), 'height': item.get('file_height'),
+                  'url': url} if item.get('file_ref') else None),
         # Наш файл, который ещё не дошёл до группы: оператор видит, что его надо дослать.
         # У запроса без группы в Telegram не уходит ничего — там «недосланных» нет.
         'pending': bool(item['direction'] == 'out' and item.get('file_ref') and not item.get('tg_message_id')
@@ -845,10 +847,12 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
         names = {account['id']: account} if account else {}
         delivered = detail['request'].get('delivery_status') != rules.DELIVERY_NONE
         labels = detail.get('labels') or {}
+        urls = service.photo_urls(detail['messages'])
         return {
             'request': public_request(detail['request'], names, admin_url, labels=labels,
                                       viewer_id=None, now=rules.now_almaty()),
-            'messages': [public_message(item, delivered, labels) for item in detail['messages']],
+            'messages': [public_message(item, delivered, labels, url=urls.get(item['id']))
+                         for item in detail['messages']],
             'can_act': bool(detail['can_act']),
             'can_move': bool(detail.get('can_move')),
             # IC-370: принять в работу, назначить, передать, вернуть в работу — и из кого выбирать.
@@ -861,6 +865,8 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
             'participants': [{'user_id': item['user_id'], 'name': item['name']}
                              for item in detail.get('participants') or []],
             'can_correct_topic': bool(detail.get('can_correct_topic')),
+            # Внутренние комментарии (18.12.2026): видит и пишет суперадмин, глава отдела и ООЗ.
+            'can_note': bool(detail.get('can_note')),
             'members': [{'user_id': item['user_id'], 'name': item['name'], 'role': item['role']}
                         for item in detail.get('members') or []],
             'targets': [{'id': item['id'], 'title': item['title']} for item in detail.get('targets') or []],
@@ -886,6 +892,11 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
         data = _json()
         return jsonify(_request_detail(service.set_request_stage(ctx, request_id, data.get('stage'),
                                                                  resolution=data.get('resolution'))))
+
+    @cards_route('/requests/<int:request_id>/note', methods=('POST',))
+    def client_cards_request_note(request_id, ctx):
+        """Внутренний комментарий — его видят суперадмины, руководитель и ООЗ, оператор нет (18.12.2026)."""
+        return jsonify(_request_detail(service.add_note(ctx, request_id, body=_json().get('body'))))
 
     @cards_route('/requests/<int:request_id>/join', methods=('POST', 'DELETE'))
     def client_cards_request_join(request_id, ctx):
@@ -952,7 +963,7 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
     def client_cards_request_file(request_id, message_id, ctx):
         """Вложение переписки. Наш файл — JSON со ссылкой на хранилище (видео с перемоткой);
         файл из Telegram — самим содержимым."""
-        found = service.request_file(ctx, request_id, message_id)
+        found = service.request_file(ctx, request_id, message_id, download=request.args.get('download') == '1')
         if 'url' in found:
             return jsonify({'url': found['url']})
         mime = found.get('mime') or 'application/octet-stream'

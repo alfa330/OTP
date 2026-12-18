@@ -2086,3 +2086,31 @@ body.chat-dock-open { padding-right: var(--chat-dock-w); }
             opacity 0.12s ease 0.15s, visibility 0s linear 0.15s;
     }
 }
+
+/* «Запросы КЦ» (18.12.2026, «чтобы анимация была максимально плавной»): новое сообщение переписки появляется
+   мягко — проявляется и чуть поднимается; просмотр фото (общий IosLightbox) проявляется, фото слегка
+   приближается. Кривая — как у переходов iOS; при «Уменьшить движение» — без анимации. */
+@keyframes otp-msg-in {
+  from { opacity: 0; transform: translateY(6px) scale(0.985); }
+  to { opacity: 1; transform: none; }
+}
+.otp-msg-in { animation: otp-msg-in 280ms cubic-bezier(0.32, 0.72, 0, 1) both; }
+@keyframes otp-lightbox-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes otp-lightbox-img-in {
+  from { opacity: 0; transform: scale(0.94); }
+  to { opacity: 1; transform: none; }
+}
+.otp-lightbox-in { animation: otp-lightbox-in 220ms ease-out both; }
+.otp-lightbox-img-in { animation: otp-lightbox-img-in 320ms cubic-bezier(0.32, 0.72, 0, 1) both; }
+@media (prefers-reduced-motion: reduce) {
+  .otp-msg-in, .otp-lightbox-in, .otp-lightbox-img-in { animation: none; }
+}
+
+/* «Запросы КЦ»: переписка в цветах чатов ChatApp (18.12.2026) — своя зелёная плашка и бежевый внутренний
+   комментарий в тёмной теме портала те же, что у ChatApp (chatThread.css: .wazzup-message-outgoing и
+   .wazzup-internal-note); серое полотно bg-[#f2f2f7] тёмная тема уже переводит сама (theme-dark.css). */
+html[data-otp-theme='dark'] .otp-req-out { background-color: #203b31 !important; }
+html[data-otp-theme='dark'] .otp-req-note { background-color: #2b2923 !important; border-color: #494334 !important; }

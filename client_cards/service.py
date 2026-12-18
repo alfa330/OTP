@@ -612,14 +612,20 @@ class ClientCardsService:
         return uploads
 
     def _store_uploads(self, uploads):
-        """Файлы — в хранилище; возвращает описания для строк переписки."""
+        """Файлы — в хранилище; возвращает описания для строк переписки. Фото хранятся в WebP с размерами
+        (files.to_webp): переписка показывает их сразу и без скачков вёрстки."""
         stored = []
         try:
             for item in uploads:
                 name = files.safe_name(item.get('name'))
-                ref = files.store(self._gcs, data=item['data'], filename=name, content_type=item.get('mime'))
-                stored.append({'ref': ref, 'name': name, 'mime': item.get('mime'), 'size': len(item['data']),
-                               'kind': files.file_kind(name, item.get('mime'))})
+                data, mime, width, height = item['data'], item.get('mime'), None, None
+                photo = files.to_webp(data, name, mime)
+                if photo:
+                    data, name, mime = photo['data'], photo['name'], photo['mime']
+                    width, height = photo['width'], photo['height']
+                ref = files.store(self._gcs, data=data, filename=name, content_type=mime)
+                stored.append({'ref': ref, 'name': name, 'mime': mime, 'size': len(data),
+                               'kind': files.file_kind(name, mime), 'width': width, 'height': height})
         except files.StorageError as error:
             files.drop(self._gcs, [item['ref'] for item in stored])
             raise CardError('%s — запрос не отправлен' % error, 'REQUEST_STORAGE', 503)
@@ -969,6 +975,10 @@ class ClientCardsService:
             if seen:
                 queries.mark_notices_seen(cursor, request_id, ctx['user_id'], now=now)
             messages = queries.request_messages(cursor, request_id)
+            # Внутренние комментарии (18.12.2026) — только тем, кому они открыты: оператору их нет.
+            can_note = access.can_see_notes(ctx, request['department_id'])
+            if not can_note:
+                messages = [item for item in messages if item.get('direction') != rules.MESSAGE_NOTE]
             account = queries.get_account(cursor, request['account_id']) if request['account_id'] else None
             settings = queries.get_settings(cursor, request['department_id']) or {}
             can_assign = access.can_assign(ctx, request)
@@ -995,8 +1005,26 @@ class ClientCardsService:
                 'participants': participants, 'joined': access.is_participant(ctx, request),
                 'can_join': access.can_join(ctx, request),
                 'can_correct_topic': access.can_correct_topic(ctx, request),
+                'can_note': can_note,
                 'members': members, 'targets': targets,
                 'labels': settings.get('stage_labels') or {}, 'hidden': settings.get('stages_hidden') or []}
+
+    def add_note(self, ctx, request_id, *, body):
+        """Внутренний комментарий в переписке запроса (владелец, 18.12.2026: «как в чат2деск, его не видят
+        операторы»). Пишут те, кому комментарии открыты (access.can_see_notes), и в закрытом запросе тоже.
+        Только строка переписки: в Telegram-группу и партнёру не уходит, «непрочитанное» автора, свежесть
+        запроса и уведомления не трогает — иначе оператор увидел бы точку «есть новое» без нового."""
+        text = rules.clean_text(body, rules.REQUEST_BODY_LIMIT)
+        if not text:
+            raise CardError('Напишите комментарий', 'REQUEST_NOTE_EMPTY', fields={'body': 'Напишите комментарий'})
+        now = self._now()
+        with self._cursor() as cursor:
+            request = self._request_for(cursor, ctx, request_id)
+            if not access.can_see_notes(ctx, request['department_id']):
+                raise CardError('Внутренние комментарии вам не открыты', 'REQUEST_NOTE_FORBIDDEN', 403)
+            queries.add_message(cursor, request_id=request_id, direction=rules.MESSAGE_NOTE, now=now, body=text,
+                                author_user_id=ctx['user_id'], author_name=ctx['name'])
+        return self.request_detail(ctx, request_id, seen=False)
 
     def join_request(self, ctx, request_id):
         """«Присоединиться к запросу» (владелец, 17.12.2026): следить за ним — уведомления о новом,
@@ -1546,9 +1574,10 @@ class ClientCardsService:
             labels = queries.department_settings_labels(cursor, [card['department_id']])
         return rows, names, labels
 
-    def request_file(self, ctx, request_id, message_id):
+    def request_file(self, ctx, request_id, message_id, download=False):
         """Вложение переписки: {'url'} — ссылка на наш файл, {'data', 'mime', 'name'} — файл из
-        Telegram (его прислали в группу, у нас его нет)."""
+        Telegram (его прислали в группу, у нас его нет). download — ссылка, которая отдаёт файл
+        скачиванием («Скачать» в просмотре фото)."""
         with self._cursor() as cursor:
             self._request_for(cursor, ctx, request_id)
             message = queries.get_message(cursor, request_id, message_id)
@@ -1556,7 +1585,7 @@ class ClientCardsService:
             raise CardError('Файл не найден', 'REQUEST_FILE_NOT_FOUND', 404)
         if files.is_stored(message['file_ref']):
             url = files.signed_url(self._gcs, message['file_ref'], content_type=message['file_mime'],
-                                   filename=message['file_name'])
+                                   filename=message['file_name'], download=download)
             if not url:
                 raise CardError('Файл сейчас не открыть — хранилище не ответило', 'REQUEST_STORAGE', 503)
             return {'url': url}
@@ -1564,6 +1593,20 @@ class ClientCardsService:
         if data is None:
             raise CardError('Telegram не отдал файл: %s' % error, 'REQUEST_FILE_UNAVAILABLE', 502)
         return {'data': data, 'mime': message['file_mime'], 'name': message['file_name']}
+
+    def photo_urls(self, messages):
+        """Временные ссылки на наши фото переписки — одним проходом для всей нити: {id строки: ссылка}.
+        Переписка показывает фото сразу, без запроса за каждым (владелец, 18.12.2026: «чтобы они были
+        видны без самого нажатия»). Фото из Telegram (их у нас нет) экран дозапрашивает сам."""
+        urls = {}
+        for message in messages or ():
+            if message.get('file_kind') != files.KIND_PHOTO or not files.is_stored(message.get('file_ref')):
+                continue
+            url = files.signed_url(self._gcs, message['file_ref'], content_type=message.get('file_mime'),
+                                   filename=message.get('file_name'))
+            if url:
+                urls[message['id']] = url
+        return urls
 
     def ingest_group_reply(self, *, chat_id, reply_to_message_id, message):
         """Ответ сотрудника в группе → строка переписки запроса и «непрочитано» автору.

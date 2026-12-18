@@ -1300,3 +1300,122 @@ test('18.12: вкладка «Отчёт» — по списку отчётов 
     assert.doesNotMatch(code, /<select\b/, file);
   }
 });
+
+// ─── Карточка запроса 18.12.2026: фото сразу, альбомы, внутренний комментарий, запрос на месте списка ─────
+
+test('18.12: фото одного автора подряд — альбом, комментарий и строки истории — отдельно', async () => {
+  const thread = await import('../src/components/client_cards/requestThread.js');
+  const photo = (id, at, extra = {}) => ({ id, direction: 'out', author_user_id: 30, author_name: 'Анна',
+    created_at: `2026-12-18T16:31:${at}+05:00`, body: '', file: { kind: 'photo', name: `s${id}.webp` }, ...extra });
+  const messages = [
+    { id: 1, direction: 'out', author_user_id: 30, author_name: 'Анна', created_at: '2026-12-18T16:31:00+05:00', body: 'прошу сменить номер' },
+    photo(2, '05'), photo(3, '09'), photo(4, '16'),
+    { id: 5, direction: 'event', body: 'taken', author_name: 'Ольга', created_at: '2026-12-18T16:32:00+05:00' },
+    { id: 6, direction: 'note', author_user_id: 41, author_name: 'Ольга', body: 'уточняю у Тез', created_at: '2026-12-18T16:33:00+05:00' },
+    { id: 7, direction: 'in', author_user_id: 41, author_name: 'Ольга', body: 'Есть второй аккаунт', created_at: '2026-12-18T16:34:00+05:00' },
+    photo(8, '50', { direction: 'in', author_user_id: 41, author_name: 'Ольга' }),
+  ];
+  const items = thread.threadItems(messages);
+  assert.deepEqual(items.map((item) => item.type), ['message', 'album', 'line', 'note', 'message', 'message']);
+  assert.deepEqual(items[1].messages.map((item) => item.id), [2, 3, 4]);
+  // Фото другого автора или с подписью — своей плашкой; пауза больше двух минут — новый альбом.
+  const later = thread.threadItems([photo(2, '05'), { ...photo(3, '05'), created_at: '2026-12-18T16:40:00+05:00' }]);
+  assert.deepEqual(later.map((item) => item.type), ['message', 'message']);
+  const captioned = thread.threadItems([photo(2, '05'), photo(3, '06', { body: 'вот' })]);
+  assert.deepEqual(captioned.map((item) => item.type), ['message', 'message']);
+  assert.deepEqual(thread.threadPhotos(messages).map((item) => item.id), [2, 3, 4, 8]);
+});
+
+test('18.12: превью фото держит место по его размерам и не растягивает маленькое', async () => {
+  const thread = await import('../src/components/client_cards/requestThread.js');
+  assert.deepEqual(thread.fitPhoto(2560, 1440, 300, 260), { width: 300, height: 169 });
+  assert.deepEqual(thread.fitPhoto(720, 1600, 300, 260), { width: 117, height: 260 });
+  assert.deepEqual(thread.fitPhoto(120, 80, 300, 260), { width: 120, height: 80 });
+  // Без размеров (фото до 18.12) — 4:3 по ширине.
+  assert.deepEqual(thread.fitPhoto(null, null, 300, 260), { width: 300, height: 225 });
+  assert.deepEqual([1, 2, 3, 4, 5, 7].map(thread.albumColumns), [1, 2, 3, 2, 3, 3]);
+});
+
+test('18.12: запрос открывается на месте списка — без окна, с переходом и экраном во всю высоту', () => {
+  const list = source('../src/components/client_cards/RequestsList.jsx');
+  assert.doesNotMatch(list, /IosModal/);
+  assert.match(list, /<SwapView viewKey=\{open \? `request:\$\{open\.id\}` : 'list'\}/);
+  assert.match(list, /variant="page" onBack=\{closeRequest\}/);
+  // Строка статусов — над списком и над открытым запросом («вот эту плашку оставить»): вне SwapView, и по ней —
+  // назад к списку с выбранным статусом.
+  const strip = list.indexOf('<StageStrip items={strip} value={stage} onChange={chooseStage} />');
+  assert.ok(strip > 0 && strip < list.indexOf('<SwapView'), 'строка статусов стоит над сменой экранов');
+  assert.equal(list.match(/<StageStrip /g).length, 1);
+  assert.match(list, /const chooseStage = \(value\) => \{\s*setStage\(value\);\s*if \(open\) closeRequest\(\);/);
+  const panel = source('../src/components/client_cards/RequestsPanel.jsx');
+  // Фото — превью в переписке и просмотр на весь экран, а не ссылка-файл.
+  assert.match(panel, /<PhotoAlbum messages=\{album \? item\.messages : \[message\]\}/);
+  assert.match(panel, /<PhotoViewer api=\{api\}/);
+});
+
+test('18.12: внутренний комментарий — кнопкой «Комментарий» в шапке запроса, поле — внизу, без переключателя', () => {
+  const panel = source('../src/components/client_cards/RequestsPanel.jsx');
+  // «Не переключением, а просто нажатием на кнопку, как в чат2деск»; «кнопка комментария должна быть в данной части
+  // экрана» — в шапке запроса, как «Заметка» в шапке чата ChatApp. Нажатие открывает внизу поле комментария.
+  assert.match(panel, /const noteButton = canNote && \(\s*<button type="button" onClick=\{\(\) => setNoteOpen\(\(value\) => !value\)\} aria-pressed=\{noteOpen\}/);
+  const header = panel.slice(panel.indexOf('data-request-header'), panel.indexOf('<section className={`flex min-h-[440px]'));
+  assert.match(header, /Запрос №\{requestId\}<\/h2>[\s\S]*\{noteButton && <div className="shrink-0 self-center">\{noteButton\}<\/div>\}/);
+  // Кнопка объявлена до шапки окна телефона, которая её тоже ставит (иначе — обращение до объявления).
+  assert.ok(panel.indexOf('const noteButton = ') < panel.indexOf('const headerBlock = ('));
+  // Поле комментария — своё (черновик ответа не теряется), сохранение — своей ручкой; рядом с «Отправить» кнопки нет.
+  assert.match(panel, /const saveNote = async \(\) => \{\s*const body = noteText\.trim\(\);[\s\S]{0,160}api\.addNote\(requestId, body\)/);
+  assert.match(panel, /\{writingNote \? noteComposer : \(sendable && composer\)\}/);
+  const composer = panel.slice(panel.indexOf('const composer = ('), panel.indexOf('const closedRow = '));
+  assert.doesNotMatch(composer, /saveNote|Комментарий/);
+  assert.doesNotMatch(panel, /noteMode|label: 'Внутренний комментарий'/);
+  // Оператору кнопки нет: она только у тех, кому сервер открыл комментарии (can_note).
+  assert.match(panel, /const canNote = Boolean\(detail\.can_note\);/);
+});
+
+test('18.12: переписка как в чатах ChatApp — лента по центру, дни плашками, свои справа зелёным', () => {
+  const panel = source('../src/components/client_cards/RequestsPanel.jsx');
+  const chat = source('../src/components/wazzup/WazzupChatsView.jsx');
+  // Те же цвета, что у плашек ChatApp: своё — зелёное, чужое — белое с рамкой, полотно — серое.
+  for (const color of ['rounded-br-md bg-[#dcf8c6]', 'rounded-bl-md bg-white', 'ring-1 ring-slate-200/60', 'bg-[#f2f2f7]',
+    'max-w-[1040px]', 'rounded-full bg-slate-500/10 px-3 py-1 text-[11px] font-medium text-slate-500']) {
+    assert.ok(chat.includes(color), `в ChatApp: ${color}`);
+    assert.ok(panel.includes(color), `в запросе: ${color}`);
+  }
+  assert.match(panel, /rows\.map\(\(item\) => \{\s*if \(item\.type === 'day'\) return <DayPill/);
+  // Тёмная тема — те же цвета, что у ChatApp.
+  const css = source('../src/styles.css');
+  assert.match(css, /html\[data-otp-theme='dark'\] \.otp-req-out \{ background-color: #203b31 !important; \}/);
+});
+
+test('18.12: дни в переписке — «Сегодня», «Вчера», «16 декабря»; имя — над первой плашкой серии', async () => {
+  const thread = await import('../src/components/client_cards/requestThread.js');
+  assert.equal(thread.dayLabel('2026-12-18', '2026-12-18'), 'Сегодня');
+  assert.equal(thread.dayLabel('2026-12-17', '2026-12-18'), 'Вчера');
+  assert.equal(thread.dayLabel('2026-12-16', '2026-12-18'), '16 декабря');
+  assert.equal(thread.dayLabel('2025-12-31', '2026-01-01'), 'Вчера');
+  assert.equal(thread.dayLabel('2025-11-30', '2026-01-02'), '30 ноября 2025');
+  assert.equal(thread.dayLabel('', '2026-12-18'), '');
+  const at = (day, time) => `2026-12-${day}T${time}:00+05:00`;
+  const items = thread.threadItems([
+    { id: 1, direction: 'out', author_user_id: 30, author_name: 'Анна', created_at: at(17, '23:50'), body: 'прошу' },
+    { id: 2, direction: 'out', author_user_id: 30, author_name: 'Анна', created_at: at(18, '09:00'), body: 'напоминаю' },
+    { id: 3, direction: 'out', author_user_id: 30, author_name: 'Анна', created_at: at(18, '09:01'), body: 'срочно' },
+    { id: 4, direction: 'in', author_user_id: 41, author_name: 'Ольга', created_at: at(18, '09:05'), body: 'смотрю' },
+    { id: 5, direction: 'event', author_name: 'Ольга', created_at: at(18, '09:06'), body: 'taken' },
+    { id: 6, direction: 'in', author_user_id: 41, author_name: 'Ольга', created_at: at(18, '09:07'), body: 'готово' },
+  ]);
+  const rows = thread.threadWithDays(items, '2026-12-18');
+  assert.deepEqual(rows.map((row) => (row.type === 'day' ? row.label : `${row.type}:${row.message.id}${row.showAuthor ? '+' : ''}`)),
+    ['Вчера', 'message:1+', 'Сегодня', 'message:2+', 'message:3', 'message:4+', 'line:5', 'message:6+']);
+});
+
+test('18.12: карточка клиента в запросе — раскрытием в правой панели, а не окном', () => {
+  const view = source('../src/components/client_cards/ClientCardsView.jsx');
+  assert.doesNotMatch(view, /CardDetail/);
+  const info = source('../src/components/client_cards/RequestInfo.jsx');
+  assert.match(info, /<Disclosure open=\{open\}>[\s\S]{0,600}<CardDetailContent api=\{api\}/);
+  assert.doesNotMatch(info, /IosModal|onOpenCard/);
+  // Окно обращения в журнале и в телефоне — то же содержимое.
+  const detail = source('../src/components/client_cards/CardDetail.jsx');
+  assert.match(detail, /<IosModal[\s\S]*<CardDetailContent api=\{api\} detail=\{detail\}/);
+});

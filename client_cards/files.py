@@ -12,6 +12,7 @@
 контракт, что у «Обращений» и фотографий посылок.
 """
 
+import io
 import logging
 import os
 import re
@@ -60,6 +61,73 @@ def file_kind(filename, content_type):
     return KIND_DOCUMENT
 
 
+# Фото запроса хранятся в WebP (владелец, 18.12.2026: «чтобы фотки у нас хранились в вебпи»): снимок экрана
+# PNG на 700 КБ становится ~100 КБ, и переписка показывает фото сразу, без лишнего нажатия. Длинная сторона —
+# не больше 2560 px: больше экран не покажет, а скриншот текста остаётся читаемым при качестве 85.
+WEBP_MIME = 'image/webp'
+WEBP_MAX_SIDE = 2560
+WEBP_QUALITY = 85
+# Что переводим: растровые снимки и фото. GIF (бывает анимированным), HEIC (Pillow его не читает) и уже WebP
+# без лишнего размера остаются как есть.
+_TO_WEBP_FORMATS = ('PNG', 'JPEG', 'MPO', 'BMP', 'TIFF', 'WEBP')
+
+
+def to_webp(data, filename, content_type=None):
+    """Фото → WebP: {'data', 'name', 'mime', 'width', 'height'}. Поворот по EXIF — сразу в пикселях, прозрачность
+    сохраняется. None — это не фото или его не перевести (тогда файл хранится как есть). Небольшой WebP
+    не перекодируется — только читаются его размеры."""
+    if file_kind(filename, content_type) != KIND_PHOTO or not data:
+        return None
+    try:
+        from PIL import Image, ImageOps  # noqa: PLC0415 — Pillow нужен только загрузке фото
+
+        with Image.open(io.BytesIO(data)) as image:
+            fmt = (image.format or '').upper()
+            if fmt not in _TO_WEBP_FORMATS or getattr(image, 'is_animated', False):
+                return None
+            if fmt == 'WEBP' and max(image.size) <= WEBP_MAX_SIDE:
+                width, height = image.size
+                return {'data': data, 'name': _webp_name(filename), 'mime': WEBP_MIME, 'width': width, 'height': height}
+            picture = ImageOps.exif_transpose(image)
+            alpha = picture.mode in ('RGBA', 'LA') or (picture.mode == 'P' and 'transparency' in picture.info)
+            picture = picture.convert('RGBA' if alpha else 'RGB')
+            if max(picture.size) > WEBP_MAX_SIDE:
+                picture.thumbnail((WEBP_MAX_SIDE, WEBP_MAX_SIDE), Image.LANCZOS)
+            out = io.BytesIO()
+            picture.save(out, 'WEBP', quality=WEBP_QUALITY, method=4)
+            width, height = picture.size
+    except Exception:  # noqa: BLE001 — битый или неизвестный файл хранится как прислали
+        logging.info('client_cards: фото %s не переведено в WebP', safe_name(filename), exc_info=True)
+        return None
+    return {'data': out.getvalue(), 'name': _webp_name(filename), 'mime': WEBP_MIME, 'width': width, 'height': height}
+
+
+def _webp_name(filename):
+    """«Скрин.png» → «Скрин.webp»."""
+    base = os.path.splitext(safe_name(filename, 'photo'))[0] or 'photo'
+    return base + '.webp'
+
+
+def telegram_photo(data, filename, content_type=None):
+    """WebP для Telegram — в JPEG: sendPhoto надёжно принимает JPEG и PNG, а WebP документом клиенты Telegram
+    рисуют как стикер. (data, имя, mime); не WebP или не перевести — как было."""
+    if str(content_type or '').lower() != WEBP_MIME and not str(filename or '').lower().endswith('.webp'):
+        return data, filename, content_type
+    try:
+        from PIL import Image  # noqa: PLC0415
+
+        with Image.open(io.BytesIO(data)) as image:
+            picture = image.convert('RGBA')
+            flat = Image.new('RGB', picture.size, (255, 255, 255))
+            flat.paste(picture, mask=picture.getchannel('A'))
+            out = io.BytesIO()
+            flat.save(out, 'JPEG', quality=90)
+    except Exception:  # noqa: BLE001
+        logging.info('client_cards: WebP %s не переведён в JPEG для Telegram', safe_name(filename), exc_info=True)
+        return data, filename, content_type
+    return out.getvalue(), os.path.splitext(safe_name(filename, 'photo'))[0] + '.jpg', 'image/jpeg'
+
+
 def storage_ready(gcs):
     try:
         return bool(gcs and gcs.get('bucket_name') and gcs['bucket_name']())
@@ -106,18 +174,18 @@ def load(gcs, ref):
         return None
 
 
-def signed_url(gcs, ref, *, content_type=None, filename=None, minutes=SIGNED_URL_MINUTES):
+def signed_url(gcs, ref, *, content_type=None, filename=None, minutes=SIGNED_URL_MINUTES, download=False):
     """Временная ссылка на файл — браузер качает его прямо из хранилища (видео с перемоткой).
-    None — подписать не вышло."""
+    download — отдать файлом («Скачать» в просмотре фото), а не показать. None — подписать не вышло."""
     bucket, blob_path = _split(ref)
     if not bucket or not gcs or not gcs.get('client'):
         return None
     try:
-        disposition = 'inline'
+        disposition = 'attachment' if download else 'inline'
         if filename:
             # Имя без кавычек и переводов строк; кириллицу подпись хранилища не любит.
             ascii_name = re.sub(r'[^A-Za-z0-9._-]+', '_', safe_name(filename)) or 'file'
-            disposition = 'inline; filename="%s"' % ascii_name
+            disposition = '%s; filename="%s"' % (disposition, ascii_name)
         return gcs['client']().bucket(bucket).blob(blob_path).generate_signed_url(
             version='v4', expiration=timedelta(minutes=max(1, int(minutes))), method='GET',
             response_disposition=disposition,

@@ -25,12 +25,12 @@ import { ArrowRight, ChevronDown, ChevronsDownUp, ChevronsUpDown, ClipboardList,
 
 import InfoHint from '../common/InfoHint';
 import { IosPager, IosSegmented, iosBtnGhost, iosBtnSecondary, iosCard, iosGroupLabel } from '../ui/ios';
-import { ChatMark, DOT, OutgoingMark, WORD } from './RequestsList';
+import { ChatMark, DOT, WORD } from './RequestsList';
 import {
     STAGE_TONES, cityColumns, cityTableRows, correctionsOf, errorText, fmtShare, fmtWhen, heatLevel, pageOf, parentIds,
     topicDiff,
 } from './cardRules';
-import { EmptyState, Spinner } from './ui';
+import { EmptyState, OutgoingMark, Spinner } from './ui';
 
 const CITY_UNKNOWN = 'Город не указан';
 

@@ -411,6 +411,8 @@ _STATEMENTS = [
         file_kind               VARCHAR(16),
         note                    TEXT,
         via                     VARCHAR(16),
+        file_width              INTEGER,
+        file_height             INTEGER,
         created_at              TIMESTAMP NOT NULL
     )
     """,
@@ -698,6 +700,9 @@ _ADDED_COLUMNS = [
     ('client_card_requests', 'partner_key_id', 'INTEGER'),
     ('client_card_requests', 'external_id', 'VARCHAR(128)'),
     ('client_card_requests', 'source_ref', 'JSONB'),
+    # 18.12.2026: размеры фото переписки (фото хранятся в WebP, files.to_webp) — место под фото до загрузки.
+    ('client_card_request_messages', 'file_width', 'INTEGER'),
+    ('client_card_request_messages', 'file_height', 'INTEGER'),
     ('client_card_request_messages', 'via', 'VARCHAR(16)'),
     # Обращение из чата Тез без звонка (карточка-переписка, direction 'chat'): тот же источник,
     # ключ, номер у партнёра и чат, что у запроса.

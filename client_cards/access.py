@@ -448,6 +448,20 @@ def can_reopen(ctx, request):
     return not is_open(request) and _is_author(ctx, request) and is_working(ctx)
 
 
+def can_see_notes(ctx, department_id):
+    """Внутренние комментарии в переписке запросов отдела (владелец, 18.12.2026: «его не видят операторы,
+    видят суперадмины, руководитель Тез КЦ и весь состав ООЗ»): суперадмин, глава отдела и те, кто ведёт его
+    доску поимённо (BOARD_USER_IDS — ООЗ). Они же пишут комментарии."""
+    if department_id is None or not is_working(ctx):
+        return False
+    department_id = int(department_id)
+    if _role(ctx) == 'super_admin':
+        return True
+    if department_id in _headed(ctx) and department_id in _provided(ctx):
+        return True
+    return department_id in board_department_ids(ctx)
+
+
 def can_see_analytics(ctx, department_id):
     """Аналитика по запросам (п. 9): тем, кто ведёт все запросы отдела, и руководителям
     отделов-получателей (им — по своим отделам)."""

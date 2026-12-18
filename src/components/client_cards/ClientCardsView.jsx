@@ -25,7 +25,6 @@ import { Bell } from 'lucide-react';
 import CustomSelect from '../ui/CustomSelect';
 import { APPLE_FONT, IosSegmented, iosCard } from '../ui/ios';
 import AnalyticsTab from './AnalyticsTab';
-import CardDetail from './CardDetail';
 import JournalTab from './JournalTab';
 import NotifyPanel from './NotifyPanel';
 import ReportTab from './ReportTab';
@@ -87,8 +86,6 @@ export default function ClientCardsView({ apiBaseUrl, withAccessTokenHeader, sho
     const clearFocus = useCallback(() => setFocus(null), []);
     // «Уведомления в Telegram» — на месте содержимого вкладки, пока открыты.
     const [notifyOpen, setNotifyOpen] = useState(false);
-    // Карточка клиента, открытая из запроса (IC-370, п. 3).
-    const [cardId, setCardId] = useState(null);
 
     const load = useCallback(async (department) => {
         try {
@@ -212,14 +209,13 @@ export default function ClientCardsView({ apiBaseUrl, withAccessTokenHeader, sho
                               sourceFilter={Object.prototype.hasOwnProperty.call(boot, 'tez_links')}
                               sources={boot.request_sources || null}
                               directions={directionsOn}
-                              focusRequestId={focus} onFocusHandled={clearFocus} onOpenCard={setCardId}
+                              focusRequestId={focus} onFocusHandled={clearFocus}
                               onUnread={(count) => setBoot((prev) => (prev && prev.unread_requests !== count
                                   ? { ...prev, unread_requests: count } : prev))} />
             )}
             {!notifyOpen && active === 'analytics' && canAnalytics && (
                 <AnalyticsTab api={api} departmentId={departmentId} toast={toast} directions={directionsOn} />
             )}
-            {cardId && <CardDetail api={api} cardId={cardId} onClose={() => setCardId(null)} />}
             {!notifyOpen && active === 'journal' && (
                 <JournalTab api={api} departmentId={departmentId} categories={boot.categories} toast={toast} directions={directionsOn}
                             onOpenRequest={(id) => { setFocus(id); chooseTab('requests'); }} />

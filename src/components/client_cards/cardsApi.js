@@ -98,7 +98,11 @@ export const createCardsApi = (apiBaseUrl, getHeaders = null) => {
         // Звук уведомлений: {enabled, name} — мелодия из списка сервера.
         saveSound: (sound) => axios.put(url('/notify'), { sound }, config()),
         analytics: (params) => axios.get(url('/analytics'), config({ params })),
-        requestFileJson: (id, messageId) => axios.get(url(`/requests/${id}/files/${messageId}`), config({ responseType: 'blob' })),
+        // params.download = 1 — ссылка, которая отдаёт файл скачиванием («Скачать» в просмотре фото).
+        requestFileJson: (id, messageId, params = {}) => axios.get(url(`/requests/${id}/files/${messageId}`),
+            config({ params, responseType: 'blob' })),
+        // Внутренний комментарий (18.12.2026): видят суперадмины, руководитель и ООЗ, оператор нет.
+        addNote: (id, body) => axios.post(url(`/requests/${id}/note`), { body }, config()),
         // Связь аккаунтов Тез с учётками (18.12.2026): свои связи и просьбы Тез, связи отдела руководителю.
         partnerLinks: (departmentId) => axios.get(url('/partner/links'),
             config({ params: departmentId ? { department_id: departmentId } : {} })),

@@ -2232,7 +2232,12 @@ def test_api_requests_flow(api):
     assert request['account']['url'].endswith('detail=driver%3A12345&view=overview') and request['unread'] == 0
     assert [(m['direction'], bool(m['file']), m['pending']) for m in created['messages']] == [
         ('out', False, False), ('out', True, False)]
-    assert created['messages'][1]['file'] == {'name': 'Скрин.png', 'mime': 'image/png', 'size': 3, 'kind': 'photo'}
+    # Три байта «Скрин.png» — не картинка: в WebP не переводится, хранится как есть; ссылку на фото переписка
+    # получает сразу (показывает его без нажатия), размеров у непрочитанного фото нет.
+    photo = created['messages'][1]['file']
+    assert {key: photo[key] for key in ('name', 'mime', 'size', 'kind', 'width', 'height')} == {
+        'name': 'Скрин.png', 'mime': 'image/png', 'size': 3, 'kind': 'photo', 'width': None, 'height': None}
+    assert photo['url'].startswith('https://storage.example/')
     status, body = api.post('/requests', json={'card_id': card_id, 'destination_id': w.finance, 'body': ''})
     assert (status, body['code']) == (400, 'REQUEST_EMPTY')
 
@@ -2258,7 +2263,9 @@ def test_api_requests_flow(api):
     assert detail['request']['unread'] == 0 and api.get('/requests')[1]['unread_requests'] == 0
     incoming = detail['messages'][-1]
     assert incoming['direction'] == 'in' and incoming['author_name'] == 'Айгуль' and incoming['body'] == 'Вот выписка'
-    assert incoming['file'] == {'name': 'выписка.pdf', 'mime': 'application/pdf', 'size': 1024, 'kind': 'document'}
+    # Документ из Telegram: ни размеров, ни ссылки заранее — открывается по нажатию.
+    assert incoming['file'] == {'name': 'выписка.pdf', 'mime': 'application/pdf', 'size': 1024, 'kind': 'document',
+                                'width': None, 'height': None, 'url': None}
     # Наш файл — ссылкой на хранилище; чужого сообщения в запросе нет.
     ours = detail['messages'][1]
     assert api.get('/requests/%d/files/%d' % (request['id'], ours['id']))[1]['url'].startswith('https://storage.example/')
@@ -2892,6 +2899,66 @@ def test_api_requests_registry_for_the_ooz_head(api):
     status, analytics = api.get('/analytics', user=HEAD)
     assert status == 200 and [(item['id'], item['title'], item['received']) for item in analytics['destination']] == [
         ('branch:L2 (ООЗ)', 'L2 (ООЗ)', 1)]
+
+
+def test_api_photos_are_stored_as_webp_and_shown_without_a_click(api):
+    """Фото запроса хранятся в WebP (владелец, 18.12.2026: «чтобы фотки у нас хранились в вебпи и были видны без
+    самого нажатия»): снимок PNG ложится в хранилище WebP с размерами, переписка сразу получает ссылку на него."""
+    from PIL import Image
+
+    w = api.w
+    picture = Image.new('RGB', (3000, 1500), (30, 120, 200))
+    raw = BytesIO()
+    picture.save(raw, 'PNG')
+    card_id = _ready_card(w, w.ctx(ANNA), key='webp-1')
+    status, created = api.post('/requests', data={'card_id': str(card_id), 'body': 'Скрин с ошибкой',
+                                                  'files': (BytesIO(raw.getvalue()), 'Снимок экрана.png', 'image/png')},
+                               content_type='multipart/form-data')
+    assert status == 201
+    photo = next(item['file'] for item in created['messages'] if item['file'])
+    assert (photo['name'], photo['mime'], photo['kind']) == ('Снимок экрана.webp', 'image/webp', 'photo')
+    assert (photo['width'], photo['height']) == (2560, 1280) and photo['size'] < len(raw.getvalue())
+    assert photo['url'].startswith('https://storage.example/')
+    (_bucket, path), stored = next(iter(w.storage.blobs.items()))
+    assert path.endswith('_Снимок экрана.webp') and Image.open(BytesIO(stored)).format == 'WEBP'
+    # «Скачать» в просмотре — ссылка, которая отдаёт файл скачиванием.
+    message_id = next(item['id'] for item in created['messages'] if item['file'])
+    request_id = created['request']['id']
+    assert api.get('/requests/%d/files/%d?download=1' % (request_id, message_id))[1]['url'].startswith('https://')
+
+
+def test_api_internal_notes_for_ooz_and_management_only(api):
+    """Внутренний комментарий (владелец, 18.12.2026: «как в чат2деск, его не видят операторы, видят суперадмины,
+    руководитель Тез КЦ и весь состав ООЗ»): пишут и видят ООЗ, глава отдела и суперадмин; оператор-автор и
+    старший смены — нет. «Непрочитанное» автора и версия запроса для партнёра от комментария не меняются."""
+    from client_cards import partner_queries
+
+    w = api.w
+    card_id = _ready_card(w, w.ctx(ANNA), key='note-1')
+    status, created = api.post('/requests', json={'card_id': card_id, 'body': 'Водитель не может сменить номер'})
+    request_id = created['request']['id']
+    with w.db._get_cursor() as cursor:
+        version = partner_queries.request_versions(cursor, [request_id]).get(request_id)
+    assert api.get('/requests/%d' % request_id)[1]['can_note'] is False
+    assert api.post('/requests/%d/note' % request_id, json={'body': 'Проверьте второй аккаунт'})[1]['code'] == \
+        'REQUEST_NOTE_FORBIDDEN'
+    assert api.post('/requests/%d/note' % request_id, user=BOARDER, json={'body': '  '})[1]['code'] == 'REQUEST_NOTE_EMPTY'
+    status, detail = api.post('/requests/%d/note' % request_id, user=BOARDER,
+                              json={'body': 'На новом номере есть второй аккаунт — уточняю у Тез'})
+    assert status == 200 and detail['can_note'] is True
+    note = detail['messages'][-1]
+    assert (note['direction'], note['author_name'], note['body']) == (
+        rules.MESSAGE_NOTE, 'Ведущий Доски', 'На новом номере есть второй аккаунт — уточняю у Тез')
+    for user, sees in ((BOARDER, True), (HEAD, True), (SUPER, True), (ANNA, False), (BORIS, False), (SV, False)):
+        status, body = api.get('/requests/%d' % request_id, user=user)
+        assert status == 200, user
+        assert (rules.MESSAGE_NOTE in [item['direction'] for item in body['messages']], body['can_note']) == (sees, sees), user
+    with w.db._get_cursor() as cursor:
+        cursor.execute("SELECT author_unread_count FROM client_card_requests WHERE id = %s", (request_id,))
+        assert cursor.fetchone()[0] == 0
+        assert partner_queries.request_versions(cursor, [request_id]).get(request_id) == version
+        assert partner_queries.unemitted_messages(cursor, request_id) == [] or all(
+            row['direction'] != rules.MESSAGE_NOTE for row in partner_queries.unemitted_messages(cursor, request_id))
 
 
 def test_api_notify_sound_and_category_editors(api, monkeypatch):

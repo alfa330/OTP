@@ -32,7 +32,7 @@
  * при этом не пропадает (mergeRows). Пока перенос не подтверждён, фоновый ответ не
  * применяется — он мог уйти до переноса и вернул бы строку в старый статус.
  */
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
     AlarmClock, ChevronDown, Download, Inbox, Loader2, MessagesSquare, RefreshCw, Search, SlidersHorizontal, Timer,
     UserCheck, X,
@@ -40,9 +40,10 @@ import {
 
 import CustomSelect from '../ui/CustomSelect';
 import IosDateRangePicker from '../ui/DateRangePicker';
-import { IosSegmented, IosMenuPopover, IosModal, iosBtnSecondary, iosCard } from '../ui/ios';
+import { IosSegmented, IosMenuPopover, iosBtnSecondary, iosCard } from '../ui/ios';
 import { periodPresets } from './JournalTab';
 import { Thread } from './RequestsPanel';
+import { SwapView } from './motion';
 import {
     CLOSED_STAGES, DESTINATION_NONE, DIRECTION_FILTERS, EMPTY_REQUEST_FILTERS, KIND_FILTERS, REQUEST_SORTS,
     REQUEST_SORT_CREATED, REQUEST_SORT_UPDATED, STAGE_OPEN, STAGE_TONES, activeFilterCount, almatyToday,
@@ -52,7 +53,7 @@ import {
     requestListParams, requestPerson, requestTimers, shiftCounts, shortTopic, stageFilters, timerLine,
 } from './cardRules';
 import { saveBlobResponse } from './download';
-import { EmptyState, Spinner } from './ui';
+import { EmptyState, OutgoingMark, Spinner } from './ui';
 
 const POLL_MS = 30000;
 
@@ -169,11 +170,6 @@ export const ChatMark = ({ request }) => (isChatRequest(request) ? (
         <MessagesSquare size={13} aria-hidden="true" />
     </span>
 ) : null);
-// Исходящий звонок (18.12.2026): запросы обоих направлений в одном списке — у исходящих пометка.
-export const OutgoingMark = () => (
-    <span className="shrink-0 rounded-full bg-indigo-50 px-1.5 py-px text-[10.5px] font-medium text-indigo-700 ring-1 ring-inset ring-indigo-200"
-          title="Запрос по исходящему звонку">Исход</span>
-);
 
 export const RequestRow = ({ request, userId, staff, canMove, onOpen, onOpenMenu, onTake = null, taking = false, now = null }) => {
     // «Есть новое»: автору — ответ или статус, получателю — его уведомление (сервер: fresh).
@@ -250,10 +246,52 @@ export const RequestRow = ({ request, userId, staff, canMove, onOpen, onOpenMenu
 
 const NO_IDS = [];
 
+/* Что прокручивает список: ближайший прокручиваемый родитель или окно. Запрос открывается на месте списка
+   (18.12.2026) — страницу поднимаем к его началу, а при «назад» возвращаем, где список читали. */
+const scrollParentOf = (node) => {
+    let element = node?.parentElement;
+    while (element && element !== document.body) {
+        const style = window.getComputedStyle(element);
+        if (/(auto|scroll)/.test(style.overflowY) && element.scrollHeight > element.clientHeight + 1) return element;
+        element = element.parentElement;
+    }
+    return window;
+};
+const scrollOf = (parent) => (parent === window ? window.scrollY : parent.scrollTop);
+const scrollToTop = (parent, top) => {
+    if (parent === window) window.scrollTo({ top, behavior: 'auto' });
+    else parent.scrollTo({ top, behavior: 'auto' });
+};
+
+/* Экран запроса — во всю высоту окна под шапкой раздела (на компьютере): переписка прокручивается внутри,
+   поле ответа всегда внизу на виду. На узком экране — обычной высоты, информация под перепиской. */
+function RequestFrame({ children }) {
+    const ref = useRef(null);
+    const [height, setHeight] = useState(null);
+    useLayoutEffect(() => {
+        const measure = () => {
+            const node = ref.current;
+            if (!node) return;
+            if (window.innerWidth < 1024) { setHeight(null); return; }
+            const top = node.getBoundingClientRect().top;
+            setHeight(Math.max(520, Math.round(window.innerHeight - Math.max(0, top) - 24)));
+        };
+        measure();
+        // После того как страницу подняли к началу экрана запроса.
+        const frame = requestAnimationFrame(measure);
+        window.addEventListener('resize', measure);
+        return () => {
+            cancelAnimationFrame(frame);
+            window.removeEventListener('resize', measure);
+        };
+    }, []);
+    return <div ref={ref} style={height ? { height } : undefined}>{children}</div>;
+}
+
 export default function RequestsList({
     api, toast, departmentId = null, canMove = false, staff: staffView = null, userId = null, stages = [], categories = [],
     destinations: allDestinations = NO_IDS, seesAll = true, myQueueIds = NO_IDS, limits = null, focusRequestId = null,
-    onFocusHandled = null, onUnread = null, onOpenCard = null, canExport = false, sourceFilter = false, directions = false,
+    onFocusHandled = null, onUnread = null, canExport = false, sourceFilter = false, directions = false,
     sources = null,
 }) {
     // Таймеры строк тикают раз в полминуты — без перечитывания списка.
@@ -280,6 +318,30 @@ export default function RequestsList({
     const [loading, setLoading] = useState(false);
     const [moreBusy, setMoreBusy] = useState(false);
     const [open, setOpen] = useState(null);
+    // Запрос открывается на месте списка (владелец, 18.12.2026): где список читали — туда и вернёмся.
+    const rootRef = useRef(null);
+    const savedScroll = useRef(null);
+    const openPage = useCallback((next) => {
+        setOpen((prev) => {
+            if (!prev && rootRef.current) savedScroll.current = scrollOf(scrollParentOf(rootRef.current));
+            return next;
+        });
+    }, []);
+    const closeRequest = useCallback(() => setOpen(null), []);
+    const openId = open?.id ?? null;
+    useLayoutEffect(() => {
+        const node = rootRef.current;
+        if (!node) return;
+        const parent = scrollParentOf(node);
+        if (openId) {
+            const base = parent === window ? 0 : parent.getBoundingClientRect().top;
+            const top = node.getBoundingClientRect().top - base + scrollOf(parent) - 12;
+            if (scrollOf(parent) > top) scrollToTop(parent, Math.max(0, top));
+        } else if (savedScroll.current !== null) {
+            scrollToTop(parent, savedScroll.current);
+            savedScroll.current = null;
+        }
+    }, [openId]);
     const [menu, setMenu] = useState(null);
     const [moreOpen, setMoreOpen] = useState(false);
     const [taking, setTaking] = useState(null);
@@ -374,7 +436,7 @@ export default function RequestsList({
     // Ссылка из Telegram, колокола или журнала: открыть названный запрос.
     useEffect(() => {
         if (!focusRequestId) return;
-        setOpen({ id: Number(focusRequestId), subtitle: '' });
+        openPage({ id: Number(focusRequestId), subtitle: '' });
         onFocusHandled?.();
     }, [focusRequestId, onFocusHandled]);
 
@@ -404,7 +466,7 @@ export default function RequestsList({
         if (!next || next === request.stage) return;
         // «Решён» и «Отменён» — с итогом: открываем запрос сразу на поле итога (п. 5 ТЗ IC-370).
         if (CLOSED_STAGES.includes(next)) {
-            setOpen({ id: request.id, subtitle: openSubtitle(request), panel: { kind: 'close', stage: next } });
+            openPage({ id: request.id, subtitle: openSubtitle(request), panel: { kind: 'close', stage: next } });
             return;
         }
         movingRef.current += 1;
@@ -452,7 +514,7 @@ export default function RequestsList({
         }
     };
 
-    const openRequest = (request) => setOpen({ id: request.id, subtitle: openSubtitle(request) });
+    const openRequest = (request) => openPage({ id: request.id, subtitle: openSubtitle(request) });
     const openMenu = (request, anchor) => setMenu({ request, anchor });
 
     // «Принять в работу» из строки: кто успел первым — тот ответственный; опоздавшему — кто взял.
@@ -525,10 +587,15 @@ export default function RequestsList({
         onSelect: () => changeStage(menu.request, item.value),
     })) : [];
 
-    return (
-        <div className="space-y-3">
-            <StageStrip items={strip} value={stage} onChange={setStage} />
+    // Строка статусов стоит и над открытым запросом (владелец, 18.12.2026: «вот эту плашку оставить»): по ней —
+    // назад к списку, сразу с выбранным статусом.
+    const chooseStage = (value) => {
+        setStage(value);
+        if (open) closeRequest();
+    };
 
+    const listView = (
+        <div className="space-y-3">
             {/* Фильтры — двумя рядами от края до края (владелец, 18.12.2026: «почему это не симметрично, нужно
                 сделать красиво и аккуратно»). Первый ряд: поиск (тянется на свободное место), период, «Какие звонки»
                 и отдел; второй: исполнитель, «Просроченные» и «Ещё фильтры» слева, порядок, выгрузка и «Обновить»
@@ -687,20 +754,27 @@ export default function RequestsList({
                     Показать ещё{left > 0 ? ` · ${left}` : ''}
                 </button>
             )}
+        </div>
+    );
 
+    return (
+        <div ref={rootRef} className="space-y-3">
+            <StageStrip items={strip} value={stage} onChange={chooseStage} />
+            {/* Запрос открывается на месте списка, а не окном поверх (владелец, 18.12.2026): слева задача и
+                переписка, справа вся информация; «‹ Запросы» возвращает к списку там же, где его читали. */}
+            <SwapView viewKey={open ? `request:${open.id}` : 'list'} direction={open ? 1 : -1}>
+                {open ? (
+                    <RequestFrame>
+                        <Thread key={open.id} api={api} requestId={open.id} variant="page" onBack={closeRequest}
+                                onChanged={onThreadChanged} toast={toast} limits={limits} userId={userId} stages={stages}
+                                initialPanel={open.panel || null} categories={categories}
+                                onOpenRequest={(id) => openPage({ id: Number(id), subtitle: '' })}
+                                onLeft={() => { closeRequest(); loadRef.current(!busyRef.current); }} />
+                    </RequestFrame>
+                ) : listView}
+            </SwapView>
             <IosMenuPopover open={Boolean(menu)} anchor={menu?.anchor} items={stageMenuItems} label="Статус запроса"
                             onClose={() => setMenu(null)} />
-
-            <IosModal open={Boolean(open)} onClose={() => setOpen(null)} maxWidth="max-w-3xl"
-                      title={open ? `Запрос №${open.id}` : ''} subtitle={open?.subtitle || ''}
-                      bodyClassName="thin-scroll flex min-h-0 flex-1 flex-col sm:h-[min(78vh,760px)] sm:flex-none">
-                {open && (
-                    <Thread key={open.id} api={api} requestId={open.id} variant="window" onChanged={onThreadChanged}
-                            toast={toast} limits={limits} userId={userId} stages={stages} initialPanel={open.panel || null}
-                            onOpenCard={onOpenCard} categories={categories}
-                            onLeft={() => { setOpen(null); loadRef.current(!busyRef.current); }} />
-                )}
-            </IosModal>
         </div>
     );
 }

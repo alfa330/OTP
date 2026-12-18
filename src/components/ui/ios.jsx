@@ -1148,7 +1148,7 @@ export const IosLightbox = ({
     return createPortal(
         <div
             ref={rootRef}
-            className="fixed inset-0 z-[300] flex cursor-zoom-out items-center justify-center bg-slate-900/85 p-4 outline-none"
+            className="otp-lightbox-in fixed inset-0 z-[300] flex cursor-zoom-out items-center justify-center bg-slate-900/85 p-4 outline-none"
             style={{ fontFamily: APPLE_FONT }}
             onClick={onClose}
             role="dialog"
@@ -1157,13 +1157,15 @@ export const IosLightbox = ({
             tabIndex={-1}
         >
             <img
+                /* Новое фото при листании — новый элемент: оно мягко проявляется, а не подменяется скачком. */
+                key={url}
                 src={url}
                 alt={alt}
                 onError={onError}
                 /* Щелчок по самой картинке не закрывает: её разглядывают,
                    а промах по ней — обычное дело на телефоне. */
                 onClick={(event) => event.stopPropagation()}
-                className={`${paged || onDownload ? 'max-h-[calc(100dvh-144px)]' : 'max-h-[86vh]'} w-auto max-w-[94vw] cursor-default rounded-2xl object-contain shadow-2xl`}
+                className={`otp-lightbox-img-in ${paged || onDownload ? 'max-h-[calc(100dvh-144px)]' : 'max-h-[86vh]'} w-auto max-w-[94vw] cursor-default rounded-2xl object-contain shadow-2xl`}
             />
             {onDownload && (
                 <button

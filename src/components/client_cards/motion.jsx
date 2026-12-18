@@ -146,6 +146,46 @@ export function AutoHeight({ children, className = '' }) {
     );
 }
 
+/* Disclosure — раскрытие на месте, как группа в «Настройках» iOS (владелец, 18.12.2026: карточка клиента справа от
+   переписки запроса — «не модальное окно, а просто раскрытие»). Открытие — высота растёт, содержимое выезжает из-под
+   края. Закрытие — содержимое остаётся на месте до конца анимации и уходит под край вместе с высотой, а не исчезает
+   сразу, оставляя пустое место: на время ухода его вклад в высоту гасит отрицательный отступ, режет его AutoHeight. */
+export function Disclosure({ open, children, className = '' }) {
+    const [shown, setShown] = useState(open);
+    const [leaving, setLeaving] = useState(null);
+    const body = useRef(null);
+    useLayoutEffect(() => {
+        if (open) {
+            setShown(true);
+            setLeaving(null);
+            return undefined;
+        }
+        const height = body.current?.getBoundingClientRect().height || 0;
+        if (!height || reducedMotion()) {
+            setShown(false);
+            setLeaving(null);
+            return undefined;
+        }
+        setLeaving(height);
+        const timer = setTimeout(() => {
+            setShown(false);
+            setLeaving(null);
+        }, IOS_DURATION + 40);
+        return () => clearTimeout(timer);
+    }, [open]);
+    // Уходящее содержимое ещё и гаснет: к концу анимации его не видно и в запасе обрезки AutoHeight (8 px под краем).
+    const leaveStyle = leaving ? { marginBottom: -leaving, opacity: 0, transition: `opacity ${Math.round(IOS_DURATION * 0.7)}ms ease` } : undefined;
+    return (
+        <AutoHeight className={className}>
+            {shown && (
+                <div ref={body} style={leaveStyle} aria-hidden={leaving ? true : undefined}>
+                    {children}
+                </div>
+            )}
+        </AutoHeight>
+    );
+}
+
 /** Ref для элемента, который должен появиться мягко: проявляется и чуть подрастает, соседей не двигает. */
 export function useAppear() {
     const ref = useRef(null);
@@ -156,4 +196,95 @@ export function useAppear() {
             { duration: 260, easing: IOS_EASE });
     }, []);
     return ref;
+}
+
+/* SwapView — смена экрана на месте (список запросов ↔ запрос, владелец 18.12.2026: «чтобы анимация была максимально
+   плавной, в стиле ios/macos»): новый экран въезжает и проявляется, прежний уезжает и гаснет. Прежний — копия его
+   DOM, снятая до обновления (getSnapshotBeforeUpdate): React его заново не монтирует, и запрос, который закрыли,
+   не перечитывается ради анимации ухода. Прокрутка внутри копии (переписка, прокрученная вниз) сохраняется.
+   Сдвиг небольшой — как в «Системных настройках» macOS, а не во всю ширину монитора. По горизонтали блок режет
+   края (overflow-x: clip — прокрутки не появляется), по вертикали копия может быть выше нового экрана. */
+const SWAP_SHIFT = 28;
+
+export class SwapView extends React.Component {
+    constructor(props) {
+        super(props);
+        this.box = React.createRef();
+        this.content = React.createRef();
+        this.runs = [];
+        this.clone = null;
+    }
+
+    getSnapshotBeforeUpdate(prevProps) {
+        const node = this.content.current;
+        if (prevProps.viewKey === this.props.viewKey || !node || !node.animate || reducedMotion()) return null;
+        const scrolled = [];
+        node.querySelectorAll('*').forEach((element, index) => {
+            if (element.scrollTop || element.scrollLeft) scrolled.push([index, element.scrollTop, element.scrollLeft]);
+        });
+        return { clone: node.cloneNode(true), scrolled };
+    }
+
+    componentDidUpdate(_prevProps, _prevState, snapshot) {
+        if (!snapshot) return;
+        this.finish();
+        const box = this.box.current;
+        const content = this.content.current;
+        if (!box || !content) return;
+        const forward = (this.props.direction ?? 1) > 0;
+        const { clone, scrolled } = snapshot;
+        clone.setAttribute('aria-hidden', 'true');
+        clone.inert = true;
+        Object.assign(clone.style, {
+            position: 'absolute', left: '0', right: '0', top: '0', pointerEvents: 'none', zIndex: forward ? '1' : '2',
+        });
+        content.style.position = 'relative';
+        content.style.zIndex = forward ? '2' : '1';
+        box.appendChild(clone);
+        if (scrolled.length) {
+            const copies = clone.querySelectorAll('*');
+            scrolled.forEach(([index, top, left]) => {
+                if (copies[index]) {
+                    copies[index].scrollTop = top;
+                    copies[index].scrollLeft = left;
+                }
+            });
+        }
+        const shift = forward ? SWAP_SHIFT : -SWAP_SHIFT;
+        const enter = content.animate(
+            [{ opacity: 0, transform: `translateX(${shift}px)` }, { opacity: 1, transform: 'translateX(0)' }],
+            { duration: IOS_DURATION, easing: IOS_EASE, fill: 'both' });
+        const leave = clone.animate(
+            [{ opacity: 1, transform: 'translateX(0)' }, { opacity: 0, transform: `translateX(${-shift * 0.8}px)` }],
+            { duration: IOS_DURATION * 0.75, easing: IOS_EASE, fill: 'both' });
+        this.clone = clone;
+        this.runs = [enter, leave];
+        enter.onfinish = () => this.finish();
+    }
+
+    componentWillUnmount() {
+        this.finish();
+    }
+
+    finish() {
+        this.runs.forEach((run) => run.cancel());
+        this.runs = [];
+        if (this.clone) {
+            this.clone.remove();
+            this.clone = null;
+        }
+        if (this.content.current) {
+            this.content.current.style.position = '';
+            this.content.current.style.zIndex = '';
+        }
+    }
+
+    render() {
+        const { className = '', children } = this.props;
+        return (
+            <div ref={this.box} className={`relative ${className}`} style={{ overflowX: 'clip', overflowAnchor: 'none' }}>
+                <div ref={this.content}>{children}</div>
+            </div>
+        );
+    }
 }

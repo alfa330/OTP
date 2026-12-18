@@ -1621,7 +1621,9 @@ def client_open_requests(cursor, department_id, *, account_id=None, phone=None, 
 
 _MESSAGE_COLUMNS = ('id', 'request_id', 'direction', 'body', 'author_user_id', 'author_name', 'tg_chat_id',
                     'tg_message_id', 'tg_from_id', 'tg_username', 'reply_to_tg_message_id', 'file_ref',
-                    'file_name', 'file_mime', 'file_size', 'file_kind', 'created_at', 'note', 'via')
+                    'file_name', 'file_mime', 'file_size', 'file_kind', 'created_at', 'note', 'via',
+                    # 18.12.2026: размеры фото — переписка держит место под ним до загрузки.
+                    'file_width', 'file_height')
 
 # Нить длиннее не читают с экрана; переписка по одному запросу — десятки строк, не тысячи.
 MESSAGES_LIMIT = 300
@@ -1666,13 +1668,13 @@ def add_message(cursor, *, request_id, direction, now, body=None, author_user_id
         INSERT INTO client_card_request_messages (
             request_id, direction, body, author_user_id, author_name, tg_chat_id, tg_message_id,
             tg_from_id, tg_username, reply_to_tg_message_id, file_ref, file_name, file_mime, file_size,
-            file_kind, created_at, note, via)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            file_kind, created_at, note, via, file_width, file_height)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         ON CONFLICT (tg_chat_id, tg_message_id) WHERE tg_message_id IS NOT NULL DO NOTHING
         RETURNING id
     """, (int(request_id), direction, body, author_user_id, author_name, tg_chat_id, tg_message_id,
           tg_from_id, tg_username, reply_to_tg_message_id, file.get('ref'), file.get('name'),
-          file.get('mime'), file.get('size'), file.get('kind'), now, note, via))
+          file.get('mime'), file.get('size'), file.get('kind'), now, note, via, file.get('width'), file.get('height')))
     row = cursor.fetchone()
     return int(row[0]) if row else None
 
