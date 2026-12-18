@@ -80,7 +80,8 @@ export default function ChatClientCard({ apiBaseUrl, headers, chat, account, sho
         if (bootCache.key !== apiBaseUrl || !bootCache.promise || attempt) {
             bootCache.key = apiBaseUrl;
             bootCache.data = null;
-            bootCache.promise = api.phoneState().then(({ data }) => { bootCache.data = data; return data; });
+            // chat: 1 — отдел переписки (Тез КЦ): так карточка открыта и супер-админу, и главе отдела.
+            bootCache.promise = api.phoneState({ chat: 1 }).then(({ data }) => { bootCache.data = data; return data; });
             bootCache.promise.catch(() => { bootCache.promise = null; });
         }
         bootCache.promise.then((data) => {

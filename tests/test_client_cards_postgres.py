@@ -3659,6 +3659,28 @@ def test_request_from_chat_card_is_whatsapp_not_a_call(world):
              if row and isinstance(row[number], int)}
     assert (by_id.get(chat_id), by_id.get(call_id)) == ('WhatsApp', 'Звонок')
 
+def test_chat_card_for_super_admin_and_head(world):
+    """«Чаты Тез»: карточку переписки заводят и супер-админ — он не числится в Тез КЦ, и телефон ему
+    карточку не открывает, — и глава отдела (владелец, 18.12.2026: «открыть доступ к карточкам для
+    суперадминов и Главы отдела»). Карточка — отдела переписки, со всем, что у карточки есть."""
+    w = world
+    sup = w.ctx(SUPER)
+    assert not access.phone_card_enabled(sup)
+    card = w.svc.open_chat(sup, phone=PHONE, chat_key=CHAT_A)['card']
+    assert (card['department_id'], card['operator_id'], card['direction']) == (TEZ, SUPER, rules.DIRECTION_CHAT)
+    _fill(w, sup, card['id'])
+    assert w.svc.complete_card(sup, card['id'])['card']['status'] == rules.STATUS_DONE
+    detail, error = _request(w, sup, card['id'])
+    assert error is None and detail['request']['department_id'] == TEZ
+    head_card = w.svc.open_chat(w.ctx(HEAD), phone=OTHER_PHONE, chat_key=CHAT_B)['card']
+    assert (head_card['department_id'], head_card['operator_id']) == (TEZ, HEAD)
+    # Продавец Тез вне группы карточки и оператор чужого отдела — как в телефоне, без карточки.
+    for user_id in (SALES, OUTSIDER):
+        with pytest.raises(CardError) as error:
+            w.svc.open_chat(w.ctx(user_id), phone=PHONE, chat_key=CHAT_A)
+        assert error.value.code == 'CARD_DISABLED'
+
+
 def test_api_chat_card(api):
     w = api.w
     status, bundle = api.post('/phone/chats', json={'phone': '+7 701 234-56-78', 'chat_key': CHAT_A})
@@ -3673,6 +3695,14 @@ def test_api_chat_card(api):
     assert (status, body['code']) == (400, 'CARD_BAD_EVENT')
     status, body = api.post('/phone/chats', user=SALES, json={'phone': PHONE, 'chat_key': CHAT_A})
     assert status == 403
+    # Панель карточки «Чатов Тез» стартует с ?chat=1: супер-админу — причины Тез КЦ, телефон ему — нет.
+    status, state = api.get('/phone/state?chat=1', user=SUPER)
+    assert status == 200 and state['enabled'] is True
+    assert [node['title'] for node in state['categories']] == ['Заказы', 'Выплаты']
+    assert api.get('/phone/state', user=SUPER)[1] == {'enabled': False}
+    assert api.get('/phone/state?chat=1', user=SALES)[1]['code'] == 'CLIENT_CARDS_CLOSED'
+    status, bundle = api.post('/phone/chats', user=SUPER, json={'phone': PHONE, 'chat_key': CHAT_A})
+    assert status == 200 and bundle['card']['direction'] == 'chat'
     api.state['locked'].add(ANNA)
     status, body = api.post('/phone/chats', json={'phone': PHONE, 'chat_key': CHAT_A})
     assert (status, body['code']) == (403, 'SENSITIVE_ACCESS_REQUIRED')

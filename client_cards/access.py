@@ -149,6 +149,36 @@ def phone_card_enabled(ctx):
     return bool(groups & {int(x) for x in (ctx.get('group_ids') or ()) if x})
 
 
+# «Чаты Тез» (18.12.2026): переписка ChatApp Тез КЦ. Карточка обращения по ней — карточка этого отдела.
+CHAT_DEPARTMENT_CODE = 'tez'
+
+
+def chat_department_id(ctx, code=CHAT_DEPARTMENT_CODE):
+    """Отдел карточек «Чатов Тез» — по коду (у копий базы id свой); None — разделу он не выдан."""
+    for department_id, settings in _provided(ctx).items():
+        if str((settings or {}).get('code') or '').strip().lower() == code:
+            return department_id
+    return None
+
+
+def chat_card_enabled(ctx, department_id):
+    """Карточка обращения по переписке «Чатов Тез» в отделе department_id.
+
+    Отдел — тот, чья переписка (Тез КЦ), а не тот, где человек числится: супер-админ не числится
+    в Тез КЦ, и по правилу телефона (card_department_id) карточки у него нет. Кому: тем, кому телефон
+    открывает карточку этого отдела (группы линии и руководители), главе отдела и супер-админу
+    (владелец, 18.12.2026: «открыть доступ к карточкам для суперадминов и Главы отдела»). Карточка
+    отделу выключена — никому, как и в телефоне."""
+    if department_id is None or not is_working(ctx):
+        return False
+    settings = _provided(ctx).get(int(department_id))
+    if not settings or not settings.get('enabled'):
+        return False
+    if _role(ctx) == 'super_admin' or int(department_id) in _headed(ctx):
+        return True
+    return card_department_id(ctx) == int(department_id) and phone_card_enabled(ctx)
+
+
 def _named_department_ids(ctx, grants):
     """Выданные отделы, где учётка стоит в поимённом списке {код отдела: (id учёток)}."""
     if not is_working(ctx):

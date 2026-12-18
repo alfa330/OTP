@@ -2658,6 +2658,11 @@ const canAccessChatAppForUser = (userLike) => (
 const isTezChatOperator = (userLike) => Boolean(userLike?.tez_chat_operator ?? userLike?.tezChatOperator);
 const isTezChatViewer = (userLike) => Boolean(userLike?.tez_chats_viewer ?? userLike?.tezChatsViewer);
 const canAccessTezChatsForUser = (userLike) => isTezChatOperator(userLike) || isTezChatViewer(userLike);
+// Карточка «Запросов КЦ» справа от переписки: оператору Тез КЦ, супер-админу и главе Тез КЦ (владелец,
+// 18.12.2026: «открыть доступ к карточкам для суперадминов и Главы отдела»). Пускает сервер
+// (client_cards/access.py: chat_card_enabled) — экран лишь не рисует панель тем, кому её не дадут.
+const canUseTezChatCardForUser = (userLike) => isTezChatOperator(userLike)
+    || normalizeRole(userLike?.role) === 'super_admin' || isChatAppDepartmentHead(userLike);
 
 // Раздел «Бот опозданий» — управление Telegram-ботом контроля Workpace. Отделы там
 // свои, из Workpace, и с нашими не сопоставлены, поэтому целиком раздел открыт только
@@ -61279,7 +61284,7 @@ if (typeof window !== 'undefined' && readStoredSessionUser()) {
                                     subtitle="Переписка ChatApp: «Тех отдел» и «Отдел продаж»; история хранится 45 дней"
                                     initialChat={tezInitialChat}
                                     onInitialChatConsumed={clearTezInitialChat}
-                                    sidePanel={(isTezChatOperator(user) || normalizeRole(user?.role) === 'super_admin')
+                                    sidePanel={canUseTezChatCardForUser(user)
                                         ? ({ chat, account, onClose }) => (
                                             <Suspense fallback={null}>
                                                 <ChatClientCard apiBaseUrl={API_BASE_URL} headers={withAccessTokenHeader}

@@ -44,7 +44,8 @@ export const createCardsApi = (apiBaseUrl, getHeaders = null) => {
         reportRequests: (params) => axios.get(url('/report/requests'), config({ params })),
         reportRequestsExport: (params) => axios.get(url('/report/requests/export'), config({ params, responseType: 'blob' })),
         // Карточка звонка
-        phoneState: () => axios.get(url('/phone/state'), config()),
+        // params.chat — панель карточки «Чатов Тез»: причины и адресаты отдела переписки (Тез КЦ).
+        phoneState: (params) => axios.get(url('/phone/state'), config(params ? { params } : {})),
         openCall: (body) => axios.post(url('/phone/calls'), body, config()),
         // «Чаты Тез» (18.12.2026): обращение по переписке — {phone, chat_key}.
         openChatCard: (body) => axios.post(url('/phone/chats'), body, config()),

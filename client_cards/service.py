@@ -134,8 +134,13 @@ class ClientCardsService:
         """Оператор открыл чат «Чатов Тез» — карточка обращения по этой переписке: незаконченная
         прежняя или новая. Пустые карточки других его чатов при этом «не состоялись»
         (queries.void_untouched_chat_cards) — в журнал и отчёт идёт только то, что оператор начал
-        заполнять. TEZ APP, как и у звонка, спрашивается отдельным заходом (lookup)."""
-        department_id = self._require_card(ctx)
+        заполнять. TEZ APP, как и у звонка, спрашивается отдельным заходом (lookup).
+
+        Отдел карточки — отдел переписки (Тез КЦ), а не тот, где человек числится: так её заводят
+        и супер-админ, и глава отдела (access.chat_card_enabled)."""
+        department_id = access.chat_department_id(ctx)
+        if not access.chat_card_enabled(ctx, department_id):
+            raise CardError('Карточка клиента вам не включена', 'CARD_DISABLED', 403)
         key = rules.phone_key(phone)
         if not key:
             raise CardError('По этому номеру карточка не заводится', 'CARD_BAD_PHONE')

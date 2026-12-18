@@ -16,6 +16,7 @@ Blueprint собирается фабрикой и получает зависи
 
 Карточка в телефоне (страница client_card.html):
     GET    /phone/state                      что нужно странице: причины, адресаты, незаполненные
+                                             (?chat=1 — панель карточки «Чатов Тез»)
     POST   /phone/calls                      звонок начался → его карточка и привязанные аккаунты
     POST   /phone/chats                      «Чаты Тез»: открыт чат → карточка обращения по переписке
     POST   /cards/<id>/event                 answered | ended
@@ -565,10 +566,19 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
 
     @cards_route('/phone/state')
     def client_cards_phone_state(ctx):
-        """Что нужно странице карточки при открытии: причины, адресаты, незаполненные карточки."""
-        if not access.phone_card_enabled(ctx):
-            return jsonify({'enabled': False})
-        department_id = access.card_department_id(ctx)
+        """Что нужно странице карточки при открытии: причины, адресаты, незаполненные карточки.
+
+        ?chat=1 — карточка «Чатов Тез»: причины и адресаты отдела переписки (Тез КЦ), и пускает
+        access.chat_card_enabled — в том числе супер-админа и главу отдела, у которых по правилу
+        телефона карточки нет."""
+        if str(request.args.get('chat') or '').strip().lower() in ('1', 'true'):
+            department_id = access.chat_department_id(ctx)
+            if not access.chat_card_enabled(ctx, department_id):
+                return jsonify({'enabled': False})
+        else:
+            if not access.phone_card_enabled(ctx):
+                return jsonify({'enabled': False})
+            department_id = access.card_department_id(ctx)
         cards, names = service.pending(ctx)
         now = rules.now_almaty()
         admin_url = service.admin_url()

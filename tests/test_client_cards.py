@@ -840,6 +840,32 @@ def test_who_runs_the_section_and_who_gets_the_card():
     assert not access.can_open_section(fired) and not access.phone_card_enabled(fired)
 
 
+def test_chat_card_is_also_for_super_admins_and_the_head():
+    """Карточка «Чатов Тез» — карточка отдела переписки (Тез КЦ), а не отдела, где человек числится
+    (владелец, 18.12.2026: «открыть доступ к карточкам для суперадминов и Главы отдела»)."""
+    operator = _ctx(30, 'operator', TEZ, groups=[34])
+    seller = _ctx(40, 'operator', TEZ, groups=[35])
+    head = _ctx(300, 'admin', TEZ, headed=[TEZ])
+    head_elsewhere = _ctx(301, 'admin', OP, headed=[TEZ])
+    supervisor = _ctx(3, 'sv', TEZ)
+    super_admin = _ctx(1, 'super_admin', 7)
+    plain_admin = _ctx(2, 'admin', 7)
+    foreign_head = _ctx(9, 'admin', OP, headed=[OP])
+    assert access.chat_department_id(super_admin) == TEZ
+    for allowed in (operator, head, head_elsewhere, supervisor, super_admin):
+        assert access.chat_card_enabled(allowed, TEZ), allowed['user_id']
+    # Телефон супер-админу карточку по-прежнему не открывает: линии у него нет.
+    assert not access.phone_card_enabled(super_admin)
+    for refused in (seller, plain_admin, foreign_head, _ctx(1, 'super_admin', 7, status='fired')):
+        assert not access.chat_card_enabled(refused, TEZ), refused['user_id']
+    # Отдел не выдан разделу или карточка ему выключена — никому, супер-админу тоже.
+    assert access.chat_department_id(_ctx(1, 'super_admin', 7, departments={})) is None
+    assert not access.chat_card_enabled(super_admin, None)
+    off = {TEZ: {'enabled': False, 'group_ids': [34], 'code': 'tez'}}
+    assert not access.chat_card_enabled(_ctx(1, 'super_admin', 7, departments=off), TEZ)
+    assert not access.chat_card_enabled(_ctx(300, 'admin', TEZ, headed=[TEZ], departments=off), TEZ)
+
+
 def test_groups_empty_means_the_whole_department_and_disabled_means_nobody():
     whole = {TEZ: {'enabled': True, 'group_ids': []}}
     assert access.phone_card_enabled(_ctx(40, 'operator', TEZ, groups=[35], departments=whole))
