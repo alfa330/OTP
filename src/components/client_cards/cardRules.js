@@ -345,6 +345,77 @@ export const reportReasonRows = (categories, isOpen, depth = 0) => (
     })
 );
 
+// ─── Отчёты 18.12.2026: «Тематика по городам», «Реестр запросов», «Ошибки в категориях» ──────
+
+/* Тон ячейки «Тематики по городам» — сколько обращений: четыре ступени одного цвета, чем больше, тем
+   темнее; самая тёмная — числа рядом с самым большим в таблице (peak). Ступени — по корню из доли от
+   peak: иначе одно большое число оставило бы всю таблицу в самой светлой ступени. Доля от обращений
+   города тону не подходит — в городе с тремя звонками один звонок уже треть. Те же ступени — в
+   выгрузке (client_cards/rules.py: heat_level). 0 — тона нет. */
+export const HEAT_LEVELS = 4;
+export const heatLevel = (count, peak) => {
+    if (!(count > 0) || !(peak > 0)) return 0;
+    const ratio = Math.min(1, Number(count) / Number(peak));
+    return Math.max(1, Math.min(HEAT_LEVELS, Math.ceil(HEAT_LEVELS * Math.sqrt(ratio) - 1e-9)));
+};
+
+/** Города колонками: от частых к редким, «Город не указан» ('') — последним: он не город. */
+export const cityColumns = (table) => {
+    const cities = (table?.cities || []).map((item) => item.city);
+    return [...cities.filter(Boolean), ...cities.filter((city) => !city)];
+};
+
+/** Дерево «тематика × город» → строки таблицы по веткам «кто обратился»: заголовок ветки
+ *  ({kind: 'section'}) — только когда веток больше одной, под ним её причины ({kind: 'topic'}) в
+ *  порядке дерева; подтемы — у раскрытых (isOpen). */
+export const cityTableRows = (tree, isOpen) => {
+    const nodes = tree || [];
+    const present = AUDIENCES.map((item) => item.value).filter((value) => nodes.some((node) => audienceOf(node) === value));
+    const walk = (list, depth) => list.flatMap((node) => {
+        const children = node.children || [];
+        const row = { kind: 'topic', key: String(node.id), node, depth, hasChildren: children.length > 0,
+            open: children.length > 0 && isOpen(node.id) };
+        return row.open ? [row, ...walk(children, depth + 1)] : [row];
+    });
+    return present.flatMap((audience) => [
+        ...(present.length > 1 ? [{ kind: 'section', key: `section:${audience}`, label: audienceLabel(audience) }] : []),
+        ...walk(nodes.filter((node) => audienceOf(node) === audience), 0),
+    ]);
+};
+
+/** id причин дерева, у которых есть подтемы, — что сворачивает «Свернуть всё». */
+export const parentIds = (tree) => (tree || []).flatMap((node) => (
+    (node.children || []).length ? [node.id, ...parentIds(node.children)] : []
+));
+
+/** Что именно исправили в причине: {context, from, to} — общее начало пути и что после него выбрал
+ *  оператор / на что исправили. «Запрос → L2 (ООЗ) → Изменение статуса заказа → Завершение заказа» и
+ *  «… → Отмена заказа» → context [Запрос, L2 (ООЗ), Изменение статуса заказа], from [Завершение заказа],
+ *  to [Отмена заказа]. Последний уровень в общее начало не уходит. Как client_cards/rules.py: topic_diff. */
+export const topicDiff = (fromTitle, toTitle) => {
+    const split = (text) => String(text || '').split(PATH_SEPARATOR).map((part) => part.trim())
+        .filter((part) => part && part !== '…');
+    const before = split(fromTitle);
+    const after = split(toTitle);
+    let common = 0;
+    while (common < Math.min(before.length, after.length) - 1 && before[common] === after[common]) common += 1;
+    return { context: before.slice(0, common), from: before.slice(common), to: after.slice(common) };
+};
+
+/** Исправления одного оператора — для его раскрытой строки в «Ошибках в категориях». */
+export const correctionsOf = (items, operatorId) => (items || [])
+    .filter((item) => (item.operator_id ?? null) === (operatorId ?? null));
+
+/** Страница реестра: {rows, page, pageCount, from, to} — page приводится к существующей. */
+export const pageOf = (items, page, size) => {
+    const total = (items || []).length;
+    const pageCount = Math.max(1, Math.ceil(total / size));
+    const current = Math.min(Math.max(1, page), pageCount);
+    const start = (current - 1) * size;
+    return { rows: (items || []).slice(start, start + size), page: current, pageCount,
+        from: total ? start + 1 : 0, to: Math.min(start + size, total) };
+};
+
 // ─── Аккаунт ─────────────────────────────────────────────────────────────────
 
 /** Подпись аккаунта одной строкой: «Иванов Иван · ID 12345» или «ID 12345», пока имени нет. */

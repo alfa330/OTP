@@ -1206,3 +1206,69 @@ test('18.12: новая причина и подтема сохраняются 
   assert.match(addLine, /if \(!busy && queued\.current\) submit\(\)/);
   assert.match(addLine, /setText\(\(now\) => \(now\.trim\(\) \? `\$\{raw\}\\n\$\{now\}` : raw\)\)/);
 });
+
+// ─── Отчёты 18.12.2026: «Тематика по городам», «Реестр запросов», «Ошибки в категориях» ─────
+
+test('18.12: тон ячейки «Тематики по городам» — сколько обращений, как в выгрузке', async () => {
+  const rules = await import('../src/components/client_cards/cardRules.js');
+  // Те же ступени, что client_cards/rules.py: heat_level (tests/test_client_cards.py).
+  assert.deepEqual([0, 1, 2, 4, 5, 9, 10, 16, 40].map((count) => rules.heatLevel(count, 16)), [0, 1, 2, 2, 3, 3, 4, 4, 4]);
+  assert.equal(rules.heatLevel(1, 0), 0);
+  assert.equal(rules.heatLevel(undefined, 5), 0);
+  // Один звонок из трёх в маленьком городе — самая светлая ступень, а не самая тёмная.
+  assert.equal(rules.heatLevel(1, 48), 1);
+});
+
+test('18.12: города колонками — «Город не указан» последним, строки — по веткам «кто обратился»', async () => {
+  const rules = await import('../src/components/client_cards/cardRules.js');
+  const table = { cities: [{ city: 'Алматы', count: 9 }, { city: '', count: 5 }, { city: 'Астана', count: 3 }] };
+  assert.deepEqual(rules.cityColumns(table), ['Алматы', 'Астана', '']);
+  const tree = [
+    { id: 1, title: 'Запрос', audience: 'driver', children: [{ id: 2, title: 'L2', children: [{ id: 3, title: 'Разморозка', children: [] }] }] },
+    { id: 9, title: 'Консультация', audience: 'client', children: [] },
+  ];
+  const open = rules.cityTableRows(tree, () => true);
+  assert.deepEqual(open.map((row) => (row.kind === 'section' ? `# ${row.label}` : `${row.depth}:${row.node.title}`)),
+    ['# Водитель', '0:Запрос', '1:L2', '2:Разморозка', '# Клиент', '0:Консультация']);
+  // Свёрнутая причина прячет подтемы; одна ветка — без заголовка.
+  const closed = rules.cityTableRows(tree.slice(0, 1), (id) => id !== 2);
+  assert.deepEqual(closed.map((row) => `${row.node.title}:${row.open}`), ['Запрос:true', 'L2:false']);
+  assert.deepEqual(rules.parentIds(tree), [1, 2]);
+});
+
+test('18.12: в ошибке оператора — только то, что отличается', async () => {
+  const rules = await import('../src/components/client_cards/cardRules.js');
+  assert.deepEqual(rules.topicDiff('Запрос → L2 (ООЗ) → Изменение статуса заказа → Завершение заказа',
+    'Запрос → L2 (ООЗ) → Изменение статуса заказа → Отмена заказа'), {
+    context: ['Запрос', 'L2 (ООЗ)', 'Изменение статуса заказа'], from: ['Завершение заказа'], to: ['Отмена заказа'] });
+  assert.deepEqual(rules.topicDiff('А → Б', 'А → Б'), { context: ['А'], from: ['Б'], to: ['Б'] });
+  assert.deepEqual(rules.topicDiff('', 'Заказы → Отмена'), { context: [], from: [], to: ['Заказы', 'Отмена'] });
+  const items = [{ id: 1, operator_id: 3 }, { id: 2, operator_id: null }, { id: 3, operator_id: 3 }];
+  assert.deepEqual(rules.correctionsOf(items, 3).map((item) => item.id), [1, 3]);
+  assert.deepEqual(rules.correctionsOf(items, undefined).map((item) => item.id), [2]);
+});
+
+test('18.12: страница реестра не выходит за края', async () => {
+  const rules = await import('../src/components/client_cards/cardRules.js');
+  const items = Array.from({ length: 120 }, (_, index) => index + 1);
+  const second = rules.pageOf(items, 2, 50);
+  assert.deepEqual([second.page, second.pageCount, second.from, second.to, second.rows[0]], [2, 3, 51, 100, 51]);
+  assert.deepEqual([rules.pageOf(items, 9, 50).page, rules.pageOf(items, 9, 50).to], [3, 120]);
+  assert.deepEqual(rules.pageOf([], 1, 50), { rows: [], page: 1, pageCount: 1, from: 0, to: 0 });
+});
+
+test('18.12: вкладка «Отчёт» — по списку отчётов с сервера, главе ООЗ без переключателя', () => {
+  const view = source('../src/components/client_cards/ClientCardsView.jsx');
+  assert.match(view, /const reportViews = Array\.isArray\(boot\?\.report_views\)/);
+  assert.match(view, /canReport && \{ value: 'report', label: 'Отчёт' \}/);
+  const tab = source('../src/components/client_cards/ReportTab.jsx');
+  assert.match(tab, /\{options\.length > 1 && \(\s*<IosSegmented value=\{active\} options=\{options\}/);
+  // Отчёт «Обращения» грузится, только когда открыт: главе ООЗ он закрыт.
+  assert.match(tab, /\{active === 'cards' && <CardsReport /);
+  // В одном окне — один вид «i» (общий InfoHint), системных выпадашек нет.
+  for (const file of ['ReportTab.jsx', 'ReportViews.jsx']) {
+    const code = source(`../src/components/client_cards/${file}`);
+    assert.doesNotMatch(code, /IosHint/, file);
+    assert.doesNotMatch(code, /<select\b/, file);
+  }
+});

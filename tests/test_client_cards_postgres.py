@@ -22,7 +22,7 @@ import pytest
 from openpyxl import load_workbook
 
 from client_cards import (
-    access, queries, records, report, routes, rules, schema, service as service_module, transport,
+    access, exports, queries, records, report, routes, rules, schema, service as service_module, transport,
 )
 from client_cards.service import CardError, ClientCardsService
 from client_cards.tez import SOURCE_ACCOUNTS, SOURCE_FIRST_ORDERS
@@ -2699,16 +2699,24 @@ def test_api_correct_topic_and_corrections_report(api, monkeypatch):
     assert (item['request_id'], item['operator_id'], item['operator_name']) == (request_id, ANNA, 'Анна Оператор')
     assert (item['from_title'], item['to_title'], item['corrected_by_name']) == (
         'Заказы → Не приходят заказы', 'Заказы → Отмена заказа', 'Ведущий Доски')
-    assert report['operators'] == [{'operator_id': ANNA, 'name': 'Анна Оператор', 'corrections': 1, 'requests': 1}]
+    assert report['operators'] == [{'operator_id': ANNA, 'name': 'Анна Оператор', 'corrections': 1, 'requests': 1,
+                                    'top_error': {'from_title': 'Заказы → Не приходят заказы',
+                                                  'to_title': 'Заказы → Отмена заказа', 'count': 1}}]
     assert report['pairs'] == [{'from_title': 'Заказы → Не приходят заказы', 'to_title': 'Заказы → Отмена заказа',
-                                'count': 1}]
+                                'count': 1, 'operators': [{'operator_id': ANNA, 'name': 'Анна Оператор', 'count': 1}]}]
+    # «Исправлено 1 из N запросов», «ошибались M из K» (18.12.2026).
+    assert (report['requests_total'], report['authors_total']) == (1, 1)
     # Отчёт — руководителю отдела; выгрузка — xlsx с тремя листами.
     assert api.get('/report/corrections', user=BOARDER)[0] == 403
     status, response = api.get('/report/corrections/export', user=HEAD)
     assert status == 200 and response.mimetype == XLSX
     book = load_workbook(BytesIO(response.get_data()))
     assert book.sheetnames == ['По операторам', 'Исправления', 'Частые ошибки']
-    assert book['Исправления']['B2'].value == request_id
+    # Дата и время — отдельно, дальше номер; из пути — только то, что исправили.
+    detail = [cell.value for cell in book['Исправления'][2]]
+    assert detail[2:] == [request_id, 'Анна Оператор', 'Заказы', 'Не приходят заказы', 'Отмена заказа', 'Ведущий Доски']
+    assert book['Исправления']['A2'].number_format == 'dd.mm.yyyy' and book['Исправления']['B2'].number_format == 'hh:mm'
+    assert [cell.value for cell in book['По операторам'][5]][4:] == ['Не приходят заказы', 'Отмена заказа', 1]
 
 
 def test_api_topics_by_city_and_requests_export(api):
@@ -2738,15 +2746,58 @@ def test_api_topics_by_city_and_requests_export(api):
     book = load_workbook(BytesIO(response.get_data()))
     assert book.sheetnames == ['Обращения', 'Запросы']
     sheet = book['Обращения']
-    assert [sheet.cell(row=4, column=column).value for column in (1, 2, 3, 4)] == ['Тематика', 'Алматы', 'Астана', 'Всего']
-    # Выгрузка запросов: ведущему доску — все запросы отдела; оператору — нельзя.
+    # «Всего» — сразу за темой, города — от частых к редким; подтема — отступом в тексте.
+    assert [sheet.cell(row=4, column=column).value for column in (1, 2, 3, 4)] == ['Тематика', 'Всего', 'Алматы', 'Астана']
+    assert [sheet.cell(row=5, column=column).value for column in (1, 2, 3, 4)] == ['Заказы', 3, 2, 1]
+    assert sheet.cell(row=6, column=1).value == exports.LEVEL_INDENT + 'Не приходят заказы'
+    assert sheet.row_dimensions[6].outlineLevel == 1
+    # Выгрузка списка «Запросы» — в колонках «Реестра запросов»: ведущему доску — все запросы отдела; оператору — нельзя.
     status, response = api.get('/requests/export', user=BOARDER)
     assert status == 200 and response.mimetype == XLSX
-    sheet = load_workbook(BytesIO(response.get_data()))['Запросы']
-    assert sheet['A1'].value == '№ запроса' and sheet['J1'].value == 'Тематика (причина)'
-    assert sheet.max_row >= 4 and sheet['J2'].value == 'Заказы → Не приходят заказы'
-    assert sheet['B2'].number_format == 'dd.mm.yyyy hh:mm'
+    sheet = load_workbook(BytesIO(response.get_data()))['Реестр запросов']
+    assert [cell.value for cell in sheet[1]] == [title for title, _width in exports.REGISTRY_COLUMNS]
+    assert sheet.max_row >= 4 and (sheet['C2'].value, sheet['D2'].value) == ('Заказы', 'Не приходят заказы')
+    assert (sheet['I2'].number_format, sheet['J2'].number_format) == ('dd.mm.yyyy', 'hh:mm')
     assert api.get('/requests/export')[0] == 403
+
+
+def test_api_requests_registry_for_the_ooz_head(api):
+    """«Реестр запросов» (владелец, 18.12.2026, для главы ООЗ): строка на запрос — кто обратился и его ID,
+    категория, тематика, описание, статус и номер, город, дата и время отдельно. Ведущему доску (глава ООЗ)
+    вкладка «Отчёт» — с одним реестром, руководителю — все отчёты, оператору — ни отчёта, ни реестра."""
+    w = api.w
+    anna = w.ctx(ANNA)
+    card_id = _ready_card(w, anna, key='registry-1')
+    w.svc.save_card(anna, card_id, {'city': 'Шымкент'})
+    status, created = api.post('/requests', json={'card_id': card_id, 'body': 'Заказы не приходят с утра'})
+    request_id = created['request']['id']
+    assert api.get('', user=BOARDER)[1]['report_views'] == ['registry']
+    assert api.get('', user=HEAD)[1]['report_views'] == ['cards', 'cities', 'registry', 'corrections']
+    assert api.get('')[1]['report_views'] == []
+    today = w.clock().date().isoformat()
+    status, body = api.get('/report/requests?from=%s&to=%s' % (today, today), user=BOARDER)
+    assert status == 200 and body['truncated'] is False and body['limit'] == rules.REGISTRY_LIMIT
+    row = next(item for item in body['items'] if item['id'] == request_id)
+    assert (row['kind_label'], row['category'], row['topic'], row['body']) == (
+        'Водитель', 'Заказы', 'Не приходят заказы', 'Заказы не приходят с утра')
+    assert (row['city'], row['stage'], row['direction']) == ('Шымкент', rules.STAGE_NEW, rules.DIRECTION_IN)
+    assert (row['date'], row['time']) == (today, w.clock().strftime('%H:%M'))
+    # Исходящие — фильтром: этот запрос по входящему звонку.
+    assert api.get('/report/requests?direction=out', user=BOARDER)[1]['items'] == []
+    assert api.get('/report/requests', user=HEAD)[0] == 200
+    assert api.get('/report/requests')[1]['code'] == 'REQUEST_EXPORT_FORBIDDEN'
+    status, response = api.get('/report/requests/export?from=%s&to=%s' % (today, today), user=BOARDER)
+    assert status == 200 and response.mimetype == XLSX
+    assert 'Реестр запросов' in unquote(response.headers['Content-Disposition'])
+    sheet = load_workbook(BytesIO(response.get_data()))['Реестр запросов']
+    header = [cell.value for cell in sheet[1]]
+    assert header == ['Водитель / клиент', 'ID', 'Категория', 'Тематика', 'Описание оператора', 'Статус', '№ запроса',
+                      'Город', 'Дата', 'Время', 'Направление', 'Источник']
+    line = next(row for row in sheet.iter_rows(min_row=2, values_only=True) if row[6] == request_id)
+    assert line[2:6] == ('Заказы', 'Не приходят заказы', 'Заказы не приходят с утра', rules.REQUEST_STAGE_LABELS[rules.STAGE_NEW])
+    assert line[8].date() == w.clock().date() and line[9].strftime('%H:%M') == w.clock().strftime('%H:%M')
+    assert line[10:] == ('Входящий', 'Звонок')
+    assert sheet.auto_filter.ref.startswith('A1:L')
 
 
 def test_api_notify_sound_and_category_editors(api, monkeypatch):
@@ -3278,11 +3329,12 @@ def test_api_outgoing_direction_is_separate(api):
     corrected_in = api.get('/report/corrections?direction=in', user=HEAD)[1]
     assert corrected_in['total'] == 0 and corrected_in['operators'] == []
 
-    # Выгрузки: название — с направлением; у списка запросов — колонка «Направление» после «Источника».
+    # Выгрузки: название — с направлением; у списка запросов (колонки «Реестра запросов», 18.12.2026) —
+    # «Направление» и «Источник».
     status, response = api.get('/report/cities/export?direction=out', user=HEAD)
     assert status == 200 and 'исходящие' in unquote(response.headers['Content-Disposition'])
     status, response = api.get('/requests/export', user=BOARDER)
-    sheet = load_workbook(BytesIO(response.get_data()))['Запросы']
-    assert (sheet['R1'].value, sheet['S1'].value) == ('Источник', 'Направление')
-    calls = {sheet.cell(row=row, column=1).value: sheet.cell(row=row, column=19).value for row in (2, 3)}
+    sheet = load_workbook(BytesIO(response.get_data()))['Реестр запросов']
+    assert (sheet['G1'].value, sheet['K1'].value, sheet['L1'].value) == ('№ запроса', 'Направление', 'Источник')
+    calls = {sheet.cell(row=row, column=7).value: sheet.cell(row=row, column=11).value for row in (2, 3)}
     assert calls == {in_request['id']: 'Входящий', out_request['id']: 'Исходящий'}

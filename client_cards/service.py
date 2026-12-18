@@ -1693,14 +1693,25 @@ class ClientCardsService:
             return queries.corrections_report(cursor, department_id, date_from=date_from, date_to=date_to,
                                               direction=direction)
 
+    def requests_registry(self, ctx, department_id, *, search=None, stage=None, status=None, filters=None,
+                          sort=None, limit=rules.REGISTRY_LIMIT):
+        """«Реестр запросов» (владелец, 18.12.2026, отчёт для главы ООЗ: «айди вод/пасс, категория,
+        тематика; от опера — описание, статус сделки и номер, город; дата и время обращения
+        отдельно»): строка на запрос, rules.registry_row. Отчёт за период и выгрузка списка
+        «Запросы» с его фильтрами — одни и те же строки. (строки, обрезан ли список пределом)."""
+        rows, names, labels, more = self.export_requests(ctx, department_id, search=search, stage=stage, status=status,
+                                                         filters=filters, sort=sort, limit=limit)
+        admin_url = self.admin_url()
+        return [rules.registry_row(row, names.get(row.get('account_id')), labels.get(row.get('department_id')),
+                                   admin_url) for row in rows], more
+
     def export_requests(self, ctx, department_id, *, search=None, stage=None, status=None, filters=None,
-                        sort=None, limit=5000):
-        """Выгрузка запросов списком (владелец, 17.12.2026, для главы ООЗ: ID водителя/клиента,
-        категория, тематика, текст оператора, статус и номер, город, дата и время) — с теми же
-        фильтрами, что на экране. Тем, кто ведёт все запросы отдела или руководит
-        отделом-получателем: операторам линии выгрузка не нужна. (строки, аккаунты, подписи)."""
+                        sort=None, limit=rules.REGISTRY_LIMIT):
+        """Запросы для реестра (requests_registry) — с теми же фильтрами, что на экране. Тем, кто
+        ведёт все запросы отдела или руководит отделом-получателем (ему — его отделы): операторам
+        линии реестр не нужен. (строки, аккаунты, подписи статусов, есть ли ещё)."""
         if department_id is None or not (access.works_board(ctx, department_id) or access.lead_queue_ids(ctx)):
-            raise CardError('Выгрузка запросов вам не открыта', 'REQUEST_EXPORT_FORBIDDEN', 403)
+            raise CardError('Реестр запросов вам не открыт', 'REQUEST_EXPORT_FORBIDDEN', 403)
         scope = self._request_scope(ctx, department_id)
         if not access.works_board(ctx, department_id):
             scope = dict(scope, queue_ids=[queue_id for queue_id in access.lead_queue_ids(ctx)
@@ -1713,13 +1724,13 @@ class ClientCardsService:
         with self._cursor() as cursor:
             if category_id:
                 filters['category_nodes'] = queries.category_subtree_ids(cursor, category_id)
-            rows, _more = queries.list_requests(
+            rows, more = queries.list_requests(
                 cursor, scope['department_ids'], status=status, stage=stage, search=search, limit=limit,
                 filters=filters, sort=sort or rules.REQUEST_SORT_CREATED, queue_ids=scope['queue_ids'],
                 viewer_id=None, now=now)
             names = queries.account_names(cursor, [row['account_id'] for row in rows])
             labels = queries.department_settings_labels(cursor, {row['department_id'] for row in rows})
-        return rows, names, labels
+        return rows, names, labels, more
 
     # ─── Алерты о росте обращений ────────────────────────────────────────────
 

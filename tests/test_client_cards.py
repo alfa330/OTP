@@ -1382,3 +1382,81 @@ def test_direction_from_address_and_outgoing_mark_in_group():
     plain = telegram.build_request_message(request_id=15, destination_title='Финансы', body='Нет выплаты',
                                            topic_title='Выплаты', direction='in')
     assert plain.split('\n')[1].endswith('Финансы') and 'исходящий' not in plain
+
+
+# ─── Отчёты 18.12.2026: реестр запросов, тематика по городам, ошибки в категориях ─
+
+def test_registry_category_and_topic_come_from_the_reason_path():
+    """Владелец, 18.12.2026, отчёт для главы ООЗ: «категория, тематика» — уровень над выбранной причиной и
+    она сама; тип запроса, если отдел его завёл, — категория, как в строке списка «Запросы»."""
+    path = 'Запрос → L2 (ООЗ) → Финансовые запросы → Разморозка баланса'
+    assert rules.registry_topic(rules.split_topic_path(path)) == ('Финансовые запросы', 'Разморозка баланса')
+    assert rules.registry_topic(['Запрос (требует решения)', 'L2 (ООЗ)', 'Снятие блокировки']) == ('L2 (ООЗ)', 'Снятие блокировки')
+    assert rules.registry_topic(['Жалоба']) == ('', 'Жалоба')
+    assert rules.registry_topic(['Запрос', 'Супервайзеру'], 'Возврат средств') == ('Возврат средств', 'Супервайзеру')
+    assert rules.registry_topic([]) == ('', '')
+    # Срезанные сверху уровни (topic_path_text) в категорию не попадают.
+    assert rules.split_topic_path('… → Финансовые запросы → Перенос денежных средств') == [
+        'Финансовые запросы', 'Перенос денежных средств']
+
+
+def test_registry_row_has_date_and_time_apart():
+    request = {'id': 93, 'topic_title': 'Запрос → L2 (ООЗ) → Изменение статуса заказа → Отмена заказа',
+               'body': 'Клиент не вышел', 'stage': rules.STAGE_RESOLVED, 'city': '',
+               'created_at': datetime(2026, 12, 18, 13, 26, 41), 'direction': rules.DIRECTION_OUT}
+    row = rules.registry_row(request, {'kind': 'driver', 'tez_id': 70001, 'city': 'Алматы'},
+                             {rules.STAGE_RESOLVED: 'Решён'})
+    assert (row['kind_label'], row['tez_id'], row['category'], row['topic']) == (
+        'Водитель', 70001, 'Изменение статуса заказа', 'Отмена заказа')
+    assert (row['stage_label'], row['city'], row['date'].isoformat(), row['time'].isoformat()) == (
+        'Решён', 'Алматы', '2026-12-18', '13:26:00')
+    assert row['account_url'] == rules.account_url('driver', 70001)
+    assert row['direction'] == rules.DIRECTION_OUT
+    lonely = rules.registry_row(dict(request, topic_title=None, direction=None, created_at=None))
+    assert (lonely['kind_label'], lonely['tez_id'], lonely['account_url'], lonely['topic']) == ('Без аккаунта', None, None, '')
+    assert (lonely['date'], lonely['time'], lonely['direction']) == (None, None, rules.DIRECTION_IN)
+
+
+def test_report_views_by_role():
+    """Руководителю — все отчёты; главе ООЗ (ведёт запросы, не руководит) — один реестр; остальным — вкладки нет."""
+    assert rules.report_views(True, True) == ['cards', 'cities', 'registry', 'corrections']
+    assert rules.report_views(True, False) == ['cards', 'cities', 'corrections']
+    assert rules.report_views(False, True) == ['registry']
+    assert rules.report_views(False, False) == []
+
+
+def test_heat_level_follows_the_count_not_the_city_share():
+    """Тон ячейки «Тематики по городам» — сколько обращений, от самого большого числа таблицы: один звонок из
+    трёх в маленьком городе — самая светлая ступень, а не самая тёмная."""
+    assert [rules.heat_level(count, 16) for count in (0, 1, 2, 4, 5, 9, 10, 16, 40)] == [0, 1, 2, 2, 3, 3, 4, 4, 4]
+    assert rules.heat_level(1, 0) == 0 and rules.heat_level(None, 5) == 0
+    assert rules.heat_level(1, 48) == 1
+
+
+def test_topic_diff_keeps_only_what_differs():
+    assert rules.topic_diff('Запрос → L2 (ООЗ) → Изменение статуса заказа → Завершение заказа',
+                            'Запрос → L2 (ООЗ) → Изменение статуса заказа → Отмена заказа') == (
+        ['Запрос', 'L2 (ООЗ)', 'Изменение статуса заказа'], ['Завершение заказа'], ['Отмена заказа'])
+    assert rules.topic_diff('Запрос (требует решения) → Фин. отдел → Двойная оплата',
+                            'Запрос (требует решения) → L2 (ООЗ) → Снятие блокировки') == (
+        ['Запрос (требует решения)'], ['Фин. отдел', 'Двойная оплата'], ['L2 (ООЗ)', 'Снятие блокировки'])
+    # Последний уровень в общее начало не уходит никогда, без причины — пусто.
+    assert rules.topic_diff('А → Б', 'А → Б') == (['А'], ['Б'], ['Б'])
+    assert rules.topic_diff('', 'Заказы → Отмена') == ([], [], ['Заказы', 'Отмена'])
+
+
+def test_corrections_details_top_error_and_who_made_it():
+    """Частая ошибка оператора — пара, которая у него повторялась чаще; при равенстве — сделанная последней."""
+    items = [
+        {'operator_id': 1, 'operator_name': 'Анна', 'from_title': 'А → Б', 'to_title': 'А → В'},
+        {'operator_id': 2, 'operator_name': 'Борис', 'from_title': 'А → Б', 'to_title': 'А → В'},
+        {'operator_id': 1, 'operator_name': 'Анна', 'from_title': 'А → Г', 'to_title': 'А → Д'},
+        {'operator_id': 1, 'operator_name': 'Анна', 'from_title': 'А → Б', 'to_title': 'А → В'},
+        {'operator_id': 2, 'operator_name': 'Борис', 'from_title': 'А → Г', 'to_title': 'А → Д'},
+    ]
+    top, who = rules.corrections_details(items)
+    assert top[1] == {'from_title': 'А → Б', 'to_title': 'А → В', 'count': 2}
+    assert top[2] == {'from_title': 'А → Б', 'to_title': 'А → В', 'count': 1}
+    assert who[('А → Б', 'А → В')] == [{'operator_id': 1, 'name': 'Анна', 'count': 2},
+                                       {'operator_id': 2, 'name': 'Борис', 'count': 1}]
+    assert rules.corrections_details([]) == ({}, {})

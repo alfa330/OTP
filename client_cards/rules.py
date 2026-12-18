@@ -467,6 +467,128 @@ def topic_path_text(titles, limit=REQUEST_TOPIC_LIMIT):
     return text[:limit]
 
 
+def split_topic_path(text):
+    """Причина строкой («Запрос → L2 (ООЗ) → Финансовые запросы») → названия уровней.
+    Срезанные сверху уровни («… → …», topic_path_text) не возвращаются."""
+    return [part.strip() for part in str(text or '').split(PATH_SEPARATOR) if part.strip() and part.strip() != '…']
+
+
+def registry_topic(titles, type_title=None):
+    """Категория и тематика запроса — колонки реестра (владелец, 18.12.2026, отчёт для главы ООЗ:
+    «айди вод/пасс, категория, тематика»). (категория, тематика).
+
+    titles — уровни причины от основной: «Запрос → L2 (ООЗ) → Финансовые запросы → Разморозка
+    баланса». Тематика — сама выбранная причина, последний уровень; категория — уровень над ней
+    («Финансовые запросы»), а если отдел завёл тип запроса — тип, как в строке списка «Запросы».
+    У причины в один уровень категории нет."""
+    parts = [str(title).strip() for title in titles or () if str(title or '').strip()]
+    if not parts:
+        return (type_title or '', '')
+    return (type_title or (parts[-2] if len(parts) > 1 else ''), parts[-1])
+
+
+# Отчёты вкладки «Отчёт» (владелец, 17–18.12.2026): «Обращения»; «Тематика по городам» и «Ошибки в
+# категориях» — для главы Тез КЦ; «Реестр запросов» — для главы ООЗ.
+REPORT_CARDS, REPORT_CITIES, REPORT_REGISTRY, REPORT_CORRECTIONS = 'cards', 'cities', 'registry', 'corrections'
+REPORT_VIEWS = (REPORT_CARDS, REPORT_CITIES, REPORT_REGISTRY, REPORT_CORRECTIONS)
+
+
+def report_views(manage, registry):
+    """Какие отчёты человеку открыты: руководителю отдела — все (реестр — если ему открыты запросы
+    отдела); тем, кто ведёт запросы, но не руководит (глава ООЗ), — один реестр."""
+    if manage:
+        return [view for view in REPORT_VIEWS if registry or view != REPORT_REGISTRY]
+    return [REPORT_REGISTRY] if registry else []
+
+
+# Реестр запросов за период — не больше стольких строк: месяц Тез КЦ — сотни запросов, год — тысячи.
+REGISTRY_LIMIT = 5000
+NO_ACCOUNT_KIND_LABEL = 'Без аккаунта'
+
+
+def registry_row(request, account=None, labels=None, admin_url=None):
+    """Строка «Реестра запросов» (владелец, 18.12.2026, для главы ООЗ) — в его порядке колонок:
+    кто обратился и его ID в Тез, категория и тематика (registry_topic по причине запроса),
+    описание оператора, статус и номер запроса, город, дата и время создания — отдельно.
+    Направление звонка — пометкой «Исход» (18.12.2026), источник — «Звонок» или «Чат Тез»."""
+    account = account or {}
+    kind = account.get('kind')
+    category, topic = registry_topic(split_topic_path(request.get('topic_title')), request.get('type_title'))
+    created = request.get('created_at')
+    tez_id = account.get('tez_id')
+    return {
+        'id': int(request['id']),
+        'kind': kind,
+        'kind_label': KIND_LABELS.get(kind) or NO_ACCOUNT_KIND_LABEL,
+        'tez_id': int(tez_id) if tez_id is not None else None,
+        'account_url': account_url(kind, tez_id, admin_url or DEFAULT_ADMIN_URL) if kind and tez_id else None,
+        'category': category,
+        'topic': topic,
+        'body': request.get('body') or '',
+        'stage': request.get('stage'),
+        'stage_label': stage_label(request.get('stage'), labels),
+        'city': request.get('city') or account.get('city') or '',
+        'created_at': created,
+        'date': created.date() if created else None,
+        'time': created.time().replace(second=0, microsecond=0) if created else None,
+        'direction': request.get('direction') or DIRECTION_IN,
+        'source': request.get('source') or SOURCE_CARD,
+    }
+
+
+# «Тематика по городам» (18.12.2026): тон ячейки — сколько обращений, четыре ступени одного цвета: чем
+# больше, тем темнее, самая тёмная — числа рядом с самым большим в таблице. Ступени — по корню из доли от
+# самого большого числа: иначе одно большое число оставило бы всю таблицу в самой светлой ступени. Доля
+# от обращений города тону не подходит: в городе с тремя звонками один звонок — уже треть, и ячейка
+# с единицей выглядела бы главным очагом. Те же ступени — на экране (cardRules.heatLevel).
+HEAT_LEVELS = 4
+
+
+def heat_level(count, max_count):
+    """Ступень тона ячейки 1–4 по count от самого большого числа таблицы; 0 — тона нет."""
+    if not count or not max_count or count <= 0:
+        return 0
+    ratio = min(1.0, float(count) / float(max_count))
+    return max(1, min(HEAT_LEVELS, int(math.ceil(HEAT_LEVELS * math.sqrt(ratio) - 1e-9))))
+
+
+def corrections_details(items):
+    """По строкам исправлений («Ошибки в категориях»): самая частая ошибка каждого оператора и кто
+    ошибался в каждой паре. ({id оператора: {from_title, to_title, count}},
+    {(было, стало): [{operator_id, name, count}]}). Строки идут от свежих к старым, поэтому при
+    равенстве счёта выигрывает ошибка, которую сделали последней."""
+    by_operator, by_pair, names = {}, {}, {}
+    for item in items or ():
+        pair = (item.get('from_title') or '', item.get('to_title') or '')
+        operator = item.get('operator_id')
+        names.setdefault(operator, item.get('operator_name') or '')
+        counts = by_operator.setdefault(operator, {})
+        counts[pair] = counts.get(pair, 0) + 1
+        people = by_pair.setdefault(pair, {})
+        people[operator] = people.get(operator, 0) + 1
+    top = {}
+    for operator, counts in by_operator.items():
+        pair, count = max(counts.items(), key=lambda entry: entry[1])
+        top[operator] = {'from_title': pair[0], 'to_title': pair[1], 'count': count}
+    who = {pair: sorted(({'operator_id': operator, 'name': names.get(operator) or '', 'count': count}
+                         for operator, count in people.items()), key=lambda entry: (-entry['count'], entry['name']))
+           for pair, people in by_pair.items()}
+    return top, who
+
+
+def topic_diff(from_title, to_title):
+    """Что именно исправили в причине (отчёт «Ошибки в категориях»): (общее начало пути,
+    что выбрал оператор после него, на что исправили). «Запрос → L2 (ООЗ) → Изменение статуса
+    заказа → Завершение заказа» и «… → Отмена заказа» → (['Запрос', 'L2 (ООЗ)', 'Изменение
+    статуса заказа'], ['Завершение заказа'], ['Отмена заказа']). Последний уровень в общее
+    начало не уходит никогда: без него не видно, что было выбрано."""
+    before, after = split_topic_path(from_title), split_topic_path(to_title)
+    common = 0
+    while common < min(len(before), len(after)) - 1 and before[common] == after[common]:
+        common += 1
+    return before[:common], before[common:], after[common:]
+
+
 def rollup_people(rows, index):
     """[(id выбранной причины, человек)] → {id узла: множество людей} по всем уровням.
 

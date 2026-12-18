@@ -2409,7 +2409,21 @@ def corrections_report(cursor, department_id, *, date_from, date_to, limit=2000,
          LIMIT 20
     """, params)
     pairs = [{'from_title': row[0], 'to_title': row[1], 'count': int(row[2])} for row in cursor.fetchall()]
-    return {'items': items, 'operators': operators, 'pairs': pairs, 'total': sum(item['corrections'] for item in operators)}
+    # Сколько всего запросов и их авторов за период — «исправлено 9 из 47», «ошибались 5 из 6» (18.12.2026).
+    cursor.execute("""
+        SELECT COUNT(*), COUNT(DISTINCT r.created_by)
+          FROM client_card_requests r
+         WHERE r.department_id = %(dep)s AND r.created_at >= %(from)s AND r.created_at < %(to)s""" + own_requests,
+                   params)
+    requests_total, authors_total = cursor.fetchone()
+    # Частая ошибка оператора и кто ошибался в паре — по строкам исправлений (rules.corrections_details).
+    top, who = rules.corrections_details(items)
+    for operator in operators:
+        operator['top_error'] = top.get(operator['operator_id'])
+    for pair in pairs:
+        pair['operators'] = who.get((pair['from_title'], pair['to_title']), [])
+    return {'items': items, 'operators': operators, 'pairs': pairs, 'total': sum(item['corrections'] for item in operators),
+            'requests_total': int(requests_total or 0), 'authors_total': int(authors_total or 0)}
 
 
 def report(cursor, department_id, *, date_from, date_to, direction=None):

@@ -1,27 +1,27 @@
 # -*- coding: utf-8 -*-
-"""Выгрузки раздела «Запросы КЦ» в xlsx (владелец, 17.12.2026).
+"""Выгрузки раздела «Запросы КЦ» в xlsx (владелец, 17–18.12.2026).
 
-- Запросы списком — для главы ООЗ: ID водителя или клиента, категория (тип), тематика (причина),
-  описание оператора, статус и номер, город, дата и время. С фильтрами экрана.
+- «Реестр запросов» — для главы ООЗ: кто обратился и его ID, категория, тематика, описание
+  оператора, статус и номер, город, дата и время отдельно. Отчётом за период и выгрузкой
+  списка «Запросы» с его фильтрами — одни и те же колонки.
 - «Тематика по городам» — для главы Тез КЦ: обращения и запросы, причина × город.
 - «Ошибки в категориях» — что ООЗ исправила за операторами: для тренинга.
 
-Числа лежат числами, даты — датой с форматом 'dd.mm.yyyy hh:mm' (строчными: Quick Look читает
-'DD' как день года). Телефон и номер заказа — текстом, без зелёного уголка «Число сохранено как
-текст» (узел <ignoredErrors> дописывается в готовый файл: openpyxl его не пишет).
+Числа лежат числами, дата и время — ячейками даты и времени с форматами 'dd.mm.yyyy' и 'hh:mm'
+(строчными: Quick Look читает 'DD' как день года).
 """
 
 from io import BytesIO
-from zipfile import ZIP_DEFLATED, ZipFile
 
 from openpyxl import Workbook
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
 from . import rules
 from .report import BOLD, NOTE_FONT, PERCENT, TITLE_FONT, WRAP_TOP, _clean, _header, _widths
 
-DATETIME_FORMAT = 'dd.mm.yyyy hh:mm'
+DATE_FORMAT = 'dd.mm.yyyy'
 CITY_UNKNOWN = 'Город не указан'
 TOTAL = 'Всего'
 
@@ -36,38 +36,11 @@ def export_filename(title, department_name='', date_from=None, date_to=None):
     return name + '.xlsx'
 
 
-def _suppress_number_as_text(stream, sqrefs):
-    """Гасит «Число сохранено как текст» у диапазонов {путь листа: 'A2:A9'} — так же, как
-    _excel_suppress_number_as_text_warning в bot_schedule2 (сюда не импортируется: цикл)."""
-    tags_after = ('<smartTags', '<drawing', '<legacyDrawing', '<picture', '<oleObjects', '<controls',
-                  '<webPublishItems', '<tableParts', '<extLst')
-    source = ZipFile(stream)
-    patched = BytesIO()
-    try:
-        with ZipFile(patched, 'w', ZIP_DEFLATED) as target:
-            for item in source.infolist():
-                data = source.read(item.filename)
-                sqref = sqrefs.get(item.filename)
-                if sqref:
-                    xml = data.decode('utf-8')
-                    if '<ignoredErrors' not in xml:
-                        node = '<ignoredErrors><ignoredError sqref="%s" numberStoredAsText="1"/></ignoredErrors>' % sqref
-                        positions = [pos for pos in (xml.find(tag) for tag in tags_after) if pos != -1]
-                        insert_at = min(positions) if positions else xml.rfind('</worksheet>')
-                        if insert_at != -1:
-                            data = (xml[:insert_at] + node + xml[insert_at:]).encode('utf-8')
-                target.writestr(item, data)
-    finally:
-        source.close()
-    patched.seek(0)
-    return patched
-
-
-def _save(workbook, sqrefs=None):
+def _save(workbook):
     stream = BytesIO()
     workbook.save(stream)
     stream.seek(0)
-    return _suppress_number_as_text(stream, sqrefs) if sqrefs else stream
+    return stream
 
 
 def _title(sheet, text, note=''):
@@ -76,108 +49,154 @@ def _title(sheet, text, note=''):
         sheet.cell(row=2, column=1, value=_clean(note)).font = NOTE_FONT
 
 
-# ─── Запросы списком (для главы ООЗ) ─────────────────────────────────────────
+# ─── «Реестр запросов» (для главы ООЗ) ───────────────────────────────────────
 
-REQUEST_COLUMNS = (
-    ('№ запроса', 10), ('Дата и время', 17), ('Кто обратился', 13), ('ID водителя / клиента', 14),
-    ('Имя', 26), ('Телефон', 16), ('Город', 14), ('Отдел', 18), ('Категория (тип запроса)', 26),
-    ('Тематика (причина)', 44), ('Описание оператора', 56), ('Номер заказа', 14), ('Статус', 20),
-    ('Ответственный', 24), ('Оператор', 24), ('Итог / причина отмены', 44), ('Закрыт', 17),
-    # 18.12.2026: откуда запрос — «Звонок» (карточка звонка) или «Чат Тез» (API партнёра).
-    ('Источник', 14),
-    # 18.12.2026: входящий или исходящий — у ведущих запросы обоих направлений одной доской.
-    ('Направление', 14),
+# Колонки — в порядке владельца (18.12.2026): «айди вод/пасс, категория, тематика; от опера — описание,
+# статус сделки и номер, город; дата и время обращения отдельно». Направление и источник — признаки
+# запроса, которые в списке «Запросы» стоят пометкой (правило владельца того же дня: «пометка что это
+# исход» — и в выгрузках): звонок входящий или исходящий, запрос из звонка или из чата Тез.
+REGISTRY_COLUMNS = (
+    ('Водитель / клиент', 17), ('ID', 10), ('Категория', 30), ('Тематика', 36), ('Описание оператора', 60),
+    ('Статус', 20), ('№ запроса', 11), ('Город', 17), ('Дата', 11), ('Время', 8), ('Направление', 13),
+    ('Источник', 12),
 )
+TIME_FORMAT = 'hh:mm'
+TOP = Alignment(vertical='top')
+# Уровень причины в «Тематике по городам» — отступом в самом тексте (по два широких пробела на уровень):
+# отступ ячейки Quick Look не показывает, и дерево в просмотре выглядело бы плоским.
+LEVEL_INDENT = '\u2003\u2003'
 
 
-def build_requests_workbook(rows, names, labels, *, department_name='', generated_by='', generated_at=None):
-    """Запросы — по строке на запрос, в колонках REQUEST_COLUMNS. names — аккаунты строк
-    (queries.account_names), labels — свои названия статусов отделов."""
+def build_registry_workbook(items, *, department_name='', date_from=None, date_to=None, truncated=False,
+                            generated_by='', generated_at=None):
+    """Реестр запросов: заголовок в первой строке и фильтры Excel на нём — таблицу сразу сортируют и
+    сводят. ID и номер — числами, дата и время — отдельными ячейками даты и времени."""
     workbook = Workbook()
     sheet = workbook.active
-    sheet.title = 'Запросы'
-    _header(sheet, 1, [title for title, _width in REQUEST_COLUMNS])
-    _widths(sheet, [width for _title, width in REQUEST_COLUMNS])
-    sheet.freeze_panes = 'B2'
+    sheet.title = 'Реестр запросов'
+    _header(sheet, 1, [title for title, _width in REGISTRY_COLUMNS])
+    _widths(sheet, [width for _title, width in REGISTRY_COLUMNS])
+    sheet.freeze_panes = 'A2'
     row_index = 1
-    for item in rows:
+    for item in items:
         row_index += 1
-        account = (names or {}).get(item.get('account_id')) or {}
-        kind = account.get('kind')
         values = [
-            item['id'], item.get('created_at'),
-            rules.KIND_LABELS.get(kind, 'Без аккаунта') if kind else 'Без аккаунта',
-            account.get('tez_id'), account.get('full_name') or '',
-            rules.format_phone(item.get('phone')) or (item.get('phone') or ''),
-            item.get('city') or account.get('city') or '',
-            item.get('destination_title') or 'Без отдела', item.get('type_title') or '',
-            item.get('topic_title') or '', item.get('body') or '', item.get('order_number') or '',
-            rules.stage_label(item.get('stage'), (labels or {}).get(item.get('department_id'))),
-            item.get('assignee_name') or '', item.get('created_by_name') or '', item.get('resolution') or '',
-            item.get('resolved_at'), rules.source_label(item.get('source')),
+            item.get('kind_label') or '', item.get('tez_id'), item.get('category') or '', item.get('topic') or '',
+            item.get('body') or '', item.get('stage_label') or '', item.get('id'), item.get('city') or '',
+            item.get('date'), item.get('time'),
             rules.DIRECTION_LABELS.get(item.get('direction'), rules.DIRECTION_LABELS[rules.DIRECTION_IN]),
+            rules.source_label(item.get('source')),
         ]
         for column, value in enumerate(values, start=1):
             cell = sheet.cell(row=row_index, column=column, value=_clean(value))
-            if column in (2, 17) and value is not None:
-                cell.number_format = DATETIME_FORMAT
-            if column in (10, 11, 16):
-                cell.alignment = WRAP_TOP
-    note_row = row_index + 2
-    sheet.cell(row=note_row, column=1, value=_clean(
-        'Выгрузил(а): %s · %s · запросов: %d. Телефон и номер заказа — текстом: так не теряются ведущие нули.'
-        % (generated_by or '—', generated_at.strftime('%d.%m.%Y %H:%M') if generated_at else '', len(rows)))).font = NOTE_FONT
-    sqref = None
-    if row_index >= 2:
-        sqref = 'F2:F%d L2:L%d' % (row_index, row_index)
-    return _save(workbook, {'xl/worksheets/sheet1.xml': sqref} if sqref else None)
+            cell.alignment = WRAP_TOP if column in (3, 4, 5) else TOP
+            if column == 9 and value is not None:
+                cell.number_format = DATE_FORMAT
+            elif column == 10 and value is not None:
+                cell.number_format = TIME_FORMAT
+    if row_index > 1:
+        sheet.auto_filter.ref = 'A1:%s%d' % (get_column_letter(len(REGISTRY_COLUMNS)), row_index)
+    period = (' · %s–%s' % (date_from.strftime('%d.%m.%Y'), date_to.strftime('%d.%m.%Y'))) if date_from and date_to else ''
+    note = 'Реестр запросов · %s%s · запросов: %d · выгрузил(а): %s%s.' % (
+        department_name or '—', period, len(items), generated_by or '—',
+        (' ' + generated_at.strftime('%d.%m.%Y %H:%M')) if generated_at else '')
+    sheet.cell(row=row_index + 2, column=1, value=_clean(note)).font = NOTE_FONT
+    if truncated:
+        sheet.cell(row=row_index + 3, column=1, value=_clean(
+            'Показаны первые %d запросов — выберите период короче, чтобы выгрузить все.' % rules.REGISTRY_LIMIT
+        )).font = NOTE_FONT
+    return _save(workbook)
 
 
 # ─── «Тематика по городам» (для главы Тез КЦ) ────────────────────────────────
 
+# Тон ячейки — сколько обращений, как на экране (rules.heat_level): светлее — меньше, темнее — больше.
+HEAT_FILLS = {level: PatternFill('solid', fgColor=color)
+              for level, color in ((1, 'EFF6FF'), (2, 'DBEAFE'), (3, 'BFDBFE'), (4, '93C5FD'))}
+SECTION_FILL = PatternFill('solid', fgColor='F3F4F6')
+MUTED_FONT = Font(color='6B7280')
+
+
+def city_columns(table):
+    """Города колонками: от частых к редким, «Город не указан» — последним (он не город)."""
+    cities = [item['city'] for item in table.get('cities') or []]
+    return [city for city in cities if city] + [city for city in cities if not city]
+
+
 def city_rows(table):
-    """Таблица queries.topic_city_table → строки: [(путь причины, глубина, {город: число}, всего)]
-    в порядке дерева; у ветки с несколькими «кто звонит» — пометка ветки в начале пути."""
-    audiences = {node.get('audience') for node in table.get('tree') or []}
+    """Таблица queries.topic_city_table → строки листа в порядке экрана: [(вид, глубина, название,
+    {город: число}, всего, есть ли подтемы)]. Вид 'section' — заголовок «Водитель» / «Клиент», когда
+    в таблице больше одной ветки «кто обратился»; 'topic' — причина любого уровня."""
+    tree = table.get('tree') or []
+    audiences = [audience for audience in rules.AUDIENCES if any(node.get('audience') == audience for node in tree)]
+    audiences += sorted({node.get('audience') for node in tree} - set(audiences), key=str)
     named = len(audiences) > 1
     result = []
 
-    def walk(nodes, path, depth, audience):
+    def walk(nodes, depth):
         for node in nodes:
-            root = node.get('audience') if depth == 0 else audience
-            titles = path + [node.get('title') or '']
-            label = rules.PATH_SEPARATOR.join(titles)
-            if named and root:
-                label = '%s · %s' % (rules.AUDIENCE_LABELS.get(root, ''), label)
-            result.append((label, depth, node.get('cities') or {}, node.get('total') or 0))
-            walk(node.get('children') or [], titles, depth + 1, root)
+            children = node.get('children') or []
+            result.append(('topic', depth, node.get('title') or '', node.get('cities') or {}, node.get('total') or 0,
+                           bool(children)))
+            walk(children, depth + 1)
 
-    walk(table.get('tree') or [], [], 0, None)
+    for audience in audiences:
+        nodes = [node for node in tree if node.get('audience') == audience]
+        if named:
+            result.append(('section', 0, rules.AUDIENCE_LABELS.get(audience, audience or ''), {}, None, True))
+        walk(nodes, 0)
     return result
 
 
 def _city_sheet(sheet, table, title, note):
     _title(sheet, title, note)
-    cities = [item['city'] for item in table.get('cities') or []]
+    sheet.cell(row=3, column=1, value=_clean(
+        'Цвет — сколько обращений: чем темнее, тем больше. Строки с подтемами сворачиваются кнопками «−» '
+        'слева.')).font = NOTE_FONT
+    cities = city_columns(table)
+    city_totals = {item['city']: item['count'] for item in table.get('cities') or []}
+    rows = city_rows(table)
+    # Тон — у тем без подтем (у причины с подтемами число — их сумма), от самого большого из этих чисел.
+    peak = max([counts.get(city) or 0 for kind, _depth, _label, counts, _total, has_children in rows
+                if kind == 'topic' and not has_children for city in cities if city] or [0])
     header_row = 4
-    _header(sheet, header_row, ['Тематика'] + [city or CITY_UNKNOWN for city in cities] + [TOTAL])
-    _widths(sheet, [64] + [13] * len(cities) + [10])
-    sheet.freeze_panes = sheet.cell(row=header_row + 1, column=2)
+    _header(sheet, header_row, ['Тематика', TOTAL] + [city or CITY_UNKNOWN for city in cities])
+    _widths(sheet, [56, 10] + [13] * len(cities))
+    sheet.freeze_panes = sheet.cell(row=header_row + 1, column=3)
+    # Итог ветки — над её подтемами: так Excel сворачивает подтемы под строку причины.
+    sheet.sheet_properties.outlinePr.summaryBelow = False
     row_index = header_row
-    for label, depth, counts, total in city_rows(table):
+    for kind, depth, label, counts, total, has_children in rows:
         row_index += 1
-        cell = sheet.cell(row=row_index, column=1, value=_clean(label))
-        if depth == 0:
-            cell.font = BOLD
-        for column, city in enumerate(cities, start=2):
-            sheet.cell(row=row_index, column=column, value=counts.get(city) or None)
-        total_cell = sheet.cell(row=row_index, column=len(cities) + 2, value=total)
-        total_cell.font = BOLD
+        first = sheet.cell(row=row_index, column=1, value=_clean(label if kind == 'section' else LEVEL_INDENT * depth + label))
+        if kind == 'section':
+            for column in range(1, len(cities) + 3):
+                sheet.cell(row=row_index, column=column).fill = SECTION_FILL
+            first.font = BOLD
+            continue
+        first.alignment = WRAP_TOP
+        # Причина с подтемами — жирным: её число — сумма строк под ней.
+        if has_children or depth == 0:
+            first.font = BOLD
+        if depth:
+            sheet.row_dimensions[row_index].outlineLevel = min(depth, 7)
+        sheet.cell(row=row_index, column=2, value=total).font = BOLD
+        for column, city in enumerate(cities, start=3):
+            value = counts.get(city) or None
+            cell = sheet.cell(row=row_index, column=column, value=value)
+            if not city:
+                cell.font = MUTED_FONT
+            elif value and not has_children:
+                level = rules.heat_level(value, peak)
+                if level:
+                    cell.fill = HEAT_FILLS[level]
     row_index += 1
-    sheet.cell(row=row_index, column=1, value='Всего').font = BOLD
-    for column, item in enumerate(table.get('cities') or [], start=2):
-        sheet.cell(row=row_index, column=column, value=item['count']).font = BOLD
-    sheet.cell(row=row_index, column=len(cities) + 2, value=table.get('total') or 0).font = BOLD
+    sheet.cell(row=row_index, column=1, value=TOTAL).font = BOLD
+    sheet.cell(row=row_index, column=2, value=table.get('total') or 0).font = BOLD
+    for column, city in enumerate(cities, start=3):
+        sheet.cell(row=row_index, column=column, value=city_totals.get(city) or 0).font = BOLD
+    for column in range(1, len(cities) + 3):
+        sheet.cell(row=row_index, column=column).fill = SECTION_FILL
     if table.get('unknown'):
         sheet.cell(row=row_index + 2, column=1, value=_clean(
             'Без причины в справочнике: %d (запросы до 17.12.2026 или скрытая причина).' % table['unknown'])).font = NOTE_FONT
@@ -204,10 +223,18 @@ def build_cities_workbook(data, *, department_name='', date_from=None, date_to=N
 
 # ─── «Ошибки в категориях» (тренинг операторов) ──────────────────────────────
 
+def _diff_text(from_title, to_title):
+    """(где, что выбрал, на что исправили) — строками: общее начало пути отдельно, без повторов."""
+    common, before, after = rules.topic_diff(from_title, to_title)
+    return (rules.PATH_SEPARATOR.join(common), rules.PATH_SEPARATOR.join(before) or 'без причины',
+            rules.PATH_SEPARATOR.join(after))
+
+
 def build_corrections_workbook(data, *, department_name='', date_from=None, date_to=None, generated_by='',
                                generated_at=None):
-    """Листы: «По операторам» (сколько исправлений и доля от запросов), «Исправления» (каждое),
-    «Частые ошибки» (пары «выбрал → исправили на»)."""
+    """Листы: «По операторам» (сколько исправлений, доля от запросов и самая частая ошибка),
+    «Исправления» (каждое: дата и время отдельно, где в дереве, что выбрал оператор, на что
+    исправили) и «Частые ошибки» (пары «выбрал → исправили на» и кто так ошибался)."""
     workbook = Workbook()
     period = ('%s–%s' % (date_from.strftime('%d.%m.%Y'), date_to.strftime('%d.%m.%Y'))) if date_from and date_to else ''
     who = ('Выгрузил(а): %s · %s' % (generated_by, generated_at.strftime('%d.%m.%Y %H:%M'))) if generated_at else ''
@@ -215,45 +242,62 @@ def build_corrections_workbook(data, *, department_name='', date_from=None, date
     summary = workbook.active
     summary.title = 'По операторам'
     _title(summary, 'Ошибки в категориях · %s %s' % (department_name, period), who)
-    _header(summary, 4, ['Оператор', 'Исправлений', 'Запросов за период', 'Доля исправленных'])
-    _widths(summary, [34, 14, 18, 18])
+    _header(summary, 4, ['Оператор', 'Запросов за период', 'Исправлено', 'Доля исправленных',
+                         'Частая ошибка: выбрал', 'Исправили на', 'Сколько раз'])
+    _widths(summary, [30, 14, 13, 14, 40, 40, 12])
+    summary.freeze_panes = 'B5'
     row_index = 4
     for item in data.get('operators') or []:
         row_index += 1
-        summary.cell(row=row_index, column=1, value=_clean(item.get('name') or '—'))
-        summary.cell(row=row_index, column=2, value=item.get('corrections') or 0)
-        summary.cell(row=row_index, column=3, value=item.get('requests') or 0)
-        share = summary.cell(row=row_index, column=4, value=(
-            float(item['corrections']) / float(item['requests']) if item.get('requests') else None))
-        share.number_format = PERCENT
+        top = item.get('top_error') or {}
+        _where, before, after = _diff_text(top.get('from_title'), top.get('to_title')) if top else ('', '', '')
+        values = [item.get('name') or '—', item.get('requests') or 0, item.get('corrections') or 0,
+                  (float(item['corrections']) / float(item['requests'])) if item.get('requests') else None,
+                  before if top else '', after, top.get('count') if top else None]
+        for column, value in enumerate(values, start=1):
+            cell = summary.cell(row=row_index, column=column, value=_clean(value))
+            cell.alignment = WRAP_TOP if column in (5, 6) else TOP
+            if column == 4:
+                cell.number_format = PERCENT
     summary.cell(row=row_index + 2, column=1, value=_clean(
-        'Доля — исправленные запросы оператора от всех его запросов за тот же период (B / C).')).font = NOTE_FONT
+        'Доля — исправленные запросы оператора от всех его запросов за тот же период (C / B). Частая ошибка — '
+        'пара «выбрал → исправили на», которая у оператора повторялась чаще других.')).font = NOTE_FONT
 
     detail = workbook.create_sheet('Исправления')
-    _header(detail, 1, ['Дата и время', '№ запроса', 'Оператор', 'Оператор выбрал', 'Исправлено на', 'Кто исправил'])
-    _widths(detail, [17, 11, 26, 46, 46, 24])
+    _header(detail, 1, ['Дата', 'Время', '№ запроса', 'Оператор', 'Где в дереве причин', 'Оператор выбрал',
+                        'Исправлено на', 'Кто исправил'])
+    _widths(detail, [11, 8, 11, 26, 40, 36, 36, 24])
     detail.freeze_panes = 'A2'
     row_index = 1
     for item in data.get('items') or []:
         row_index += 1
-        values = [item.get('corrected_at'), item.get('request_id'), item.get('operator_name') or '—',
-                  item.get('from_title') or 'без причины', item.get('to_title') or '', item.get('corrected_by_name') or '']
+        moment = item.get('corrected_at')
+        where, before, after = _diff_text(item.get('from_title'), item.get('to_title'))
+        values = [moment.date() if moment else None, moment.time().replace(second=0, microsecond=0) if moment else None,
+                  item.get('request_id'), item.get('operator_name') or '—', where, before, after,
+                  item.get('corrected_by_name') or '']
         for column, value in enumerate(values, start=1):
             cell = detail.cell(row=row_index, column=column, value=_clean(value))
+            cell.alignment = WRAP_TOP if column in (5, 6, 7) else TOP
             if column == 1 and value is not None:
-                cell.number_format = DATETIME_FORMAT
-            if column in (4, 5):
-                cell.alignment = WRAP_TOP
+                cell.number_format = DATE_FORMAT
+            elif column == 2 and value is not None:
+                cell.number_format = TIME_FORMAT
+    if row_index > 1:
+        detail.auto_filter.ref = 'A1:H%d' % row_index
 
     pairs = workbook.create_sheet('Частые ошибки')
-    _header(pairs, 1, ['Оператор выбрал', 'Исправлено на', 'Сколько раз'])
-    _widths(pairs, [46, 46, 13])
+    _header(pairs, 1, ['Где в дереве причин', 'Оператор выбрал', 'Исправлено на', 'Сколько раз', 'Кто так ошибался'])
+    _widths(pairs, [40, 36, 36, 12, 44])
+    pairs.freeze_panes = 'A2'
     row_index = 1
     for item in data.get('pairs') or []:
         row_index += 1
-        pairs.cell(row=row_index, column=1, value=_clean(item.get('from_title') or 'без причины')).alignment = WRAP_TOP
-        pairs.cell(row=row_index, column=2, value=_clean(item.get('to_title') or '')).alignment = WRAP_TOP
-        pairs.cell(row=row_index, column=3, value=item.get('count') or 0)
+        where, before, after = _diff_text(item.get('from_title'), item.get('to_title'))
+        people = ', '.join('%s (%d)' % (person.get('name') or '—', person.get('count') or 0) if (person.get('count') or 0) > 1
+                           else (person.get('name') or '—') for person in item.get('operators') or [])
+        for column, value in enumerate([where, before, after, item.get('count') or 0, people], start=1):
+            pairs.cell(row=row_index, column=column, value=_clean(value)).alignment = WRAP_TOP if column != 4 else TOP
     for sheet in (summary, detail, pairs):
         for column in range(1, sheet.max_column + 1):
             sheet.column_dimensions[get_column_letter(column)].bestFit = False

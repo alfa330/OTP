@@ -40,6 +40,9 @@ export const createCardsApi = (apiBaseUrl, getHeaders = null) => {
         reportCorrections: (params) => axios.get(url('/report/corrections'), config({ params })),
         reportCorrectionsExport: (params) => axios.get(url('/report/corrections/export'),
             config({ params, responseType: 'blob' })),
+        // «Реестр запросов» (18.12.2026, для главы ООЗ) — строка на запрос, с выгрузкой в Excel.
+        reportRequests: (params) => axios.get(url('/report/requests'), config({ params })),
+        reportRequestsExport: (params) => axios.get(url('/report/requests/export'), config({ params, responseType: 'blob' })),
         // Карточка звонка
         phoneState: () => axios.get(url('/phone/state'), config()),
         openCall: (body) => axios.post(url('/phone/calls'), body, config()),

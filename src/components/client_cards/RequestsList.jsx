@@ -58,8 +58,8 @@ const POLL_MS = 30000;
 /* Цвет стадии — только там, где он что-то значит (cardRules.STAGE_TONES): новый запрос ждёт,
    кто его возьмёт; от оператора ждут информацию; запрос закрыт хорошо или плохо. Остальные
    стадии — нейтральные: серая точка и обычное слово. */
-const DOT = { blue: 'bg-blue-500', amber: 'bg-amber-400', red: 'bg-rose-500', green: 'bg-emerald-500' };
-const WORD = { blue: 'text-blue-700', amber: 'text-amber-700', red: 'text-rose-600', green: 'text-emerald-700' };
+export const DOT = { blue: 'bg-blue-500', amber: 'bg-amber-400', red: 'bg-rose-500', green: 'bg-emerald-500' };
+export const WORD = { blue: 'text-blue-700', amber: 'text-amber-700', red: 'text-rose-600', green: 'text-emerald-700' };
 
 /* Колонки строки на компьютере (п. 3 ТЗ IC-370); на телефоне строка складывается в карточку. */
 const COLUMNS_STAFF = 'md:grid-cols-[96px_minmax(0,1.6fr)_minmax(0,1fr)_minmax(0,0.9fr)_minmax(196px,0.95fr)]';
@@ -162,14 +162,14 @@ export const StageCell = ({ request, canMove, onOpenMenu, compact = false, onTak
 
 /* Запрос из чата Тез (18.12.2026) — значок у номера: источник виден, но строку не удлиняет
    (запрос из звонка — обычный случай, его не помечаем). Словом — в подсказке и окне запроса. */
-const ChatMark = ({ request }) => (isChatRequest(request) ? (
+export const ChatMark = ({ request }) => (isChatRequest(request) ? (
     <span title="Из чата Тез" aria-label="Из чата Тез" role="img" data-request-source="tez_chat"
           className="inline-flex shrink-0 text-slate-400">
         <MessagesSquare size={13} aria-hidden="true" />
     </span>
 ) : null);
 // Исходящий звонок (18.12.2026): запросы обоих направлений в одном списке — у исходящих пометка.
-const OutgoingMark = () => (
+export const OutgoingMark = () => (
     <span className="shrink-0 rounded-full bg-indigo-50 px-1.5 py-px text-[10.5px] font-medium text-indigo-700 ring-1 ring-inset ring-indigo-200"
           title="Запрос по исходящему звонку">Исход</span>
 );

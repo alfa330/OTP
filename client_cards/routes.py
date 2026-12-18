@@ -472,6 +472,9 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
         edit_categories = access.can_edit_categories(ctx, department_id)
         my_queues = [queue_id for queue_id in access.queue_ids(ctx)
                      if int(ctx['queues'][queue_id]['department_id']) == int(department_id)]
+        # Выгрузка запросов и «Реестр запросов» (для главы ООЗ): кто ведёт все запросы отдела или руководит
+        # отделом-получателем — так же решает сервер (service.export_requests).
+        registry = bool(access.works_board(ctx, department_id) or access.lead_queue_ids(ctx))
         with db._get_cursor() as cursor:
             settings = queries.get_settings(cursor, department_id)
             destinations = queries.destinations(cursor, department_id,
@@ -499,9 +502,10 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
                 'sees_all_requests': access.sees_department_requests(ctx, department_id),
                 'my_queue_ids': my_queues,
                 'can_analytics': access.can_see_analytics(ctx, department_id),
-                # Выгрузка запросов списком (17.12.2026, для главы ООЗ): кто ведёт все запросы отдела
-                # или руководит отделом-получателем — так же решает сервер (service.export_requests).
-                'can_export': bool(access.works_board(ctx, department_id) or access.lead_queue_ids(ctx)),
+                'can_export': registry,
+                # Отчёты вкладки «Отчёт» (18.12.2026): руководителю — все; кто ведёт запросы, но не
+                # руководит, — один «Реестр запросов» (отчёт для главы ООЗ). Пусто — вкладки нет.
+                'report_views': rules.report_views(manage, registry),
                 'can_journal': access.has_journal(ctx, department_id),
                 'request_stages': rules.request_stages(settings['stage_labels'], settings['stages_hidden']),
                 'settings': public_settings(settings) if edit_settings else {
@@ -860,19 +864,19 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
 
     @cards_route('/requests/export')
     def client_cards_requests_export(ctx):
-        """Запросы списком в xlsx — с фильтрами экрана (для главы ООЗ)."""
+        """Список «Запросы» в xlsx с фильтрами экрана — в колонках «Реестра запросов» (для главы ООЗ)."""
         department_id = _section_department(ctx, request.args.get('department_id'))
         sort = request.args.get('sort')
-        rows, names, labels = service.export_requests(
+        items, truncated = service.requests_registry(
             ctx, department_id, search=request.args.get('q'), stage=request.args.get('stage') or None,
             status=request.args.get('status') or None, filters=_list_filters(),
             sort=sort if sort in rules.REQUEST_SORTS else rules.REQUEST_SORT_CREATED)
         with db._get_cursor() as cursor:
             found = queries.departments(cursor, [department_id])
-        name = found[0]['name'] if found else ''
-        stream = exports.build_requests_workbook(rows, names, labels, department_name=name,
+        name = _with_direction(found[0]['name'] if found else '')
+        stream = exports.build_registry_workbook(items, department_name=name, truncated=truncated,
                                                  generated_by=ctx['name'], generated_at=rules.now_almaty())
-        logging.info('client_cards: выгрузка запросов (%d) — %s', len(rows), ctx.get('name'))
+        logging.info('client_cards: выгрузка запросов (%d) — %s', len(items), ctx.get('name'))
         return send_file(stream, mimetype=XLSX_MIME, as_attachment=True,
                          download_name=exports.export_filename('Запросы', name))
 
@@ -1412,6 +1416,39 @@ def build_client_cards_blueprint(*, db, require_api_key, build_cors_preflight_re
                                                     generated_at=rules.now_almaty())
         return send_file(stream, mimetype=XLSX_MIME, as_attachment=True,
                          download_name=exports.export_filename('Ошибки в категориях', name, date_from, date_to))
+
+    def _registry(ctx):
+        """«Реестр запросов» за период (владелец, 18.12.2026, для главы ООЗ): тем, кто ведёт все
+        запросы отдела, и руководителям отделов-получателей — как выгрузка списка «Запросы»."""
+        department_id = _section_department(ctx, request.args.get('department_id'))
+        date_from, date_to = _period()
+        start, end = _bounds(date_from, date_to)
+        items, truncated = service.requests_registry(
+            ctx, department_id, filters={'date_from': start, 'date_to': end, 'direction': _direction()},
+            sort=rules.REQUEST_SORT_CREATED)
+        return department_id, date_from, date_to, items, truncated
+
+    @cards_route('/report/requests')
+    def client_cards_report_requests(ctx):
+        _department_id, date_from, date_to, items, truncated = _registry(ctx)
+        public = [dict(item, created_at=_iso(item['created_at']),
+                       date=item['date'].isoformat() if item['date'] else None,
+                       time=item['time'].strftime('%H:%M') if item['time'] else None) for item in items]
+        return jsonify({'items': public, 'truncated': truncated, 'limit': rules.REGISTRY_LIMIT,
+                        'from': date_from.isoformat(), 'to': date_to.isoformat()})
+
+    @cards_route('/report/requests/export')
+    def client_cards_report_requests_export(ctx):
+        department_id, date_from, date_to, items, truncated = _registry(ctx)
+        with db._get_cursor() as cursor:
+            found = queries.departments(cursor, [department_id])
+        name = _with_direction(found[0]['name'] if found else '')
+        stream = exports.build_registry_workbook(items, department_name=name, date_from=date_from, date_to=date_to,
+                                                 truncated=truncated, generated_by=ctx['name'],
+                                                 generated_at=rules.now_almaty())
+        logging.info('client_cards: реестр запросов %s..%s (%d) — %s', date_from, date_to, len(items), ctx.get('name'))
+        return send_file(stream, mimetype=XLSX_MIME, as_attachment=True,
+                         download_name=exports.export_filename('Реестр запросов', name, date_from, date_to))
 
     @cards_route('/report/export')
     def client_cards_report_export(ctx):

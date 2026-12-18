@@ -122,15 +122,19 @@ export default function ClientCardsView({ apiBaseUrl, withAccessTokenHeader, sho
     // «Обращения» — руководителю и оператору с карточкой; ведущему доску своих обращений нет.
     const canJournal = boot?.can_journal !== false;
     const canAnalytics = Boolean(boot?.can_analytics);
+    // Отчёты вкладки «Отчёт» (18.12.2026): руководителю — все, главе ООЗ — «Реестр запросов». Сервер до этого
+    // списка не присылал — тогда отчёт по праву руководителя, как раньше.
+    const reportViews = Array.isArray(boot?.report_views) ? boot.report_views : (canManage ? undefined : []);
+    const canReport = reportViews === undefined || reportViews.length > 0;
     // Сервер понимает фильтр «Входящие / Исходящие» и причины исходящих звонков (18.12.2026).
     const directionsOn = Array.isArray(boot?.directions);
     const tabs = useMemo(() => [
         { value: 'requests', label: 'Запросы', count: boot?.unread_requests || undefined },
         canJournal && { value: 'journal', label: 'Обращения' },
         canAnalytics && { value: 'analytics', label: 'Аналитика' },
-        canManage && { value: 'report', label: 'Отчёт' },
+        canReport && { value: 'report', label: 'Отчёт' },
         settingsTab && { value: 'settings', label: canSettings ? 'Настройки' : 'Причины' },
-    ].filter(Boolean), [canManage, canSettings, settingsTab, canJournal, canAnalytics, boot?.unread_requests]);
+    ].filter(Boolean), [canReport, canSettings, settingsTab, canJournal, canAnalytics, boot?.unread_requests]);
     const active = tabs.some((item) => item.value === tab) ? tab : 'requests';
     const chooseTab = (value) => {
         setNotifyOpen(false);
@@ -217,7 +221,10 @@ export default function ClientCardsView({ apiBaseUrl, withAccessTokenHeader, sho
                 <JournalTab api={api} departmentId={departmentId} categories={boot.categories} toast={toast} directions={directionsOn}
                             onOpenRequest={(id) => { setFocus(id); chooseTab('requests'); }} />
             )}
-            {!notifyOpen && active === 'report' && canManage && <ReportTab api={api} departmentId={departmentId} toast={toast} directions={directionsOn} />}
+            {!notifyOpen && active === 'report' && canReport && (
+                <ReportTab api={api} departmentId={departmentId} toast={toast} directions={directionsOn} views={reportViews}
+                           onOpenRequest={(id) => { setFocus(id); chooseTab('requests'); }} />
+            )}
             {!notifyOpen && active === 'settings' && settingsTab && (
                 <SettingsTab api={api} boot={boot} toast={toast} onBoot={mergeBoot} onReload={() => load(departmentId)} />
             )}
