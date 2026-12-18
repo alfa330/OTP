@@ -440,6 +440,14 @@ def test_link_origin_prefers_render_public_address(monkeypatch):
         assert uploads.link_origin() == 'https://otp.example'
     with app.test_request_context('/', base_url='http://localhost:5000'):
         assert uploads.link_origin() == 'http://localhost:5000'
+    # Yandex Cloud: TLS ends before the gateway, the app sees plain http — a public host is still https
+    # (ChatApp refused the http webhook of «Чаты Тез» after a 301, 18.12.2026).
+    with app.test_request_context('/', base_url='http://api.icorehub.kz'):
+        assert uploads.link_origin() == 'https://api.icorehub.kz'
+    with app.test_request_context('/', base_url='http://api.icorehub.kz', headers={'X-Forwarded-Proto': 'http'}):
+        assert uploads.link_origin() == 'https://api.icorehub.kz'
+    with app.test_request_context('/', base_url='http://127.0.0.1:5055'):
+        assert uploads.link_origin() == 'http://127.0.0.1:5055'
 
 
 def test_unknown_file_send_is_never_retried_after_expiry(fixture):

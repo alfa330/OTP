@@ -107,14 +107,25 @@ def require_storage(gcs):
         raise UploadError('Хранилище вложений недоступно', 503, 'ATTACHMENT_STORAGE_OFF')
 
 
+_LOCAL_HOST = re.compile(r'^(localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[::1\])(?::\d+)?$', re.I)
+
+
 def link_origin():
-    """This API as Wazzup reaches it: no redirects are followed, so never plain
-    http behind Render's proxy. A local stand falls back to the request itself."""
+    """This API as Wazzup and ChatApp reach it: they follow no redirect, so never plain http.
+
+    Render named its public address (RENDER_EXTERNAL_URL). In Yandex Cloud (since 25.11.2026) TLS ends
+    before the gateway and the app sees plain http with no X-Forwarded-Proto https: the link came out
+    http://api.icorehub.kz, the gateway answered 301 and ChatApp refused the webhook of «Чаты Тез»
+    (18.12.2026, «Не удалось отправить POST-запрос на URL-адрес»). A public host is always https; only
+    a local stand (localhost, 127.x) keeps the scheme of the request itself."""
     origin = (os.getenv('RENDER_EXTERNAL_URL') or '').strip().rstrip('/')
     if origin:
         return origin
-    scheme = (request.headers.get('X-Forwarded-Proto') or request.scheme).split(',')[0].strip()
-    return scheme + '://' + request.host
+    scheme = (request.headers.get('X-Forwarded-Proto') or request.scheme).split(',')[0].strip().lower()
+    host = request.host
+    if scheme != 'https' and not _LOCAL_HOST.match(host):
+        scheme = 'https'
+    return scheme + '://' + host
 
 
 def link_name(filename):
