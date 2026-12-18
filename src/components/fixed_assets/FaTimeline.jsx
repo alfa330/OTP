@@ -1,7 +1,7 @@
 import React, { useMemo } from 'react';
 import {
-    Archive, ArrowRightLeft, Check, FileCheck2, FileUp, PackageCheck, PackagePlus, Pencil, RefreshCw, ScanBarcode, Send,
-    ShieldCheck, X,
+    Archive, ArrowRightLeft, Check, FileCheck2, FileUp, Layers, Package, PackageCheck, PackageMinus, PackagePlus, Pencil,
+    RefreshCw, ScanBarcode, Send, ShieldCheck, X,
 } from 'lucide-react';
 import { KIND_LABELS, eventFiles, eventLines, fmtDayLong, fmtTime, groupByDay, shortName } from './fixedAssetsMeta';
 import { Group, GroupTitle, IconCircle } from './fixedAssetsUi';
@@ -25,6 +25,10 @@ const EVENT_LOOK = {
     written_off: [Archive, 'slate'],
     need_accepted: [PackageCheck, 'green'],
     barcode_set: [ScanBarcode, 'blue'],
+    intake_merged: [Layers, 'green'],
+    tmz_issued: [Package, 'green'],
+    tmz_changed: [Pencil, 'amber'],
+    tmz_removed: [PackageMinus, 'slate'],
 };
 
 /* subject — в журнале раздела у записи подписано, о каком ОС речь; requestRef — ссылка на
@@ -74,7 +78,7 @@ export default function FaTimeline({ events = [], onOpenRequest, onOpenAsset, su
                                         ))}
                                         <div className="mt-0.5 flex flex-wrap items-center gap-x-1.5 text-[12.5px] text-slate-400">
                                             {meta && <span>{meta}</span>}
-                                            {requestRef && event.request_id && (
+                                            {requestRef && event.request_id && event.request_kind && (
                                                 <>
                                                     {meta && <span aria-hidden="true">·</span>}
                                                     <button type="button" className="text-blue-600 hover:underline" onClick={() => onOpenRequest?.(event.request_id)}>

@@ -10,8 +10,9 @@ import assert from 'node:assert/strict';
 import { deflateSync } from 'node:zlib';
 import { decodeRuns, runsFromSamples, scanGray } from '../src/components/fixed_assets/barcodeScan.js';
 import {
-    LABEL_SIZES, MIN_MODULE, barcodeOf, code128Modules, code128Values, crc32, ean13Modules, ean8Modules, estimateWidth,
-    labelFileName, labelLayout, labelPrintHtml, labelSize, labelSvg, withDpi, wrapText,
+    FRAME_WIDTH, LABEL_SIZES, MIN_MODULE, SHEET_MARGIN, SHEET_PAPER, barcodeOf, code128Modules, code128Values, crc32,
+    ean13Modules, ean8Modules, estimateWidth, labelFileName, labelLayout, labelPrintHtml, labelSheetHtml, labelSize, labelSvg,
+    sheetCell, sheetGrid, sheetPages, withDpi, wrapText,
 } from '../src/components/fixed_assets/barcodeLabel.js';
 
 /* ── Эталон EAN: семибитные коды цифр из стандарта ─────────────────────────── */
@@ -285,4 +286,56 @@ test('имя файла — по инвентарному номеру, без �
     assert.equal(labelFileName({ inventoryNumber: 'ЕК/0000456', code: '2000000039275' }), 'Наклейка ЕК-0000456.png');
     assert.equal(labelFileName({ inventoryNumber: ' ', code: '2900000000018' }), 'Наклейка 2900000000018.png');
     assert.equal(labelFileName({}), 'Наклейка ОС.png');
+});
+
+
+/* ── Лист наклеек A4 (вкладка «Сотрудники») ────────────────────────────────── */
+
+test('на листе A4 наклейки встают сеткой внутри полей 10 мм и не выходят за них', () => {
+    const expected = { '58x40': [3, 6], '43x25': [4, 11], '40x30': [4, 9] };
+    LABEL_SIZES.forEach((size) => {
+        const grid = sheetGrid(size);
+        assert.deepEqual([grid.cols, grid.rows], expected[size.value], size.value);
+        assert.ok(grid.cols * size.width <= SHEET_PAPER.width - SHEET_MARGIN * 2, `${size.value}: по ширине`);
+        assert.ok(grid.rows * size.height <= SHEET_PAPER.height - SHEET_MARGIN * 2, `${size.value}: по высоте`);
+        assert.equal(grid.perPage, grid.cols * grid.rows);
+    });
+});
+
+test('наклейки идут от левого верхнего угла по строкам, лишние — на следующий лист', () => {
+    const grid = sheetGrid(labelSize('58x40'));
+    assert.deepEqual(sheetCell(0, grid), { x: 0, y: 0 });
+    assert.deepEqual(sheetCell(1, grid), { x: 58, y: 0 });
+    assert.deepEqual(sheetCell(2, grid), { x: 116, y: 0 });
+    assert.deepEqual(sheetCell(3, grid), { x: 0, y: 40 });
+    assert.deepEqual(sheetCell(17, grid), { x: 116, y: 200 });
+    const pages = sheetPages([...Array(20).keys()], grid);
+    assert.deepEqual(pages.map((page) => page.length), [18, 2]);
+    assert.deepEqual(sheetPages([], grid), []);
+});
+
+test('у наклейки на листе — чёрная рамка по краю, а до штрихов остаются поля и тихая зона', () => {
+    const layout = labelLayout({ code: '2000000039275', inventoryNumber: 'ОС-000777', name: 'Монитор 27", черный', size: labelSize('58x40') });
+    assert.ok(layout.ok);
+    const plain = labelSvg(layout);
+    const framed = labelSvg(layout, { frame: true });
+    assert.ok(!plain.includes('stroke='));
+    assert.match(framed, /<rect x="0.15" y="0.15" width="57.7" height="39.7" fill="none" stroke="#000" stroke-width="0.3"\/>/);
+    const firstBar = Math.min(...layout.bars.map((bar) => bar.x));
+    // EAN-13: слева 11 модулей тишины — рамка (FRAME_WIDTH) до них не дотягивается
+    assert.ok(firstBar - 11 * layout.module >= FRAME_WIDTH, `первый штрих ${firstBar} мм`);
+});
+
+test('страница печати листов: A4 с полями, каждая наклейка на своём месте, листы — разрывом страницы', () => {
+    const layouts = [...Array(19).keys()].map((index) => labelLayout({
+        code: `29000000${String(index).padStart(4, '0')}`.slice(0, 12) + '0', inventoryNumber: `ОС-${index}`, name: 'Клавиатура', size: labelSize('58x40'),
+    })).filter((layout) => layout.ok);
+    const html = labelSheetHtml(layouts.length ? layouts : [], { title: 'Наклейки — Иванова А.' });
+    assert.match(html, /@page\{size:210mm 297mm;margin:10mm\}/);
+    assert.match(html, /<title>Наклейки — Иванова А\.<\/title>/);
+    assert.equal((html.match(/<section class="sheet/g) || []).length, Math.ceil(layouts.length / 18));
+    assert.equal((html.match(/class="cell"/g) || []).length, layouts.length);
+    assert.match(html, /\.sheet\{position:relative;width:174mm;height:240mm;/);
+    assert.ok(html.includes('style="left:0mm;top:0mm"') && html.includes('style="left:116mm;top:200mm"'));
+    assert.equal((html.match(/stroke="#000"/g) || []).length, layouts.length);
 });

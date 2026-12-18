@@ -38,7 +38,7 @@ IT_DEPARTMENT_CODE = 'it'
 # «Руководитель аналитики» из ТЗ — глава этого отдела; рядовой аналитик ролью не становится.
 ANALYTICS_DEPARTMENT_CODE = 'analytik'
 
-TAB_ORDER = ('my', 'registry', 'requests', 'dismissal', 'history', 'settings')
+TAB_ORDER = ('my', 'registry', 'people', 'requests', 'dismissal', 'history', 'settings')
 
 # Пилот: пока флаг стоит, раздел открыт только кругу пилота (in_pilot_circle: суперадмины и
 # бухгалтерия) — и пункт меню (флаг профиля, queries.section_open_for), и каждая ручка;
@@ -132,6 +132,22 @@ def can_manage_members(ctx):
     return is_super(ctx)
 
 
+def can_view_people(ctx):
+    """«Сотрудники»: что числится за конкретным человеком — ОС, ТМЗ и акты на подпись. Кто видит всё:
+    бухгалтерия (весь отдел), HR, руководитель аналитики, суперадмин."""
+    return sees_all(ctx)
+
+
+def can_manage_tmz(ctx):
+    """Выдать ТМЗ сотруднику и поменять количество — бухгалтерия: она ведёт учёт."""
+    return is_keeper(ctx)
+
+
+def can_merge_intake(ctx):
+    """Собрать акты приёма одного МОЛ «На подписании» в один — бухгалтерия, как и сам приём."""
+    return is_keeper(ctx)
+
+
 def can_edit_settings(ctx):
     return is_keeper(ctx)
 
@@ -153,6 +169,8 @@ def tabs(ctx):
         result.append('my')
     if works_with_requests(ctx):
         result += ['registry', 'requests']
+    if can_view_people(ctx):
+        result.append('people')
     if can_run_dismissal(ctx):
         result.append('dismissal')
     # История есть у каждого: кто видит всё — общая, остальным — та, где они участвуют.
@@ -374,6 +392,9 @@ def capabilities(ctx):
         'can_run_dismissal': can_run_dismissal(ctx),
         'can_edit_settings': can_edit_settings(ctx),
         'can_manage_members': can_manage_members(ctx),
+        'can_view_people': can_view_people(ctx),
+        'can_manage_tmz': can_manage_tmz(ctx),
+        'can_merge_intake': can_merge_intake(ctx),
         'sees_all': sees_all(ctx),
         'sees_registry': sees_registry(ctx),
         'sees_cost': can_see_cost(ctx),

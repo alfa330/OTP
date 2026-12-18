@@ -870,7 +870,7 @@ def test_employee_does_not_call_hr(api, db):
     assert api.as_(HOLDER).post('/dismissals/call', {}).status_code in (404, 405)
     assert api.as_(HOLDER).delete('/dismissals/call').status_code in (404, 405)
     mine = api.as_(HOLDER).get('/assets', scope='mine').get_json()
-    assert 'call' not in mine and set(mine) == {'items', 'total', 'incoming'}
+    assert 'call' not in mine and set(mine) == {'items', 'total', 'incoming', 'tmz'}
     with db._get_cursor() as cursor:
         cursor.execute("SELECT to_regclass('fa_hr_calls')")
         assert cursor.fetchone()[0] is None
@@ -1201,3 +1201,146 @@ def test_pilot_keeps_the_section_for_super_admins_and_accounting(api, db, monkey
         assert queries.section_open_for(cursor, ACCOUNTANT) is True
         assert queries.section_open_for(cursor, HR) is False
         assert queries.section_open_for(cursor, HOLDER) is False
+
+
+# ─── Сотрудники, ТМЗ количеством, один акт приёма на МОЛ (18.12.2026) ─────────
+
+def tmz(api, user, holder, name, quantity, expect=201, **fields):
+    response = api.as_(user).post('/tmz', dict(fields, user_id=holder, name=name, quantity=quantity))
+    assert response.status_code == expect, response.get_json()
+    return response.get_json()
+
+
+def test_tmz_is_counted_per_employee(api):
+    tmz(api, ACCOUNTANT, HOLDER, 'Наушники', 2, note='A4Tech HS-50')
+    # та же строка без учёта регистра — прибавляется, примечание без нового остаётся прежним
+    items = tmz(api, CHIEF, HOLDER, 'наушники', 1)['items']
+    assert [(item['name'], item['quantity'], item['note']) for item in items] == [('Наушники', 3, 'A4Tech HS-50')]
+    tmz(api, ACCOUNTANT, HOLDER, 'Клавиатура', 1)
+    mine = api.as_(HOLDER).get('/assets', scope='mine').get_json()
+    assert [(item['name'], item['quantity']) for item in mine['tmz']] == [('Клавиатура', 1), ('Наушники', 3)]
+    # за HOLDER только ТМЗ — и раздел ему открыт («Мои ОС»); за HOLDER2 ничего — не открыт
+    assert api.as_(HOLDER).get('/context').get_json()['capabilities']['tabs'] == ['my', 'history']
+    assert api.as_(HOLDER2).get('/assets', scope='mine').status_code == 403
+
+    headset = items[0]['id']
+    changed = api.as_(ACCOUNTANT).patch('/tmz/%d' % headset, {'quantity': 1, 'reason': 'две вернул'})
+    assert changed.status_code == 200, changed.get_json()
+    assert [(item['name'], item['quantity']) for item in changed.get_json()['items']] == [('Клавиатура', 1), ('Наушники', 1)]
+    same = api.as_(ACCOUNTANT).patch('/tmz/%d' % headset, {'quantity': 1})
+    assert same.status_code == 409 and same.get_json()['code'] == 'FA_UNCHANGED'
+    removed = api.as_(ACCOUNTANT).patch('/tmz/%d' % headset, {'quantity': 0, 'reason': 'сдал'})
+    assert [item['name'] for item in removed.get_json()['items']] == ['Клавиатура']
+    assert api.as_(ACCOUNTANT).patch('/tmz/%d' % headset, {'quantity': 2}).status_code == 404
+
+    journal = api.as_(CHIEF).get('/history').get_json()['items']
+    tmz_events = [(event['kind'], event['payload']['from'], event['payload']['to']) for event in journal
+                  if event['kind'].startswith('tmz_')]
+    assert tmz_events == [('tmz_removed', 1, 0), ('tmz_changed', 3, 1), ('tmz_issued', 0, 1),
+                          ('tmz_issued', 2, 3), ('tmz_issued', 0, 2)]
+    assert {event['label'] for event in journal if event['kind'].startswith('tmz_')} == {
+        'Выданы ТМЗ', 'Изменено количество ТМЗ', 'ТМЗ сняты с сотрудника'}
+
+
+def test_tmz_is_kept_by_accounting_only(api):
+    for user in (HR, IT, SALES_HEAD, HOLDER, ANALYTICS_HEAD):
+        assert api.as_(user).post('/tmz', {'user_id': HOLDER, 'name': 'Мышь', 'quantity': 1}).status_code == 403
+    assert tmz(api, ACCOUNTANT, FIRED, 'Мышь', 1, expect=400)['code'] == 'FA_USER_INVALID'
+    for quantity in (0, -1, 'два', '1.5', rules.MAX_TMZ_QUANTITY + 1, True):
+        tmz(api, ACCOUNTANT, HOLDER, 'Мышь', quantity, expect=400)
+    tmz(api, ACCOUNTANT, HOLDER, '  ', 1, expect=400)
+    tmz(api, ACCOUNTANT, HOLDER, 'Мышь', rules.MAX_TMZ_QUANTITY)
+    assert 'Слишком много' in tmz(api, ACCOUNTANT, HOLDER, 'мышь', 1, expect=400)['fields']['quantity']
+    row = api.as_(HOLDER).get('/assets', scope='mine').get_json()['tmz'][0]
+    assert api.as_(HR).patch('/tmz/%d' % row['id'], {'quantity': 1}).status_code == 403
+
+
+def test_people_tab_shows_what_each_employee_holds(api):
+    first, second = intake(api, holder=HOLDER), intake(api, holder=HOLDER)
+    intake(api, holder=HOLDER2)
+    tmz(api, ACCOUNTANT, HOLDER2, 'Мышь', 2)
+    tmz(api, ACCOUNTANT, RECEIVER, 'Клавиатура', 1)
+    holders = {item['id']: item for item in api.as_(ACCOUNTANT).get('/holders').get_json()['items']}
+    assert set(holders) == {HOLDER, HOLDER2, RECEIVER}
+    assert (holders[HOLDER]['assets'], holders[HOLDER]['pending_acts'], holders[HOLDER]['tmz_units']) == (2, 2, 0)
+    assert (holders[HOLDER2]['assets'], holders[HOLDER2]['tmz_units'], holders[HOLDER2]['tmz_kinds']) == (1, 2, 1)
+    assert (holders[RECEIVER]['assets'], holders[RECEIVER]['tmz_units']) == (0, 1)
+    assert [item['id'] for item in api.as_(ACCOUNTANT).get('/holders', q='менеджерова').get_json()['items']] == [HOLDER2]
+    assert [item['id'] for item in api.as_(ACCOUNTANT).get('/holders', q='маркетинг').get_json()['items']] == [RECEIVER]
+
+    summary = api.as_(ACCOUNTANT).get('/people/%d/summary' % HOLDER).get_json()
+    assert summary['person']['name'] == 'Менеджеров Тимур'
+    assert sorted(asset['id'] for asset in summary['assets']) == sorted([first['asset']['id'], second['asset']['id']])
+    assert [(act['kind'], act['status']) for act in summary['acts']] == [('intake', 'signing')] * 2
+    assert (summary['pending_intake'], summary['can_merge'], summary['can_manage_tmz']) == (2, True, True)
+    one = api.as_(ACCOUNTANT).get('/people/%d/summary' % HOLDER2).get_json()
+    assert (one['pending_intake'], one['can_merge'], [item['name'] for item in one['tmz']]) == (1, False, ['Мышь'])
+
+    for user in (HR, ANALYTICS_HEAD, SUPER):
+        assert 'people' in api.as_(user).get('/context').get_json()['capabilities']['tabs']
+        seen = api.as_(user).get('/people/%d/summary' % HOLDER).get_json()
+        assert len(seen['assets']) == 2
+    hr = api.as_(HR).get('/people/%d/summary' % HOLDER).get_json()
+    assert (hr['can_merge'], hr['can_manage_tmz']) == (False, False)
+    for user in (IT, SALES_HEAD, HOLDER):
+        assert 'people' not in api.as_(user).get('/context').get_json()['capabilities']['tabs']
+        assert api.as_(user).get('/holders').status_code == 403
+        assert api.as_(user).get('/people/%d/summary' % HOLDER).status_code == 403
+    assert api.as_(ACCOUNTANT).get('/people/999999/summary').status_code == 404
+
+
+def test_pending_intake_acts_of_one_holder_become_one_act(api):
+    from docx import Document
+
+    results = [intake(api, holder=HOLDER) for _ in range(3)]
+    ids = [result['request_id'] for result in results]
+    other = intake(api, holder=HOLDER2)
+    signed = intake(api, holder=HOLDER)
+    scan(api, ACCOUNTANT, signed['request_id'])                       # уже со сканом — в общий акт не идёт
+
+    for user in (HR, IT, SALES_HEAD, HOLDER):
+        assert api.as_(user).post('/people/%d/merge-intake' % HOLDER).status_code == 403
+    response = api.as_(ACCOUNTANT).post('/people/%d/merge-intake' % HOLDER)
+    assert response.status_code == 200, response.get_json()
+    assert response.get_json()['acts'] == [{'request_id': ids[0], 'merged': ids[1:], 'count': 3}]
+
+    merged = card(api, ACCOUNTANT, ids[0])
+    assert [item['asset_id'] for item in merged['items']] == [result['asset']['id'] for result in results]
+    assert all(len(item['photos']) == 2 for item in merged['items'])
+    assert merged['request']['comment'] is None and merged['request']['status'] == 'signing'
+    assert merged['request']['act_date'] == queries.today_almaty().isoformat()
+    assert kinds(merged['events'])[-1] == 'intake_merged'
+    assert merged['events'][-1]['payload'] == {'requests': ids[1:], 'count': 3}
+    for request_id in ids[1:]:
+        assert api.as_(ACCOUNTANT).get('/requests/%d' % request_id).status_code == 404
+    for result in results:
+        asset = asset_card(api, ACCOUNTANT, result['asset']['id'])
+        assert (asset['asset']['intake_request_id'], asset['asset']['intake_open']) == (ids[0], True)
+        assert {'registered', 'intake_merged'} <= set(kinds(asset['events']))
+        assert len(asset['photos']) == 2
+
+    act = api.as_(ACCOUNTANT).get('/requests/%d/act' % ids[0])
+    assert act.status_code == 200
+    table = Document(BytesIO(act.data)).tables[0]
+    assert [row.cells[1].text for row in table.rows[1:]] == [result['asset']['name'] for result in results]
+
+    assert card(api, ACCOUNTANT, other['request_id'])['request']['status'] == 'signing'
+    assert card(api, ACCOUNTANT, signed['request_id'])['request']['status'] == 'original'
+    again = api.as_(ACCOUNTANT).post('/people/%d/merge-intake' % HOLDER)
+    assert again.status_code == 409 and again.get_json()['code'] == 'FA_NOTHING_TO_MERGE'
+    summary = api.as_(ACCOUNTANT).get('/people/%d/summary' % HOLDER).get_json()
+    assert ([act['id'] for act in summary['acts']], summary['can_merge']) == ([ids[0], signed['request_id']], False)
+
+    # дальше — обычный акт: один скан и один оригинал закрывают приём всех трёх ОС
+    scan(api, ACCOUNTANT, ids[0])
+    receive(api, ACCOUNTANT, ids[0])
+    assert card(api, ACCOUNTANT, ids[0])['request']['status'] == 'closed'
+    assert not any(asset_card(api, ACCOUNTANT, result['asset']['id'])['asset']['intake_open'] for result in results)
+
+
+def test_merged_act_holds_at_most_the_request_limit(api, db):
+    ids = [intake(api, holder=HOLDER)['request_id'] for _ in range(5)]
+    with db._get_cursor() as cursor:
+        done = queries.merge_intake(cursor, HOLDER, {'id': ACCOUNTANT, 'name': 'Бухгалтерова Асель'}, limit=2)
+    assert done == [(ids[0], [ids[1]], 2), (ids[2], [ids[3]], 2)]
+    assert [len(card(api, ACCOUNTANT, request_id)['items']) for request_id in (ids[0], ids[2], ids[4])] == [2, 2, 1]

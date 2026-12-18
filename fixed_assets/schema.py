@@ -9,6 +9,7 @@
     fa_files           фото ОС и сканы актов (в бакете)
     fa_events          история: кто, когда, что сделал, какие файлы приложил
     fa_settings        настройки раздела (реквизиты организации и комиссия для актов)
+    fa_tmz             ТМЗ за сотрудником: наименование и количество, без карточки ОС
     fa_barcode_seq     номера штрихкодов, которые выдаёт портал (rules.generated_barcode)
 
 Решения, которые видны в DDL:
@@ -207,6 +208,19 @@ _TABLES = (
     )
     """,
     """
+    CREATE TABLE IF NOT EXISTS fa_tmz (
+        id               SERIAL PRIMARY KEY,
+        user_id          INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        name             VARCHAR(120) NOT NULL,
+        quantity         INTEGER NOT NULL CHECK (quantity > 0),
+        note             VARCHAR(500),
+        created_by       INTEGER REFERENCES users(id) ON DELETE SET NULL,
+        created_by_name  VARCHAR(255),
+        created_at       TIMESTAMP NOT NULL DEFAULT {now},
+        updated_at       TIMESTAMP NOT NULL DEFAULT {now}
+    )
+    """,
+    """
     CREATE TABLE IF NOT EXISTS fa_settings (
         key              VARCHAR(40) PRIMARY KEY,
         value            JSONB NOT NULL DEFAULT '{{}}'::jsonb,
@@ -246,6 +260,8 @@ _INDEXES = (
     "CREATE INDEX IF NOT EXISTS fa_events_request_idx ON fa_events (request_id, id DESC)",
     "CREATE INDEX IF NOT EXISTS fa_events_time_idx ON fa_events (created_at DESC, id DESC)",
     "CREATE INDEX IF NOT EXISTS fa_events_actor_idx ON fa_events (actor_user_id, id DESC)",
+    # Одно наименование ТМЗ у сотрудника — одной строкой: повторная выдача прибавляет к количеству.
+    "CREATE UNIQUE INDEX IF NOT EXISTS fa_tmz_holder_name_uq ON fa_tmz (user_id, lower(name))",
 )
 
 # История только пополняется (ТЗ: «Записи нельзя редактировать или удалять»). Триггер —

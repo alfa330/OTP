@@ -274,3 +274,14 @@ test('реквизиты актов: форма из сохранённого и
     assert.equal(body.commission_order_date, null);
     assert.deepEqual(body.members, [{ title: 'Главный бухгалтер', name: 'Главбухова Г.' }]);   // пустая строка не уходит
 });
+
+
+test('новые записи истории: сбор актов и ТМЗ — коротко, словами', () => {
+    assert.deepEqual(meta.eventLines({ kind: 'intake_merged', payload: { requests: [53, 54], count: 3 } }),
+        [`В одном акте: ${meta.countText(3, meta.ASSET_FORMS)} · влиты акты № 53, 54`]);
+    assert.deepEqual(meta.eventLines({ kind: 'tmz_issued', payload: { name: 'Наушники', added: 2, from: 1, to: 3, user_name: 'Иванова Айгерим' } }),
+        ['Наушники · +2 шт. (было 1, стало 3) · Иванова А.']);
+    assert.deepEqual(meta.eventLines({ kind: 'tmz_removed', payload: { name: 'Мышь', from: 1, to: 0, user_name: 'Петрова Сауле', reason: 'сдала' } }),
+        ['Мышь · 1 → 0 шт. · Петрова С.', 'сдала']);
+    assert.equal(meta.TABS.people.title, 'Сотрудники');
+});

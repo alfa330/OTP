@@ -48,6 +48,7 @@ export const STATUS_TONE = {
 export const TABS = {
     my: { title: 'Мои ОС' },
     registry: { title: 'Реестр' },
+    people: { title: 'Сотрудники' },
     requests: { title: 'Запросы' },
     dismissal: { title: 'Увольнение' },
     history: { title: 'История' },
@@ -130,6 +131,10 @@ export const EVENT_OPTIONS = [
     { value: 'rejected', label: 'Запрос отклонён' },
     { value: 'corrected', label: 'Карточка исправлена' },
     { value: 'barcode_set', label: 'Штрихкод наклейки' },
+    { value: 'intake_merged', label: 'Акты приёма объединены' },
+    { value: 'tmz_issued', label: 'Выданы ТМЗ' },
+    { value: 'tmz_changed', label: 'Изменено количество ТМЗ' },
+    { value: 'tmz_removed', label: 'ТМЗ сняты с сотрудника' },
 ];
 
 /* Отбор истории по времени — готовыми отрезками: точные даты нужны редко, а два поля дат
@@ -352,6 +357,15 @@ export const eventLines = (event) => {
         else if (payload.to || payload.from) lines.push(payload.to || payload.from);
     } else if (event.kind === 'need_accepted') {
         lines.push(`${payload.name || 'ОС'} · ${payload.inventory_number || '—'}`);
+    } else if (event.kind === 'intake_merged') {
+        const merged = payload.requests || [];
+        lines.push(`В одном акте: ${countText(Number(payload.count) || 0, ASSET_FORMS)}`
+            + `${merged.length ? ` · влиты акты № ${merged.join(', ')}` : ''}`);
+    } else if (event.kind === 'tmz_issued' || event.kind === 'tmz_changed' || event.kind === 'tmz_removed') {
+        const amount = event.kind === 'tmz_issued'
+            ? `+${payload.added ?? (Number(payload.to) - Number(payload.from))} шт. (было ${payload.from ?? 0}, стало ${payload.to})`
+            : `${payload.from} → ${payload.to} шт.`;
+        lines.push([payload.name, amount, shortName(payload.user_name)].filter(Boolean).join(' · '));
     }
     const note = payload.reason || payload.comment;
     if (note) lines.push(note);
