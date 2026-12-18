@@ -973,6 +973,7 @@ class OpCallsTest(NoHeadsMixin, unittest.TestCase):
                 mock.patch.object(queries, 'load_chat_days', return_value=[]), \
                 mock.patch.object(queries, 'load_touch_table', return_value=touches), \
                 mock.patch.object(queries, 'load_hours_by_operator', return_value={5: 24.0}), \
+                mock.patch.object(service, '_verifier_chats', return_value=(date(2026, 9, 1), {})) as verifier_chats, \
                 mock.patch.object(service, '_op_population', return_value=population) as op_population, \
                 mock.patch.object(queries, 'load_population') as szov_population:
             review = service.build_review(FakeCursorDb(), person_id=5, year=2026, today=date(2026, 12, 14),
@@ -980,6 +981,9 @@ class OpCallsTest(NoHeadsMixin, unittest.TestCase):
         service.reset_cache()
         szov_population.assert_not_called()
         op_population.assert_called_once()
+        verifier_chats.assert_called_once()
+        self.assertEqual(review['chats'], {'total': 0, 'since': None, 'per_shift': None, 'top_percent': None,
+                                           'busiest_day': None})  # чатов нет — и подписи «с 1 сентября» нет
         self.assertEqual(review['calls']['total'], 60)
         self.assertEqual(review['calls']['since'], '2026-10-01')
         self.assertEqual(review['talk']['minutes'], 100)
@@ -1103,7 +1107,8 @@ class HeadReviewTest(unittest.TestCase):
             chat_stats={'rating': 4.8, 'rating_count': 30, 'response': 31.4},
         )
         self.assertEqual(review['department_label'], 'СЗоВ')
-        self.assertEqual(review['chats'], {'total': 160, 'rating': {'avg': 4.8, 'count': 30, 'scale': 5}, 'response_seconds': 31})
+        self.assertEqual(review['chats'], {'total': 160, 'since': None, 'rating': {'avg': 4.8, 'count': 30, 'scale': 5},
+                                           'response_seconds': 31})
         self.assertEqual(review['best_month']['month'], '2026-03')
         self.assertEqual(review['chat_star']['name'], 'Чатова Жанель')
         self.assertIsNone(review['talk']['since'])
@@ -1118,3 +1123,178 @@ class HeadReviewTest(unittest.TestCase):
         both = audience.build_audience(users[:1], [], {7: ['szov', 'op']})
         self.assertEqual(both[0]['department_label'], 'СЗоВ и ОП')
         self.assertEqual(audience.summarize(people, set())['heads'], 2)
+
+
+class VerifierChatsTest(NoHeadsMixin, unittest.TestCase):
+    """Чаты верификаторов ОП (владелец 18.12.2026: у верификатора в итогах «не все данные … проверь по сообщениям»):
+    до 18.12 итоги верификатора были только из смен и оценок, а его чаты — «Воронка ОП» (Wazzup, с 01.09.2026) и «Учёт
+    часов» (Syntony, с 17.11.2026) — не читались нигде."""
+
+    PERSON = {'id': 241, 'name': 'Верификаторова Адия', 'department': 'Отдел продаж', 'hire_date': date(2026, 2, 11)}
+
+    def setUp(self):
+        super().setUp()
+        service.reset_cache()
+        self.addCleanup(service.reset_cache)
+
+    def compose(self, **overrides):
+        chat_days = {date(2026, 9, 19): 40, date(2026, 10, 14): 120, date(2026, 10, 15): 90, date(2026, 11, 18): 25,
+                     date(2025, 12, 30): 999}  # прошлый год не в счёт
+        days = [(date(2026, 10, 14), 0, 8.0), (date(2026, 10, 16), 0, 6.0), (date(2026, 12, 3), 0, 0.9)]
+        pop = population(chats={i: 1000 * i for i in range(1, 16)})
+        kwargs = dict(person=self.PERSON, year=2026, start=date(2026, 1, 1), end=date(2026, 12, 18), months=[],
+                      days=days, quality={'count': 50, 'avg': 95.9}, population=pop, calls_since=date(2026, 3, 1),
+                      chat_days=chat_days, chats_since=date(2026, 9, 1))
+        kwargs.update(overrides)
+        return rules.compose(**kwargs)
+
+    def test_chats_block_and_shifts_with_chat_days(self):
+        review = self.compose()
+        self.assertTrue(review['has_data'])
+        self.assertEqual(review['chats']['total'], 275)
+        self.assertEqual(review['chats']['since'], '2026-09-01')
+        self.assertEqual(review['chats']['busiest_day'], {'date': '2026-10-14', 'chats': 120})
+        # Смены — дни с часами и дни с чатами вместе: 19.09, 14.10, 15.10, 16.10, 18.11, 03.12.
+        self.assertEqual(review['shifts']['days'], 6)
+        self.assertEqual(review['chats']['per_shift'], 46)  # 275 / 6
+        self.assertEqual(review['shifts']['longest_streak'], 3)
+        # Раньше первых суток чатов смен нет — «с 1 сентября», а не «за год».
+        self.assertEqual(review['shifts']['since'], '2026-09-01')
+        # 275 чатов против 1 000–15 000 у пятнадцати верификаторов — не в лучшей половине.
+        self.assertIsNone(review['chats']['top_percent'])
+        self.assertEqual(review['calls']['total'], 0)
+
+    def test_place_among_verifiers_and_archetype(self):
+        review = self.compose(chat_days={date(2026, 10, day): 1000 for day in range(1, 21)})  # 20 000 — больше всех
+        self.assertEqual(review['chats']['top_percent'], 7)  # ⌈100 / 15⌉
+        self.assertEqual(review['archetype'], {'code': 'chat_master', 'top_percent': 7})
+        self.assertIn('chat_master', rules.ARCHETYPE_ORDER)
+
+    def test_shifts_before_chats_keep_year(self):
+        review = self.compose(days=[(date(2026, 3, 2), 0, 8.0)])
+        self.assertIsNone(review['shifts']['since'])  # смена в марте — значит, смены портал знает за год
+        self.assertEqual(review['chats']['since'], '2026-09-01')
+
+    def test_without_chats_nothing_changes(self):
+        review = self.compose(chat_days={}, chats_since=None)
+        self.assertEqual(review['chats'], {'total': 0, 'since': None, 'per_shift': None, 'top_percent': None,
+                                           'busiest_day': None})
+        self.assertEqual(review['shifts']['days'], 3)
+        self.assertIsNone(review['shifts']['since'])
+        only_chats = self.compose(days=[], quality=None)
+        self.assertTrue(only_chats['has_data'])
+        self.assertEqual(only_chats['shifts']['days'], 4)
+
+    def test_data_since(self):
+        start = date(2026, 1, 1)
+        self.assertEqual(service.data_since(date(2026, 9, 1), start, date(2026, 2, 11)), date(2026, 9, 1))
+        self.assertIsNone(service.data_since(date(2026, 9, 1), start, date(2026, 10, 2)))  # нанята позже — её чаты все
+        self.assertIsNone(service.data_since(date(2025, 9, 1), start, None))  # 2027-й: данные с начала года
+        self.assertIsNone(service.data_since(None, start, None))
+
+    def test_syntony_boundary_follows_verifier_wallboard(self):
+        from syntony_chats import verifiers
+        with mock.patch.object(verifiers, 'source_enabled', return_value=True), \
+                mock.patch.object(verifiers, 'first_day', return_value=date(2026, 11, 17)):
+            self.assertEqual(service.verifier_syntony_from(), date(2026, 11, 17))
+        with mock.patch.object(verifiers, 'source_enabled', return_value=False):
+            self.assertIsNone(service.verifier_syntony_from())  # откат на Wazzup — все сутки из «Воронки ОП»
+
+    def test_verifier_chats_cached_per_window(self):
+        clock = mock.Mock(return_value=10.0)
+        with mock.patch.object(service, 'verifier_syntony_from', return_value=date(2026, 11, 17)), \
+                mock.patch.object(queries, 'load_verifier_chats_start', return_value=date(2026, 9, 1)) as first, \
+                mock.patch.object(queries, 'load_verifier_chats', return_value={241: {date(2026, 9, 19): 40}}) as load:
+            one = service._verifier_chats(object(), date(2026, 1, 1), date(2026, 12, 18), clock)
+            two = service._verifier_chats(object(), date(2026, 1, 1), date(2026, 12, 18), clock)
+        self.assertEqual(one, (date(2026, 9, 1), {241: {date(2026, 9, 19): 40}}))
+        self.assertEqual(one, two)
+        self.assertEqual((first.call_count, load.call_count), (1, 1))
+        self.assertEqual(load.call_args[0][1:], (date(2026, 1, 1), date(2026, 12, 18), date(2026, 11, 17)))
+
+    def test_op_population_counts_verifiers(self):
+        users = [{'id': 241, 'name': 'Верификаторова Адия', 'role': 'operator', 'department_code': 'op'},
+                 {'id': 5, 'name': 'Асетов Асет', 'role': 'operator', 'department_code': 'op'},
+                 {'id': 9, 'name': 'Молчанов Тихон', 'role': 'operator', 'department_code': 'op'}]
+        memberships = [{'user_id': uid, 'kind': 'operator', 'group_id': 13, 'group_name': 'Верификаторы',
+                        'model': 'op_verificator', 'department_code': 'op'} for uid in (241, 9)]
+        memberships.append({'user_id': 5, 'kind': 'operator', 'group_id': 36, 'group_name': 'Основа', 'model': 'op_osnova',
+                            'department_code': 'op'})
+        touches = {'асетов асет': {date(2026, 10, 1): (5, 600)}}
+        chats = {241: {date(2026, 9, 19): 40, date(2026, 10, 1): 60}, 777: {date(2026, 9, 2): 10}}  # 777 уволен
+        with mock.patch.object(queries, 'load_audience_inputs', return_value=(users, memberships, {})), \
+                mock.patch.object(queries, 'load_hours_by_operator', return_value={5: 8.0}), \
+                mock.patch.object(queries, 'load_work_days', return_value={241: {date(2026, 10, 1), date(2026, 10, 2)}}) as work:
+            pop = service._op_population(object(), date(2026, 12, 18), date(2026, 1, 1), date(2026, 12, 18),
+                                         date(2026, 3, 1), touches, chats)
+        self.assertEqual(pop['chats'], {241: 100, 777: 10})  # «топ по чатам» — среди всех верификаторов года
+        self.assertEqual(pop['days'], {5: 1, 241: 3})          # 19.09 (чаты), 01.10 (часы и чаты), 02.10 (часы)
+        self.assertEqual(work.call_args[0][1], [5, 241])       # без звонков и чатов человек в смены коллег не идёт
+        self.assertEqual(set(pop['talk']), {5})
+
+    def test_build_review_verifier_gets_chats_since_first_day(self):
+        person = dict(self.PERSON, role='operator')
+        chats = {241: {date(2026, 10, 14): 120, date(2026, 11, 18): 25}}
+        population = {'talk': {}, 'calls': {}, 'hours': {}, 'days': {241: 2}, 'chats': {241: 145}}
+        with mock.patch.object(queries, 'load_person', return_value=person), \
+                mock.patch.object(queries, 'load_months', return_value=[]), \
+                mock.patch.object(queries, 'load_days', return_value=[(date(2026, 10, 14), 0, 8.0)]), \
+                mock.patch.object(queries, 'load_operator_model', return_value='op_verificator'), \
+                mock.patch.object(queries, 'load_chat_days', return_value=[]), \
+                mock.patch.object(queries, 'load_touch_table', return_value=(date(2026, 3, 1), {})), \
+                mock.patch.object(queries, 'load_hours_by_operator', return_value={}), \
+                mock.patch.object(service, '_verifier_chats', return_value=(date(2026, 9, 1), chats)), \
+                mock.patch.object(service, '_op_population', return_value=population) as op_population:
+            review = service.build_review(FakeCursorDb(), person_id=241, year=2026, today=date(2026, 12, 18),
+                                          department='op')
+            self.assertIs(op_population.call_args[0][6], chats)  # коллеги — с теми же чатами
+        self.assertEqual(review['kind'], 'operator')
+        self.assertEqual(review['chats']['total'], 145)
+        self.assertEqual(review['chats']['since'], '2026-09-01')
+        self.assertEqual(review['shifts']['days'], 2)
+        # Нанятому после 1 сентября подпись не нужна: его чаты все.
+        service.reset_cache()
+        late = dict(person, hire_date=date(2026, 9, 10))
+        with mock.patch.object(queries, 'load_person', return_value=late), \
+                mock.patch.object(queries, 'load_months', return_value=[]), \
+                mock.patch.object(queries, 'load_days', return_value=[]), \
+                mock.patch.object(queries, 'load_operator_model', return_value='op_verificator'), \
+                mock.patch.object(queries, 'load_chat_days', return_value=[]), \
+                mock.patch.object(queries, 'load_touch_table', return_value=(date(2026, 3, 1), {})), \
+                mock.patch.object(queries, 'load_hours_by_operator', return_value={}), \
+                mock.patch.object(service, '_verifier_chats', return_value=(date(2026, 9, 1), chats)), \
+                mock.patch.object(service, '_op_population', return_value=population):
+            review = service.build_review(FakeCursorDb(), person_id=241, year=2026, today=date(2026, 12, 18),
+                                          department='op')
+        self.assertIsNone(review['chats']['since'])
+        self.assertIsNone(review['shifts']['since'])
+
+    def test_szov_operator_does_not_read_verifier_chats(self):
+        person = {'id': 7, 'name': 'Голосова Айгерим', 'role': 'operator', 'hire_date': None, 'department': 'СЗоВ'}
+        with mock.patch.object(queries, 'load_person', return_value=person), \
+                mock.patch.object(queries, 'load_months', return_value=[('2026-05', 10.0, 500, 100.0)]), \
+                mock.patch.object(queries, 'load_days', return_value=[(date(2026, 5, 4), 50, 8.0)]), \
+                mock.patch.object(queries, 'load_operator_model', return_value='operator'), \
+                mock.patch.object(queries, 'load_chat_days', return_value=[]), \
+                mock.patch.object(service, '_verifier_chats') as verifier_chats, \
+                mock.patch.object(queries, 'load_population', return_value={'talk': {}, 'calls': {}, 'hours': {}, 'days': {}}):
+            review = service.build_review(FakeCursorDb(), person_id=7, year=2026, today=date(2026, 12, 18),
+                                          department='szov')
+        verifier_chats.assert_not_called()
+        self.assertEqual(review['chats']['total'], 0)
+
+    def test_head_of_op_gets_department_chats(self):
+        rows = [(date(2026, 10, 1), 2.0, 50, 0, 16.0, 2)]
+        people = [(241, 'Верификаторова Адия', date(2026, 2, 11), True, 0, 0, 0),
+                  (5, 'Асетов Асет', None, True, 120, 50, 0)]
+        chats = {241: {date(2026, 10, 1): 60, date(2026, 9, 19): 40}, 888: {date(2026, 9, 19): 7}}  # 888 — не в отделе
+        out_rows, out_people = service._with_verifier_chats(rows, people, chats)
+        self.assertEqual(out_rows, [(date(2026, 10, 1), 2.0, 50, 60, 16.0, 2), (date(2026, 9, 19), 0.0, 0, 40, 0.0, 0)])
+        self.assertEqual([item[6] for item in out_people], [100, 0])
+        review = rules.compose_head(
+            person={'id': 70, 'name': 'Отделова Зарина', 'department': 'ОП', 'hire_date': None}, year=2026,
+            start=date(2026, 1, 1), end=date(2026, 12, 18), departments=[{'code': 'op', 'name': 'Отдел продаж'}],
+            days=sorted(out_rows), operators=out_people, supervisors=[], quality=None, chat_stats={}, feedbacks={},
+            calls_since=date(2026, 3, 1), chats_since=date(2026, 9, 1))
+        self.assertEqual(review['chats'], {'total': 100, 'since': '2026-09-01', 'rating': None, 'response_seconds': None})
+        self.assertEqual(review['chat_star']['name'], 'Верификаторова Адия')

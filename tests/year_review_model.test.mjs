@@ -402,3 +402,99 @@ test('руководитель ОП: звонки из «Касаний» с 1 �
     assert.equal(byId['dept-chats'], undefined);
     assert.equal(byId.archetype.reason, 'В этом году к вам пришли 38 новичков — ОП растёт вместе с вами.');
 });
+
+/* Верификатор ОП (владелец 18.12.2026: у верификатора в итогах «не все данные … проверь по сообщениям»): его чаты —
+ * из «Воронки ОП» и «Учёта часов», в портале с 1 сентября. */
+function verifierReview(overrides = {}) {
+    return review({
+        person: { id: 241, name: 'Верификаторова Адия', first_name: 'Адия', department: 'Отдел продаж', hire_date: '2026-02-11' },
+        talk: { minutes: 0, continuous_days: 0, top_percent: null, avg_call_seconds: null, since: '2026-03-01' },
+        calls: { total: 0, per_shift: null, per_hour: null, top_percent: null, since: '2026-03-01', busiest_day: null },
+        chats: { total: 2522, since: '2026-09-01', per_shift: 49, top_percent: null, busiest_day: { date: '2026-10-14', chats: 120 } },
+        shifts: { days: 52, hours: 282, longest_streak: 9, favorite_weekday: 0, top_percent: 25, since: '2026-09-01' },
+        months: Array.from({ length: 12 }, (_, index) => ({ month: `2026-${String(index + 1).padStart(2, '0')}`, calls: 0, talk_minutes: 0 })),
+        best_month: null,
+        quality: { count: 50, avg: 95.9, top_percent: 21 },
+        archetype: { code: 'quality', top_percent: 21 },
+        ...overrides,
+    });
+}
+
+test('верификатор: чаты с 1 сентября, смены «с 1 сентября», оценки чатов — без звонков и разговоров', () => {
+    const slides = buildSlides(verifierReview());
+    assert.deepEqual(slides.map((slide) => slide.id), [
+        'hello', 'badge', 'chat-title', 'chat-total', 'chat-peak', 'shifts', 'quality', 'main-title', 'archetype', 'summary',
+    ]);
+    slides.forEach((slide) => assert.ok(THEMES[slide.theme], slide.id));
+    const byId = Object.fromEntries(slides.map((slide) => [slide.id, slide]));
+    assert.equal(byId.hello.model, 'spheres');  // гарнитура — у тех, кто звонит
+    assert.equal(byId['chat-total'].lead, `С 1${NBSP}сентября вы ответили в`);
+    assert.equal(byId['chat-total'].value, 2522);
+    assert.equal(byId['chat-total'].unit, 'чатах');
+    assert.deepEqual(byId['chat-total'].chips, ['≈49 за смену']);
+    assert.equal(byId['chat-peak'].note, `120 чатов за одну смену — ваш рекорд с 1${NBSP}сентября`);
+    assert.equal(byId['chat-peak'].weekday, 'среда');
+    assert.equal(byId.shifts.lead, `С 1${NBSP}сентября вы выходили на линию`);
+    assert.equal(byId.quality.lead, 'Ваши чаты оценили');
+    assert.equal(byId.archetype.reason, 'Средняя оценка ваших чатов — 95,9%. Это топ-21% операторов.');
+    assert.deepEqual(byId.summary.tiles.map((tile) => tile.text), ['чата', 'смены']);
+    assert.equal(byId.summary.tiles[0].value, `2${NBSP}522`);
+    assert.ok(!/звон|разговарива/.test(JSON.stringify(slides.filter((slide) => slide.id !== 'quality'))), 'звонков у верификатора нет');
+    // Место среди верификаторов — в подписи под числом.
+    const top = buildSlides(verifierReview({ chats: { ...verifierReview().chats, top_percent: 7 } })).find((slide) => slide.id === 'chat-total');
+    assert.equal(top.note, 'Вы в топ-7% верификаторов по числу чатов');
+});
+
+test('верификатор: образы — про чаты и смены «с 1 сентября»', () => {
+    assert.equal(archetypeReason(verifierReview({ archetype: { code: 'chat_master', top_percent: 7 } })),
+        `С 1${NBSP}сентября вы ответили в 2${NBSP}522 чатах — по числу чатов это топ-7%.`);
+    assert.equal(archetypeReason(verifierReview({ archetype: { code: 'marathon', top_percent: 25 } })),
+        `С 1${NBSP}сентября — 52 смены: топ-25% по выходам на линию.`);
+    assert.equal(archetypeReason(verifierReview({ archetype: { code: 'rookie', top_percent: null } })),
+        `Первый год в iGroup — и уже 2${NBSP}522 чата на вашем счету.`);
+    assert.equal(archetypeReason(verifierReview({ archetype: { code: 'steady', top_percent: null } })),
+        '52 смены на линии — на вас можно положиться.');
+    // Чат-менеджер и СВ-новички — тоже не «0 минут на связи».
+    assert.equal(archetypeReason(chatReview({ archetype: { code: 'rookie', top_percent: null } })),
+        `Первый год в iGroup — и уже 9${NBSP}449 чатов на вашем счету.`);
+    assert.equal(archetypeReason(svReview({ archetype: { code: 'rookie', top_percent: null } })),
+        'Первый год в iGroup — и уже команда из 14 человек.');
+    // Без подписи «с …» — прежние тексты «за год».
+    assert.equal(archetypeReason(chatReview({ archetype: { code: 'chat_master', top_percent: 9 } })),
+        `9${NBSP}449 чатов за год — по числу чатов вы в топ-9%.`);
+    assert.equal(archetypeReason(review({ archetype: { code: 'marathon', top_percent: 50 } })),
+        '172 смены за год — топ-50% по выходам на линию.');
+    assert.equal(archetypeReason(review({ archetype: { code: 'quality', top_percent: 8 } })),
+        'Средняя оценка ваших разговоров — 95%. Это топ-8% операторов.');
+});
+
+test('верификатор со звонками: и звонки, и чаты; гарнитура и «разговоры» остаются', () => {
+    const slides = buildSlides(verifierReview({
+        talk: { minutes: 663, continuous_days: 0.5, top_percent: null, avg_call_seconds: 92, since: '2026-03-01' },
+        calls: { total: 431, per_shift: 4, per_hour: null, top_percent: null, since: '2026-03-01', busiest_day: { date: '2026-11-03', calls: 40 } },
+        archetype: { code: 'chat_master', top_percent: 7 },
+    }));
+    const ids = slides.map((slide) => slide.id);
+    assert.deepEqual(ids.slice(2, 11), ['talk-title', 'talk-minutes', 'talk-days', 'calls-title', 'calls-total', 'calls-peak',
+        'chat-title', 'chat-total', 'chat-peak']);
+    assert.equal(new Set(ids).size, ids.length, 'id экранов не повторяются');
+    const byId = Object.fromEntries(slides.map((slide) => [slide.id, slide]));
+    assert.equal(byId.hello.model, 'headset');
+    assert.equal(byId.quality.lead, 'Ваши разговоры оценили');
+    assert.deepEqual(byId.summary.tiles.map((tile) => tile.text), ['минуты на связи', 'звонок', 'чата', 'смены']);
+});
+
+test('руководитель ОП: чаты верификаторов — «с 1 сентября»', () => {
+    const slides = buildSlides(headReview({
+        department_label: 'ОП', best_month: null,
+        talk: { minutes: 13595, continuous_days: 9.4, since: '2026-03-01' }, calls: { total: 3616, since: '2026-03-01' },
+        chats: { total: 57210, since: '2026-09-01', rating: null, response_seconds: null },
+    }));
+    const byId = Object.fromEntries(slides.map((slide) => [slide.id, slide]));
+    assert.equal(byId['dept-chats'].lead, `С 1${NBSP}сентября отдел ответил в`);
+    assert.equal(byId['dept-chats'].unit, 'чатах');
+    assert.equal(byId['dept-speed'], undefined);
+    assert.equal(byId['dept-rating'], undefined);
+    // СЗоВ — чаты за год, как раньше.
+    assert.equal(Object.fromEntries(buildSlides(headReview()).map((slide) => [slide.id, slide]))['dept-chats'].lead, 'Отдел ответил в');
+});

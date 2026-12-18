@@ -6,7 +6,8 @@
 POPULATION_TTL_SECONDS на процесс и вид, а не на каждого открывшего истории.
 
 Кому показываются (владелец 14.12.2026) — audience.py; показ сезона включает админ, он же скрывает людям
-(availability, load_audience). У ОП звонки — из «Касаний» (queries.load_touch_table), а не из «Учёта часов».
+(availability, load_audience). У ОП звонки — из «Касаний» (queries.load_touch_table), а не из «Учёта часов»; чаты
+верификаторов ОП — из «Воронки ОП» и «Учёта часов» (queries.load_verifier_chats, владелец 18.12.2026).
 """
 import logging
 import threading
@@ -244,6 +245,39 @@ def _touches(cursor, start, end, clock):
     return hit
 
 
+def verifier_syntony_from():
+    """С какого дня чаты верификаторов ОП — Syntony («Учёт часов»), а не Wazzup («Воронка ОП»): та же граница, что у
+    табло ОП «Чат» и у записи чатов в «Учёт часов» (op_verifier_chats_job). None — Syntony у верификаторов не включён
+    (откат на Wazzup): все сутки — Wazzup."""
+    try:
+        from syntony_chats import verifiers
+        return verifiers.first_day() if verifiers.source_enabled() else None
+    except Exception:  # noqa: BLE001
+        log.exception('year_review: не удалось узнать день перехода верификаторов в Syntony')
+        return None
+
+
+def _verifier_chats(cursor, start, end, clock):
+    """(первые сутки, с которых чаты есть в портале, {id: {дата: чатов}}) — чаты верификаторов ОП за период
+    (queries.load_verifier_chats), раз в POPULATION_TTL_SECONDS: один разрез на всех, как «Касания»."""
+    syntony_from = verifier_syntony_from()
+    key = ('verifier_chats', start.isoformat(), end.isoformat(), syntony_from.isoformat() if syntony_from else None)
+    hit = _cached(key, clock)
+    if hit is None:
+        hit = (queries.load_verifier_chats_start(cursor, syntony_from),
+               queries.load_verifier_chats(cursor, start, end, syntony_from))
+        _remember(key, hit, clock)
+    return hit
+
+
+def data_since(first_day, start, hire_date):
+    """«С какого дня» показатель, который портал знает не за весь год: первые сутки данных, если они позже начала
+    периода, а человека наняли раньше них (нанятому позже подпись не нужна — его данные все); иначе None."""
+    if first_day and first_day > start and not (hire_date and hire_date >= first_day):
+        return first_day
+    return None
+
+
 def _touch_months(per_day):
     """{«ГГГГ-ММ»: (часы разговора, звонки)} из дней «Касаний»."""
     months = {}
@@ -271,9 +305,11 @@ def _op_days(days, per_day):
     return [(day, per_day.get(day, (0, 0))[0], hours.get(day, 0.0)) for day in sorted(set(hours) | set(per_day))]
 
 
-def _op_population(cursor, today, start, end, touch_first, touches):
+def _op_population(cursor, today, start, end, touch_first, touches, verifier_chats=None):
     """Коллеги оператора ОП — операторы ОП по правилу аудитории: звонки и разговор — из «Касаний», темп — по часам
-    того же периода, смены — дни с часами или звонками за год."""
+    того же периода, смены — дни с часами, звонками или чатами за год. Чаты — все верификаторы года
+    (queries.load_verifier_chats): «топ по чатам» — среди тех, кто отвечал в чатах ОП, а не среди звонящих."""
+    verifier_chats = verifier_chats or {}
     users, memberships, heads = queries.load_audience_inputs(cursor, today, audience.AUDIENCE_DEPARTMENTS)
     people = [person for person in audience.build_audience(users, memberships, heads)
               if person['role'] == 'operator' and person['department'] == 'op']
@@ -284,14 +320,18 @@ def _op_population(cursor, today, start, end, touch_first, touches):
         if total:
             calls[person['id']] = total
             talk[person['id']] = int(round(sum(item[1] for item in per_day.values()) / 60))
+    active = {person['id'] for person in people if person['id'] in talk or verifier_chats.get(person['id'])}
     hours = queries.load_hours_by_operator(cursor, list(talk), touch_first or start, end)
-    work_days = queries.load_work_days(cursor, list(talk), start, end)
+    work_days = queries.load_work_days(cursor, sorted(active), start, end)
     days = {}
     for person in people:
-        if person['id'] in talk:
+        if person['id'] in active:
             touched = set(touches.get(queries.normalize_name(person['name']), {}))
-            days[person['id']] = len(touched | work_days.get(person['id'], set()))
-    return {'talk': talk, 'calls': calls, 'hours': {op: hours.get(op, 0.0) for op in talk}, 'days': days}
+            chatted = set(verifier_chats.get(person['id'], {}))
+            days[person['id']] = len(touched | work_days.get(person['id'], set()) | chatted)
+    chats = {operator_id: sum(per_day.values()) for operator_id, per_day in verifier_chats.items() if per_day}
+    return {'talk': talk, 'calls': calls, 'hours': {op: hours.get(op, 0.0) for op in talk}, 'days': days,
+            'chats': chats}
 
 
 def _op_team(members, intervals, touches):
@@ -345,6 +385,10 @@ def build_review(db, *, person_id, year, today, quality_loader=None, clock=time.
         op_calls = op_mode and kind in ('operator', 'sv')
         if op_calls:
             touch_first, touches = _touches(cursor, start, end, clock)
+        # Чаты верификатора (владелец 18.12.2026): у оператора ОП или у того, кто дольше всего был верификатором.
+        verifier_first, verifier_chats = None, {}
+        if kind == 'operator' and (op_mode or model == queries.VERIFIER_MODEL):
+            verifier_first, verifier_chats = _verifier_chats(cursor, start, end, clock)
         key = (kind + ('_op' if op_calls else ''), year, end.isoformat())
         population = _cached(key, clock)
         raw = None
@@ -352,7 +396,7 @@ def build_review(db, *, person_id, year, today, quality_loader=None, clock=time.
         if kind == 'operator':
             data['days'] = queries.load_days(cursor, person_id, start, end)
             if population is None:
-                raw = (_op_population(cursor, today, start, end, touch_first, touches) if op_calls
+                raw = (_op_population(cursor, today, start, end, touch_first, touches, verifier_chats) if op_calls
                        else queries.load_population(cursor, year, start, end))
         elif kind == 'chat':
             data['work_days'] = queries.load_days(cursor, person_id, start, end)
@@ -387,8 +431,7 @@ def build_review(db, *, person_id, year, today, quality_loader=None, clock=time.
 
     # «С какого дня» звонки ОП: «Касания» есть не за весь год. Нанятому позже — не нужно: его звонки все.
     hire_date = person.get('hire_date')
-    since = touch_first if op_calls and touch_first and touch_first > start \
-        and not (hire_date and hire_date >= touch_first) else None
+    since = data_since(touch_first, start, hire_date) if op_calls else None
     if kind == 'operator':
         days = data['days']
         pace_hours = None
@@ -397,10 +440,12 @@ def build_review(db, *, person_id, year, today, quality_loader=None, clock=time.
             months = _op_months(months, per_day)
             days = _op_days(days, per_day)
             pace_hours = touch_hours.get(person_id, 0.0)
+        own_chats = verifier_chats.get(person_id, {})
         return rules.compose(
             person=person, year=year, start=start, end=end, months=months, days=days,
             quality=population['quality_raw'].get(person_id), population=population,
             calls_since=since, pace_hours=pace_hours,
+            chat_days=own_chats, chats_since=data_since(verifier_first, start, hire_date) if own_chats else None,
         )
     if kind == 'chat':
         return rules.compose_chat(
@@ -418,6 +463,27 @@ def build_review(db, *, person_id, year, today, quality_loader=None, clock=time.
     )
 
 
+def _with_verifier_chats(rows, people, verifier_chats):
+    """Дни и люди отдела ОП вместе с чатами верификаторов (queries.load_verifier_chats): чаты дня — к дню отдела, чаты
+    человека — к его строке. Сутки чатов — те, когда человек был в группе верификаторов, а это группа ОП, — работа
+    отдела. rows — [(дата, разговор, звонки, чаты, часы, смены)], people — [(id, ФИО, найм, сейчас, минуты, звонки,
+    чаты)]; в счёт — только люди отдела."""
+    in_department = {int(item[0]) for item in people}
+    by_day = {}
+    for operator_id, per_day in (verifier_chats or {}).items():
+        if int(operator_id) not in in_department:
+            continue
+        for day, count in per_day.items():
+            by_day[day] = by_day.get(day, 0) + int(count or 0)
+    out_rows = [(day, talk, calls, int(chats or 0) + by_day.pop(day, 0), hours, shifts)
+                for day, talk, calls, chats, hours, shifts in rows]
+    out_rows += [(day, 0.0, 0, count, 0.0, 0) for day, count in sorted(by_day.items())]
+    out_people = [(op_id, name, hire, current, minutes, calls,
+                   int(chats or 0) + sum((verifier_chats or {}).get(op_id, {}).values()))
+                  for op_id, name, hire, current, minutes, calls, chats in people]
+    return out_rows, out_people
+
+
 def _merge_days(target, rows):
     """Дни отдела складываются по дате: [(дата, разговор, звонки, чаты, часы, смены)]."""
     for day, talk, calls, chats, hours, shifts in rows:
@@ -431,12 +497,13 @@ def _merge_days(target, rows):
 
 def _build_head_review(db, *, person, headed, year, start, end, today, quality_loader, clock):
     """Итоги руководителя СЗоВ или ОП (rules.compose_head): отдел целиком за год. У ОП звонки и разговор — из «Касаний»
-    за дни, когда оператор был в группах отдела (как у СВ ОП)."""
+    за дни, когда оператор был в группах отдела (как у СВ ОП), чаты — ещё и чаты верификаторов (с 01.09.2026)."""
     codes = [item['code'] for item in headed]
     days = {}
     operators = {}
     supervisors = {}
     touch_first = None
+    verifier_first = None
     with db._get_cursor() as cursor:
         for code in codes:
             rows = queries.load_department_days(cursor, [code], start, end)
@@ -457,6 +524,8 @@ def _build_head_review(db, *, person, headed, year, start, end, today, quality_l
                 touched = {member[0]: member for member in members}
                 people = [(op_id, name, hire, current, touched[op_id][2], touched[op_id][3], chats)
                           for op_id, name, hire, current, _minutes, _calls, chats in people]
+                verifier_first, verifier_chats = _verifier_chats(cursor, start, end, clock)
+                rows, people = _with_verifier_chats(rows, people, verifier_chats)
             _merge_days(days, rows)
             for item in people:
                 if item[0] in operators:
@@ -483,9 +552,10 @@ def _build_head_review(db, *, person, headed, year, start, end, today, quality_l
             best_team = {'name': name, 'first_name': rules.first_name(name), 'avg': round(value['avg'], 1),
                          'count': value['count']}
     since = touch_first if codes == ['op'] and touch_first and touch_first > start else None
+    chats_since = verifier_first if codes == ['op'] and verifier_first and verifier_first > start else None
     return rules.compose_head(
         person=person, year=year, start=start, end=end, departments=headed,
         days=sorted((day, *values) for day, values in days.items()), operators=list(operators.values()),
         supervisors=list(supervisors.values()), quality=department_quality, chat_stats=chat_stats, feedbacks=feedbacks,
-        best_team=best_team, calls_since=since,
+        best_team=best_team, calls_since=since, chats_since=chats_since,
     )

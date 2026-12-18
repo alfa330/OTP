@@ -148,6 +148,12 @@ export const ARCHETYPES = {
     dept_quality: { title: 'Гарант качества', icon: 'badge' },
 };
 
+/* Оператор, у которого за год только чаты: верификатор ОП без звонков (владелец 18.12.2026 — в итогах верификатора
+ * не было его чатов). Оценивали его чаты, а не разговоры. */
+function chatsOnly(review) {
+    return (review?.chats?.total || 0) > 0 && !((review?.calls?.total || 0) > 0) && !((review?.talk?.minutes || 0) > 0);
+}
+
 /* Почему именно этот образ — одной фразой из тех же чисел, что на экранах. */
 export function archetypeReason(review) {
     const code = review?.archetype?.code;
@@ -162,18 +168,36 @@ export function archetypeReason(review) {
             return `Звонок за звонком — ${formatDecimal(calls.per_hour)} в час. По темпу вы в топ-${top}%.`;
         case 'soul':
             return `Вы не торопите людей: средний разговор — ${formatDuration(talk.avg_call_seconds)}. Топ-${top}% по вниманию к собеседнику.`;
-        case 'marathon':
-            return `${formatInt(shifts.days)} ${plural(shifts.days, ['смена', 'смены', 'смен'])} за год — топ-${top}% по выходам на линию.`;
+        case 'marathon': {
+            const count = `${formatInt(shifts.days)} ${plural(shifts.days, ['смена', 'смены', 'смен'])}`;
+            return lateSince(review, shifts.since)
+                ? `С ${dayMonth(shifts.since)} — ${count}: топ-${top}% по выходам на линию.`
+                : `${count} за год — топ-${top}% по выходам на линию.`;
+        }
         case 'quality':
-            return `Средняя оценка ваших разговоров — ${formatDecimal(review?.quality?.avg)}%. Это топ-${top}% операторов.`;
+            return `Средняя оценка ваших ${chatsOnly(review) ? 'чатов' : 'разговоров'} — ${formatDecimal(review?.quality?.avg)}%. Это топ-${top}% операторов.`;
         case 'rookie': {
             if ((calls.total || 0) > 0) {
                 return `Первый год в iGroup — и уже ${formatInt(calls.total)} ${plural(calls.total, ['звонок', 'звонка', 'звонков'])} на вашем счету.`;
             }
+            // Чатнику и верификатору — его чаты, СВ — его команда: «0 минут на связи» у них не про работу.
+            const chats = review?.chats?.total || 0;
+            if (chats > 0) {
+                return `Первый год в iGroup — и уже ${formatInt(chats)} ${plural(chats, ['чат', 'чата', 'чатов'])} на вашем счету.`;
+            }
+            const team = review?.team?.size || 0;
+            if (review?.kind === 'sv' && team > 0) {
+                return `Первый год в iGroup — и уже команда из ${formatInt(team)} ${plural(team, ['человека', 'человек', 'человек'])}.`;
+            }
             return `Первый год в iGroup — и уже ${formatInt(talk.minutes)} ${plural(talk.minutes, ['минута', 'минуты', 'минут'])} на связи.`;
         }
-        case 'chat_master':
-            return `${formatInt(review.chats?.total)} ${plural(review.chats?.total, ['чат', 'чата', 'чатов'])} за год — по числу чатов вы в топ-${top}%.`;
+        case 'chat_master': {
+            const chats = review.chats?.total;
+            // Верификатор ОП: чаты в портале — с 1 сентября («Воронка ОП»), а не за весь год.
+            return lateSince(review, review.chats?.since)
+                ? `С ${dayMonth(review.chats.since)} вы ответили в ${formatInt(chats)} ${inChats(chats)} — по числу чатов это топ-${top}%.`
+                : `${formatInt(chats)} ${plural(chats, ['чат', 'чата', 'чатов'])} за год — по числу чатов вы в топ-${top}%.`;
+        }
         case 'lightning':
             return `Клиенты ждали вашего ответа в среднем ${formatDuration(review.response?.avg_seconds)}. Быстрее — только у ${Math.max(0, top - 1)}% коллег.`;
         case 'favorite':
@@ -265,10 +289,12 @@ export function buildSlides(review) {
 }
 
 function opening(review) {
+    const lineOperator = (review.kind === 'operator' || !review.kind) && !chatsOnly(review);
     return [
-        // Гарнитура — у оператора линии; чат-менеджеру и СВ — фирменные шары (их модели — в главах дальше).
+        // Гарнитура — у оператора линии; чат-менеджеру, верификатору без звонков и СВ — фирменные шары (их модели — в
+        // главах дальше).
         { id: 'hello', theme: 'blue', kind: 'hello', auto: 3800, firstName: review.person?.first_name || '',
-          model: review.kind === 'operator' || !review.kind ? 'headset' : 'spheres' },
+          model: lineOperator ? 'headset' : 'spheres' },
         { id: 'badge', theme: 'blue', kind: 'badge', gate: true, year: review.year },
     ];
 }
@@ -557,11 +583,13 @@ function buildSvSlides(review) {
     return slides.filter(Boolean);
 }
 
-/* Оператор линии: разговоры → звонки → смены → оценки → образ (первый вариант, 11.12.2026). */
+/* Оператор линии: разговоры → звонки → чаты → смены → оценки → образ (первый вариант, 11.12.2026). Чаты — у верификатора
+ * ОП (владелец 18.12.2026): в портале они с 1 сентября («Воронка ОП», потом Syntony) — подписи «с 1 сентября». */
 function buildOperatorSlides(review) {
     const year = review.year;
     const talk = review.talk || {};
     const calls = review.calls || {};
+    const chats = review.chats || {};
     const shifts = review.shifts || {};
     const slides = [...opening(review)];
     if ((talk.minutes || 0) > 0) {
@@ -622,6 +650,20 @@ function buildOperatorSlides(review) {
             });
         }
     }
+    if ((chats.total || 0) > 0) {
+        slides.push(
+            { id: 'chat-title', theme: 'orange', kind: 'chapter', auto: 3200, title: 'Чат за чатом', decor: 'chat' },
+            {
+                id: 'chat-total', theme: 'orange', kind: 'number', lead: sinceLead(review, chats.since, 'В этом году вы ответили в', 'вы ответили в'),
+                value: chats.total, unit: inChats(chats.total),
+                chips: chats.per_shift ? [`≈${formatInt(chats.per_shift)} за смену`] : [],
+                note: chats.top_percent ? `Вы в топ-${chats.top_percent}% верификаторов по числу чатов` : '', decor: 'chat',
+            },
+        );
+        const peak = peakSlide('orange', chats.busiest_day, ['чат', 'чата', 'чатов'],
+            `за одну смену — ${lateSince(review, chats.since) ? `ваш рекорд с ${dayMonth(chats.since)}` : 'ваш рекорд года'}`);
+        if (peak) slides.push({ ...peak, id: 'chat-peak' });
+    }
     if ((shifts.days || 0) > 0) {
         const rows = [];
         if (shifts.hours) rows.push({ value: formatInt(shifts.hours), text: `${plural(shifts.hours, ['час', 'часа', 'часов'])} на линии` });
@@ -629,8 +671,9 @@ function buildOperatorSlides(review) {
             rows.push({ value: formatInt(shifts.longest_streak), text: `${plural(shifts.longest_streak, ['день', 'дня', 'дней'])} подряд — самая длинная серия` });
         }
         slides.push({
-            id: 'shifts', theme: 'yellow', kind: 'shifts', lead: 'Вы выходили на линию', value: shifts.days,
-            unit: plural(shifts.days, ['смена', 'смены', 'смен']), rows,
+            // Смены верификатора, у которого раньше чатов ни одной смены нет (часы тоже пишутся с осени), — «с …».
+            id: 'shifts', theme: 'yellow', kind: 'shifts', lead: sinceLead(review, shifts.since, 'Вы выходили на линию', 'вы выходили на линию'),
+            value: shifts.days, unit: plural(shifts.days, ['смена', 'смены', 'смен']), rows,
             weekday: shifts.favorite_weekday,
             weekdayText: shifts.favorite_weekday === null || shifts.favorite_weekday === undefined
                 ? '' : `Чаще всего — по ${WEEKDAYS_PLURAL[shifts.favorite_weekday]}`,
@@ -639,7 +682,7 @@ function buildOperatorSlides(review) {
     }
     if (review.quality) {
         slides.push({
-            id: 'quality', theme: 'light', kind: 'quality', lead: 'Ваши разговоры оценили',
+            id: 'quality', theme: 'light', kind: 'quality', lead: chatsOnly(review) ? 'Ваши чаты оценили' : 'Ваши разговоры оценили',
             countText: `${formatInt(review.quality.count)} ${plural(review.quality.count, ['раз', 'раза', 'раз'])}`,
             value: review.quality.avg,
             note: review.quality.top_percent ? `Это топ-${review.quality.top_percent}% операторов iGroup` : '',
@@ -648,6 +691,7 @@ function buildOperatorSlides(review) {
     slides.push(...finale(review, [
         (talk.minutes || 0) > 0 && { value: formatInt(talk.minutes), text: `${plural(talk.minutes, ['минута', 'минуты', 'минут'])} на связи` },
         (calls.total || 0) > 0 && { value: formatInt(calls.total), text: plural(calls.total, ['звонок', 'звонка', 'звонков']) },
+        (chats.total || 0) > 0 && { value: formatInt(chats.total), text: plural(chats.total, ['чат', 'чата', 'чатов']) },
         (shifts.days || 0) > 0 && { value: formatInt(shifts.days), text: plural(shifts.days, ['смена', 'смены', 'смен']) },
         !lateSince(review, calls.since) && review.best_month && (review.best_month.calls || 0) > 0
             && { value: monthName(review.best_month.month), text: 'лучший месяц' },
@@ -657,7 +701,7 @@ function buildOperatorSlides(review) {
 
 /* Руководитель СЗоВ или ОП (владелец 15.12.2026: «такие же итоги для руководителя сзов и оп», вариант А): отдел →
  * на связи (звонки, чаты) → самый жаркий день → часы → качество и разборы → лучшая команда и звёзды → образ.
- * У ОП звонки — из «Касаний» с 1 октября: подписи «с 1 октября», без «вашего месяца». */
+ * У ОП звонки — из «Касаний» с 1 октября: подписи «с 1 октября», без «вашего месяца»; чаты — верификаторов, с 1 сентября. */
 function buildHeadSlides(review) {
     const team = review.team || {};
     const talk = review.talk || {};
@@ -714,7 +758,11 @@ function buildHeadSlides(review) {
         });
     }
     if (chats && chats.total > 0) {
-        slides.push({ id: 'dept-chats', theme: 'sky', kind: 'number', model: 'chat', lead: 'Отдел ответил в', value: chats.total, unit: inChats(chats.total), note: '' });
+        // У ОП чаты — верификаторов, в портале с 1 сентября (владелец 18.12.2026).
+        slides.push({
+            id: 'dept-chats', theme: 'sky', kind: 'number', model: 'chat', lead: sinceLead(review, chats.since, 'Отдел ответил в', 'отдел ответил в'),
+            value: chats.total, unit: inChats(chats.total), note: '',
+        });
         if (chats.response_seconds) {
             slides.push({ id: 'dept-speed', theme: 'sky', kind: 'speed', lead: 'Клиенты ждали ответа в среднем', seconds: chats.response_seconds, note: '' });
         }

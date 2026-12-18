@@ -286,3 +286,95 @@ def test_chats_supervisor_review(db):
     assert review['evaluations'] == {'count': 1, 'avg': 88.0, 'top_percent': None, 'chat_messages': 14}
     assert 'minutes' not in review['team']
 
+
+def _verifiers(db):
+    """ОП с верификаторами (владелец 18.12.2026: у верификатора в итогах не было его чатов). Адия — верификатор с 11.02
+    по 30.11, с 01.12 — «Основа»; Алина — верификатор с 05.10 (нанята после начала данных); Айым — Тез, тем же ключом
+    extra_metrics.chats; Зарина — глава ОП."""
+    with db._get_cursor() as cur:
+        cur.execute('ALTER TABLE groups ADD COLUMN department_id integer, ADD COLUMN status text')
+        cur.execute("INSERT INTO departments (id, code, name, head_user_id) VALUES (6, 'op', 'Отдел продаж', 70), "
+                    "(7, 'tez', 'Тез КЦ', NULL)")
+        cur.execute('''CREATE TABLE op_funnel_daily (direction_code varchar(24) NOT NULL, work_day date NOT NULL,
+                       user_id integer NOT NULL, chats integer NOT NULL DEFAULT 0, PRIMARY KEY (direction_code, work_day, user_id))''')
+        cur.executemany('INSERT INTO users (id, name, role, department_id, hire_date) VALUES (%s, %s, %s, %s, %s)', [
+            (60, 'Верификаторова Адия', 'operator', 6, date(2026, 2, 11)), (61, 'Перепискина Алина', 'operator', 6, date(2026, 10, 5)),
+            (62, 'Тезова Айым', 'operator', 7, None), (70, 'Отделова Зарина', 'sv', 6, date(2022, 1, 10))])
+        cur.execute("INSERT INTO groups (id, name, calculation_model_code, department_id) VALUES "
+                    "(13, 'Верификаторы', 'op_verificator', 6), (36, 'Основа', 'op_osnova', 6), (77, 'Тез ОП', 'tez_op', 7)")
+        cur.executemany('INSERT INTO group_operator_memberships VALUES (%s, %s, %s, %s)', [
+            (13, 60, date(2026, 2, 11), date(2026, 11, 30)), (36, 60, date(2026, 12, 1), None),
+            (13, 61, date(2026, 10, 5), None), (77, 62, date(2026, 1, 1), None)])
+        cur.executemany('INSERT INTO op_funnel_daily VALUES (%s, %s, %s, %s)', [
+            ('op_verificator', date(2026, 9, 1), 60, 0),      # начало «Воронки ОП»: строка без чатов
+            ('op_verificator', date(2026, 9, 19), 60, 40),
+            ('op_verificator', date(2026, 10, 14), 60, 120),
+            ('op_verificator', date(2026, 11, 16), 60, 30),
+            ('op_verificator', date(2026, 11, 17), 60, 33),   # день перехода — уже Syntony
+            ('op_verificator', date(2026, 11, 20), 60, 99),   # Wazzup после перехода в Syntony — не в счёт
+            ('op_verificator', date(2026, 12, 2), 60, 50),    # уже «Основа» — не работа верификатора
+            ('op_potok', date(2026, 9, 19), 60, 500),         # другое направление
+            ('op_verificator', date(2026, 10, 10), 61, 15),
+        ])
+        cur.executemany('INSERT INTO daily_hours (operator_id, day, work_time, extra_metrics) VALUES (%s, %s, %s, %s::jsonb)', [
+            (60, date(2026, 10, 14), 8, None),
+            (60, date(2026, 11, 18), 4, '{"chats": 25}'),
+            (60, date(2026, 11, 20), 6, '{"chats": 79.0}'),   # число с точкой — тоже число
+            (60, date(2026, 12, 3), 0.9, '{"chats": 8}'),     # «Основа» — не верификатор
+            (61, date(2026, 11, 10), 0, '{"chats": 11}'),     # до перехода — сутки Wazzup, их даёт «Воронка ОП»
+            (61, date(2026, 11, 17), 2, '{"chats": 3}'),      # день перехода — Syntony
+            (61, date(2026, 11, 25), 5, '{"chats": 12}'),
+            (62, date(2026, 11, 20), 0, '{"chats": 300}'),    # Тез
+            (61, date(2026, 11, 26), 0, '{"chats": "много"}'),  # не число
+        ])
+
+
+def test_verifier_chats_wazzup_then_syntony(db):
+    _verifiers(db)
+    start, end, cut = date(2026, 1, 1), date(2026, 12, 18), date(2026, 11, 17)
+    with db._get_cursor() as cur:
+        chats = queries.load_verifier_chats(cur, start, end, cut)
+        only = queries.load_verifier_chats(cur, start, end, cut, operator_ids=[61])
+        nobody = queries.load_verifier_chats(cur, start, end, cut, operator_ids=[])
+        window = queries.load_verifier_chats(cur, date(2026, 10, 1), cut, cut)  # обе границы периода
+        wazzup = queries.load_verifier_chats(cur, start, end, None)
+        first = queries.load_verifier_chats_start(cur, cut)
+        cur.execute('DROP TABLE op_funnel_daily')
+        syntony_only = queries.load_verifier_chats(cur, start, end, cut)
+        assert queries.load_verifier_chats_start(cur, cut) == cut
+        assert queries.load_verifier_chats_start(cur, None) is None
+    assert chats == {
+        60: {date(2026, 9, 19): 40, date(2026, 10, 14): 120, date(2026, 11, 16): 30, date(2026, 11, 18): 25,
+             date(2026, 11, 20): 79},
+        61: {date(2026, 10, 10): 15, date(2026, 11, 17): 3, date(2026, 11, 25): 12},
+    }
+    assert only == {61: chats[61]} and nobody == {}
+    assert window == {60: {date(2026, 10, 14): 120, date(2026, 11, 16): 30},
+                      61: {date(2026, 10, 10): 15, date(2026, 11, 17): 3}}
+    # Syntony выключен (откат на Wazzup): все сутки — «Воронка ОП», «Учёт часов» не читается.
+    assert wazzup == {60: {date(2026, 9, 19): 40, date(2026, 10, 14): 120, date(2026, 11, 16): 30, date(2026, 11, 17): 33,
+                           date(2026, 11, 20): 99},
+                      61: {date(2026, 10, 10): 15}}
+    assert first == date(2026, 9, 1)
+    assert syntony_only == {60: {date(2026, 11, 18): 25, date(2026, 11, 20): 79},
+                            61: {date(2026, 11, 17): 3, date(2026, 11, 25): 12}}
+
+
+def test_verifier_and_op_head_reviews(db, monkeypatch):
+    _verifiers(db)
+    monkeypatch.setattr(service, 'verifier_syntony_from', lambda: date(2026, 11, 17))
+    today = date(2026, 12, 18)
+    review = service.build_review(db, person_id=60, year=2026, today=today, department='op')
+    assert review['kind'] == 'operator'
+    assert review['chats'] == {'total': 294, 'since': '2026-09-01', 'per_shift': 49, 'top_percent': None,
+                               'busiest_day': {'date': '2026-10-14', 'chats': 120}}
+    # Смены — дни с часами и с чатами: 19.09, 14.10, 16.11, 18.11, 20.11, 03.12; раньше сентября их нет — «с 1 сентября».
+    assert review['shifts']['days'] == 6 and review['shifts']['since'] == '2026-09-01'
+    late = service.build_review(db, person_id=61, year=2026, today=today, department='op')
+    assert late['chats']['total'] == 30 and late['chats']['since'] is None  # нанята после 1 сентября — её чаты все
+    head = service.build_review(db, person_id=70, year=2026, today=today)
+    assert head['kind'] == 'head'
+    assert head['chats'] == {'total': 324, 'since': '2026-09-01', 'rating': None, 'response_seconds': None}
+    assert head['chat_star']['name'] == 'Верификаторова Адия'
+    assert head['team']['people'] == 2  # Тез — не ОП
+

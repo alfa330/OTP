@@ -694,6 +694,78 @@ def load_touch_table(cursor, start, end):
     return first, table
 
 
+# ── Чаты верификаторов ОП (владелец 18.12.2026: у верификатора в итогах «не все данные … проверь по сообщениям») ──
+# Верификатор — участник группы модели op_verificator — отвечает клиентам в чатах, а итоги брали только звонки и смены.
+# Чаты по дням лежат в двух местах: до перехода ОП в Syntony — «Воронка ОП» (op_funnel_daily, направление op_verificator,
+# переписка Wazzup, с 01.09.2026), с дня перехода (syntony_chats.verifiers.first_day(), 17.11.2026) — «Учёт часов»
+# (daily_hours.extra_metrics.chats, Syntony). Граница та же, что у табло ОП «Чат» и у записи чатов в «Учёт часов»: до неё
+# — Wazzup, с неё — только Syntony. Сутки — только когда человек в группе верификаторов: так их пишет «Учёт часов», а
+# ключом extra_metrics.chats пишет и Тез ОП. Сообщений здесь нет: переписку Wazzup портал хранит 45 суток, Syntony — 30,
+# годового счёта сообщений у верификаторов нет нигде.
+
+VERIFIER_MODEL = 'op_verificator'
+
+_VERIFIER_DAY = """
+    EXISTS (
+        SELECT 1
+        FROM group_operator_memberships vm
+        JOIN groups vg ON vg.id = vm.group_id
+        WHERE vm.operator_id = {operator} AND vg.calculation_model_code = %(verifier_model)s
+          AND vm.start_date <= {day} AND (vm.end_date IS NULL OR vm.end_date >= {day})
+    )
+"""
+
+
+def load_verifier_chats(cursor, start, end, syntony_from, operator_ids=None):
+    """{id: {дата: чатов}} верификаторов за период: Wazzup («Воронка ОП») до syntony_from, Syntony («Учёт часов») с
+    него; syntony_from None — Syntony у верификаторов не включён, все сутки — Wazzup. operator_ids — только эти люди
+    (None — все: показатели коллег)."""
+    ids = None if operator_ids is None else sorted({int(value) for value in operator_ids})
+    if ids == []:
+        return {}
+    params = {'start': start, 'end': end, 'cut': syntony_from, 'ids': ids, 'verifier_model': VERIFIER_MODEL}
+    parts = []
+    if table_exists(cursor, 'op_funnel_daily'):
+        parts.append(f"""
+            SELECT f.user_id, f.work_day, f.chats
+            FROM op_funnel_daily f
+            WHERE f.direction_code = %(verifier_model)s AND f.chats > 0
+              AND f.work_day >= %(start)s AND f.work_day <= %(end)s
+              AND (%(cut)s::date IS NULL OR f.work_day < %(cut)s::date)
+              AND (%(ids)s::int[] IS NULL OR f.user_id = ANY(%(ids)s::int[]))
+              AND {_VERIFIER_DAY.format(operator='f.user_id', day='f.work_day')}
+        """)
+    if syntony_from is not None:
+        parts.append(f"""
+            SELECT dh.operator_id, dh.day, ROUND((dh.extra_metrics->>'chats')::numeric)::int
+            FROM daily_hours dh
+            WHERE jsonb_typeof(dh.extra_metrics->'chats') = 'number'
+              AND dh.day >= %(start)s AND dh.day <= %(end)s AND dh.day >= %(cut)s::date
+              AND (%(ids)s::int[] IS NULL OR dh.operator_id = ANY(%(ids)s::int[]))
+              AND {_VERIFIER_DAY.format(operator='dh.operator_id', day='dh.day')}
+        """)
+    if not parts:
+        return {}
+    cursor.execute(' UNION ALL '.join(parts), params)
+    out = {}
+    for operator_id, day, chats in cursor.fetchall():
+        if chats is not None and int(chats) > 0:
+            per_day = out.setdefault(int(operator_id), {})
+            per_day[day] = per_day.get(day, 0) + int(chats)
+    return out
+
+
+def load_verifier_chats_start(cursor, syntony_from):
+    """Первые сутки, с которых у портала есть чаты верификаторов: начало «Воронки ОП» по ним (01.09.2026), без неё — день
+    перехода в Syntony; None — брать их неоткуда. Нужен для подписи «с 1 сентября»: раньше чаты нигде не записаны."""
+    first = None
+    if table_exists(cursor, 'op_funnel_daily'):
+        cursor.execute('SELECT MIN(work_day) FROM op_funnel_daily WHERE direction_code = %s', (VERIFIER_MODEL,))
+        first = cursor.fetchone()[0]
+    candidates = [day for day in (first, syntony_from) if day is not None]
+    return min(candidates) if candidates else None
+
+
 def load_hours_by_operator(cursor, operator_ids, start, end):
     """{id: часы на линии} за период — по дням daily_hours (темп звонков ОП — по часам того же периода, что звонки)."""
     ids = sorted({int(value) for value in operator_ids or ()})

@@ -24,8 +24,9 @@ MIN_CALLS_FOR_AVG = 50
 MIN_QUALITY_EVALS = 5
 MINUTES_PER_DAY = 24 * 60
 
-# Порядок при равных местах: сначала то, о чём просил владелец, — время на связи.
-ARCHETYPE_ORDER = ('voice', 'sprinter', 'soul', 'marathon', 'quality', 'rookie', 'steady')
+# Порядок при равных местах: сначала то, о чём просил владелец, — время на связи. «Мастер переписки» — верификатор ОП
+# по числу чатов (владелец 18.12.2026: у верификаторов в итогах не было их чатов).
+ARCHETYPE_ORDER = ('voice', 'chat_master', 'sprinter', 'soul', 'marathon', 'quality', 'rookie', 'steady')
 # Чат-менеджер: чаты, скорость ответа, оценки клиентов, смены. Супервайзер: команда, её работа, прослушка,
 # разборы с операторами (ОС), качество команды (владелец 13.12.2026: «теперь для чат-менеджеров и супервайзеров»).
 CHAT_ARCHETYPE_ORDER = ('chat_master', 'lightning', 'favorite', 'marathon', 'rookie', 'steady')
@@ -190,7 +191,8 @@ def _month_keys(year):
     return ['{:04d}-{:02d}'.format(year, month) for month in range(1, 13)]
 
 
-def compose(*, person, year, start, end, months, days, quality, population, calls_since=None, pace_hours=None):
+def compose(*, person, year, start, end, months, days, quality, population, calls_since=None, pace_hours=None,
+            chat_days=None, chats_since=None):
     """Собирает итоги одного человека.
 
     person     — {'id', 'name', 'department', 'hire_date'};
@@ -198,9 +200,11 @@ def compose(*, person, year, start, end, months, days, quality, population, call
     days       — [(дата, звонки, часы)] — рабочие дни из daily_hours;
     quality    — {'count', 'avg'} или None — оценки за год из журнала;
     population — показатели всех, у кого были звонки за год: {'talk', 'calls', 'days',
-                 'pace', 'avg_call', 'quality'} — каждый {id: значение};
+                 'pace', 'avg_call', 'quality', 'chats'} — каждый {id: значение} ('chats' — верификаторы года);
     calls_since — первый день, с которого известны звонки (ОП — «Касания» с 01.10.2026), или None — весь год;
-    pace_hours  — часы на линии за тот же период, что звонки (темп ОП), или None — часы года.
+    pace_hours  — часы на линии за тот же период, что звонки (темп ОП), или None — часы года;
+    chat_days   — {дата: чатов} верификатора ОП (queries.load_verifier_chats); день с чатами — тоже смена;
+    chats_since — первый день, с которого чаты известны (с 01.09.2026), или None — весь год.
     """
     person_id = int(person['id'])
     by_month = {key: {'month': key, 'calls': 0, 'talk_minutes': 0} for key in _month_keys(year)}
@@ -218,11 +222,21 @@ def compose(*, person, year, start, end, months, days, quality, population, call
     talk_minutes = int(round(talk_hours * 60))
     calls = int(calls)
 
+    chat_days = {day: int(count) for day, count in (chat_days or {}).items()
+                 if start <= day <= end and int(count or 0) > 0}
     worked = [day for day, day_calls, day_hours in days if (day_calls or 0) > 0 or (day_hours or 0) > 0]
-    shift_days = len(set(worked))
+    # Верификатор отвечал в чатах, а часов в этот день могло и не быть: такой день — тоже смена.
+    worked = sorted(set(worked) | set(chat_days))
+    shift_days = len(worked)
     # Звонков за смену — по сменам того же периода, что звонки (у ОП — с calls_since, а не за год).
     call_days = len({day for day in worked if calls_since is None or day >= calls_since})
     peak = busiest_day((day, day_calls) for day, day_calls, _ in days)
+    chats_total = sum(chat_days.values())
+    chat_shift_days = len({day for day in worked if chats_since is None or day >= chats_since})
+    chat_peak = busiest_day(sorted(chat_days.items()))
+    # Ни одной смены раньше первых суток чатов — часы верификаторов тоже пишутся только с осени: смены — «с …», а не
+    # «за год».
+    shifts_since = chats_since if chats_since and chats_total and worked and worked[0] >= chats_since else None
 
     month_list = [by_month[key] for key in _month_keys(year)]
     best = max(month_list, key=lambda item: (item['calls'], item['talk_minutes']))
@@ -238,15 +252,16 @@ def compose(*, person, year, start, end, months, days, quality, population, call
         'soul': top_percent(own_avg, population.get('avg_call', {}).values()),
         'marathon': top_percent(shift_days, population.get('days', {}).values()),
         'quality': top_percent(quality.get('avg'), population.get('quality', {}).values()) if has_quality else None,
+        'chat_master': top_percent(chats_total, population.get('chats', {}).values()),
     }
     calls_top = top_percent(calls, population.get('calls', {}).values())
 
     hire_date = person.get('hire_date')
     hired_this_year = bool(hire_date) and hire_date.year == year
 
-    # Смены без звонков — тоже итоги: верификаторы ОП работают в чатах, звонков у них нет (владелец 14.12.2026:
-    # «верификаторам оставить без чатов»).
-    has_data = talk_minutes > 0 or calls > 0 or shift_days > 0
+    # Смены без звонков — тоже итоги: верификаторы ОП работают в чатах, звонков у них нет. 14.12.2026 их итоги были
+    # без чатов; 18.12.2026 владелец о верификаторе: «не все данные … проверь по сообщениям» — чаты добавлены.
+    has_data = talk_minutes > 0 or calls > 0 or shift_days > 0 or chats_total > 0
     since = calls_since.isoformat() if calls_since else None
     review = {
         'kind': 'operator',
@@ -276,12 +291,20 @@ def compose(*, person, year, start, end, months, days, quality, population, call
             'top_percent': shown_top(calls_top),
             'busiest_day': {'date': peak[0].isoformat(), 'calls': int(peak[1])} if peak else None,
         },
+        'chats': {
+            'total': chats_total,
+            'since': chats_since.isoformat() if chats_since and chats_total else None,
+            'per_shift': int(round(chats_total / chat_shift_days)) if chat_shift_days and chats_total else None,
+            'top_percent': shown_top(tops['chat_master']),
+            'busiest_day': {'date': chat_peak[0].isoformat(), 'chats': int(chat_peak[1])} if chat_peak else None,
+        },
         'shifts': {
             'days': shift_days,
             'hours': int(round(line_hours)),
             'longest_streak': longest_streak(worked),
-            'favorite_weekday': favorite_weekday(sorted(set(worked))),
+            'favorite_weekday': favorite_weekday(worked),
             'top_percent': shown_top(tops['marathon']),
+            'since': shifts_since.isoformat() if shifts_since else None,
         },
         'months': month_list,
         'best_month': best_month,
@@ -594,7 +617,7 @@ def pick_head_archetype(people, newcomers, quality):
 
 
 def compose_head(*, person, year, start, end, departments, days, operators, supervisors, quality, chat_stats, feedbacks,
-                 best_team=None, calls_since=None):
+                 best_team=None, calls_since=None, chats_since=None):
     """Итоги руководителя: отдел целиком.
 
     departments — [{'code', 'name'}] отделов, которыми он руководит (СЗоВ, ОП);
@@ -605,7 +628,8 @@ def compose_head(*, person, year, start, end, departments, days, operators, supe
     chat_stats  — {'rating', 'rating_count', 'response'} чатов отдела;
     feedbacks   — {'count', 'minutes'} разборов с операторами отдела;
     best_team   — {'name', 'avg', 'count'} — СВ с лучшей оценкой команды или None;
-    calls_since — с какого дня известны звонки (ОП — «Касания» с 01.10.2026) или None."""
+    calls_since — с какого дня известны звонки (ОП — «Касания» с 01.10.2026) или None;
+    chats_since — с какого дня известны чаты (ОП — чаты верификаторов с 01.09.2026) или None."""
     by_month = {key: {'month': key, 'calls': 0, 'chats': 0, 'talk_minutes': 0} for key in _month_keys(year)}
     talk_hours = line_hours = 0.0
     calls = chats = shifts = 0
@@ -674,6 +698,7 @@ def compose_head(*, person, year, start, end, departments, days, operators, supe
         'calls': {'total': calls, 'since': since},
         'chats': {
             'total': chats,
+            'since': chats_since.isoformat() if chats_since else None,
             'rating': ({'avg': round(float(rating), 2), 'count': rating_count, 'scale': 5 if rating <= 5 else 100}
                        if rating is not None and rating_count >= MIN_RATINGS else None),
             'response_seconds': int(round(float(chat_stats['response']))) if chat_stats.get('response') is not None else None,
