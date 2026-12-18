@@ -24,7 +24,10 @@
 воспроизводим только при наличии кэша CDR, поэтому здесь он не живёт.
 """
 
+import copy
+import random
 import unittest
+from datetime import datetime, timedelta
 
 from cdr import report, touches as T
 
@@ -467,6 +470,107 @@ class RawLegsTests(unittest.TestCase):
         self.assertEqual(touch['answered_at'], '')
         self.assertEqual(touch['dial_seconds'], 30)
         self.assertEqual(touch['ext'], '6653')
+
+
+class CollapseTests(unittest.TestCase):
+    """Мост 1.9.0 сворачивает повторы попыток очереди при чтении (RepeatCollapser). 18.12.2026,
+    когда на станцию переехала СЗоВ, сутки выросли с 6 тыс. строк до 83 тыс., и мост упал на
+    потолке. Правило свёртки обязано не менять ни одного поля касания — сверено на тех сутках
+    (82 944 → 9 648 строк, 3 246 касаний поле в поле); здесь закреплено на учебных номерах."""
+
+    @staticmethod
+    def _attempt(at, ext, counter, client='+77015550081', queue='3105', disposition='BUSY',
+                 duration=0, linkedid='8.1', recordingfile=''):
+        return row(calldate=at, src=client, dst=queue, dcontext='ext-queues',
+                   channel='PJSIP/+77475555579-0006d0aa',
+                   dstchannel='Local/%s@from-queue-%08x;1' % (ext, counter),
+                   disposition=disposition, duration=duration, billsec=duration,
+                   uniqueid=linkedid, linkedid=linkedid, did='7475555579',
+                   recordingfile=recordingfile)
+
+    def _flood(self):
+        rows = []
+        # Непринятый: минута в очереди, очередь пробует трёх занятых и одного недоступного.
+        for n in range(240):
+            ext, disposition = (('974', 'BUSY'), ('977', 'BUSY'), ('997', 'BUSY'),
+                                ('1001', 'FAILED'))[n % 4]
+            rows.append(self._attempt('2026-12-18T09:%02d:%02d' % (10 + n // 60, n % 60), ext,
+                                      0x12000 + n, disposition=disposition, duration=n % 5))
+        # Принятый: попытки, затем ответ оператора и его плечо с записью.
+        for n in range(60):
+            rows.append(self._attempt('2026-12-18T09:20:%02d' % n, ('974', '977')[n % 2],
+                                      0x13000 + n, client='+77015550082', linkedid='8.2',
+                                      recordingfile='q-3105-+77015550082-20261218-092000-8.2.wav'))
+        rows.append(row(calldate='2026-12-18T09:21:00', src='+77015550082', dst='3105',
+                        dstchannel='Local/968@from-queue-00013100;1', disposition='ANSWERED',
+                        duration=80, billsec=80, uniqueid='8.2', linkedid='8.2', did='7475555579'))
+        rows.append(row(calldate='2026-12-18T09:21:00', src='+77015550082', dst='968',
+                        channel='Local/968@from-queue-00013100;2', dstchannel='PJSIP/968-00002a00',
+                        disposition='ANSWERED', duration=79, billsec=74, uniqueid='8.3',
+                        linkedid='8.2',
+                        recordingfile='external-968-+77015550082-20261218-092100-8.3.wav'))
+        # Заявка автообзвона, которую никто не взял: одни попытки на стороне оператора.
+        for n in range(30):
+            ext = ('6728', '6726')[n % 2]
+            rows.append(row(calldate='2026-12-18T09:30:%02d' % n, src='+77015550083', dst=ext,
+                            dcontext='from-internal',
+                            channel='Local/%s@from-queue-%08x;2' % (ext, 0x14000 + n),
+                            dstchannel='PJSIP/%s-%08x' % (ext, 0x2b00 + n), disposition='BUSY',
+                            uniqueid='9.%d' % n, linkedid='9.0'))
+        return rows
+
+    def test_touches_do_not_change(self):
+        rows = self._flood()
+        every = T.build_touches(copy.deepcopy(rows))
+        kept = T.collapse_repeats(copy.deepcopy(rows))
+        self.assertLess(len(kept), len(rows) // 10)
+        self.assertEqual(T.build_touches(kept), every)
+        missed = next(t for t in every if t['linkedid'] == '8.1')
+        self.assertEqual(missed['legs'], 240, '«Плеч в CDR» — вместе со свёрнутыми')
+        self.assertEqual(missed['ext'], '1001', 'кому очередь звонила последним')
+
+    def test_collapsing_twice_changes_nothing(self):
+        kept = T.collapse_repeats(copy.deepcopy(self._flood()))
+        again = T.collapse_repeats(copy.deepcopy(kept))
+        self.assertEqual(len(again), len(kept))
+        self.assertEqual(T.build_touches(again), T.build_touches(kept))
+
+    def test_answered_and_dial_prefix_rows_stay(self):
+        """По ответившему плечу — разговор и момент ответа; по числу строк с префиксом набора
+        выбирается линия заявки автообзвона (learn_prefix_lines)."""
+        rows = [row(calldate='2026-12-18T10:00:%02d' % n, src='6650', dst='4242*77015550084',
+                    channel='PJSIP/6650-%08x' % n, dstchannel='PJSIP/+77475555578-%08x' % n,
+                    disposition='NO ANSWER', uniqueid='3.%d' % n, linkedid='3.1')
+                for n in range(5)]
+        rows += [self._attempt('2026-12-18T10:01:%02d' % n, '974', 0x15000 + n,
+                               disposition='ANSWERED', duration=3, linkedid='3.2')
+                 for n in range(5)]
+        self.assertEqual(len(T.collapse_repeats(copy.deepcopy(rows))), len(rows))
+
+    def test_random_series_keep_every_field(self):
+        """Случайные серии: ничьи по секундам, переход через полночь, записи очереди,
+        ответ в середине, разные очереди у одного звонка."""
+        rng = random.Random(20261218)
+        for case in range(60):
+            rows = []
+            moment = datetime(2026, 12, 18, 23, 58, 0)
+            for call in range(rng.randint(1, 4)):
+                linkedid = '%d.%d' % (case, call)
+                client = '+770155501%02d' % rng.randint(0, 99)
+                for n in range(rng.randint(1, 80)):
+                    moment += timedelta(seconds=rng.choice((0, 0, 1, 2, 5)))
+                    disposition = rng.choice(('BUSY', 'BUSY', 'FAILED', 'NO ANSWER', 'ANSWERED'))
+                    ext = rng.choice(('974', '977', '997', '1001'))
+                    recording = rng.choice(('', '', 'q-%s-%s-x-%s.wav' % ('3105', client, linkedid)))
+                    duration = rng.randint(0, 40)
+                    rows.append(self._attempt(moment.strftime('%Y-%m-%dT%H:%M:%S'), ext,
+                                              rng.randint(0, 0xffffff), client=client,
+                                              queue=rng.choice(('3105', '3105', '3109')),
+                                              disposition=disposition, duration=duration,
+                                              linkedid=linkedid, recordingfile=recording))
+            every = T.build_touches(copy.deepcopy(rows))
+            self.assertEqual(T.build_touches(T.collapse_repeats(copy.deepcopy(rows))), every,
+                             'случай %d' % case)
 
 
 class RecordingTests(unittest.TestCase):

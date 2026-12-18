@@ -129,6 +129,13 @@ class LiveTailTests(unittest.TestCase):
         self.tail.step()
         self.assertEqual(self.station.calls[1][0], '2026-09-15T09:30:00')
 
+    def test_source_without_the_ended_filter_is_asked_as_before(self):
+        """Надстройка (station.Station) лишнего аргумента не знает."""
+        self.station.rows = [cdr_row('1.1', '2026-09-15 09:00:00')]
+        self.tail.step(now=1000.0)
+        self.tail.step(now=1020.0)
+        self.assertEqual(len(self.station.calls[1]), 2)
+
     def test_full_refresh_recurs_and_drops_vanished_touches(self):
         self.station.rows = [cdr_row('1.1', '2026-09-15 09:00:00'),
                              cdr_row('1.2', '2026-09-15 09:05:00', src='+77015550002')]
@@ -185,6 +192,49 @@ class LiveTailTests(unittest.TestCase):
         self.tail.maybe_step(now=1_000_000.0)
         self.assertFalse(self.tail.maybe_step(now=1_000_000.0 + 5))
         self.assertEqual(len(self.station.calls), 1)
+
+
+class _EndedStation(_Station):
+    """База станции (PbxDb): приращение спрашивает только плечи, кончившиеся после прошлого
+    чтения. 18.12.2026 окно трёх часов в пик — до 50 тыс. строк на каждые двадцать секунд."""
+
+    cdr_ended_filter = True
+
+    def iter_cdr(self, from_dt, to_dt, on_page=None, ended_since=None):
+        self.calls.append((from_dt, to_dt, ended_since))
+        if self.fail:
+            raise self.fail
+        return iter(self.rows)
+
+
+class LiveTailEndedSinceTests(unittest.TestCase):
+    def setUp(self):
+        self.station = _EndedStation([cdr_row('1.1', '2026-09-15 09:00:00')])
+        self.tail = live.LiveTail(lambda path, payload: None, self.station, 20,
+                                  today=lambda: TODAY)
+        self.t0 = datetime(2026, 9, 15, 12, 0, tzinfo=timezone(timedelta(hours=5))).timestamp()
+
+    def test_full_pass_reads_everything_and_the_increment_only_new_legs(self):
+        self.tail.step(now=self.t0)
+        self.tail.step(now=self.t0 + 20)
+        self.assertIsNone(self.station.calls[0][2], 'полный проход — весь день')
+        self.assertEqual(self.station.calls[1][2], '2026-09-15T11:45:00',
+                         'с прошлого чтения минус запас ENDED_SLACK')
+
+    def test_mark_follows_the_last_successful_read(self):
+        self.tail.step(now=self.t0)
+        self.station.fail = RuntimeError('станция не ответила')
+        self.tail.maybe_step(now=self.t0 + 20)
+        self.station.fail = None
+        self.tail.maybe_step(now=self.t0 + 600)
+        self.assertEqual(self.station.calls[-1][2], '2026-09-15T11:45:00',
+                         'после отказа — от прошлого УДАЧНОГО чтения')
+
+    def test_every_full_refresh_drops_the_mark(self):
+        self.tail.step(now=self.t0)
+        self.tail.cycles = live.FULL_REFRESH_EVERY       # пришла очередь полного прохода
+        self.tail.step(now=self.t0 + 20)
+        self.assertIsNone(self.station.calls[-1][2])
 
 
 class LiveTailFullPassFailureTests(unittest.TestCase):

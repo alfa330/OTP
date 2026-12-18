@@ -117,7 +117,7 @@ from cdr import (hangups as hangups_mod, queue_facts as queue_facts_mod,  # noqa
 from cdr_bridge import live, pbxdb, signing  # noqa: E402
 from cdr_bridge.station import Station, StationError  # noqa: E402
 
-VERSION = '1.8.0'
+VERSION = '1.9.0'
 
 # Прокси записей на шлюзе: http://127.0.0.1:8082/rec/<относительный путь файла>.
 RECORDS_DEFAULT = 'http://127.0.0.1:8082'
@@ -448,7 +448,8 @@ class Bridge:
             return False
         payload = {
             'day': day,
-            'rows_fetched': len(rows),
+            # Со станции — до свёртки повторов попыток очереди (pbxdb.CDR_MAX_ROWS).
+            'rows_fetched': max(len(rows), int(getattr(self.cdr, 'last_scanned', 0) or 0)),
             'touches': [{
                 'linkedid': t['linkedid'], 'phone': t['phone'],
                 'started_at': t['started_at'], 'answered_at': t['answered_at'],

@@ -23,6 +23,7 @@ END = datetime(2026, 9, 22, 1)
 class _Cursor:
     def __init__(self, conn):
         self.conn = conn
+        self.position = 0
 
     def __enter__(self):
         return self
@@ -38,15 +39,26 @@ class _Cursor:
     def fetchall(self):
         return self.conn.rows
 
+    def fetchmany(self, size):
+        """Потоковая выборка CDR: пачками; `break_after` — обрыв посреди ответа."""
+        if self.conn.break_after is not None and self.position >= self.conn.break_after:
+            raise RuntimeError('соединение потеряно посреди ответа')
+        chunk = self.conn.rows[self.position:self.position + size]
+        self.position += len(chunk)
+        self.conn.fetched_chunks += 1 if chunk else 0
+        return chunk
+
 
 class _Conn:
-    def __init__(self, rows=(), broken=False):
+    def __init__(self, rows=(), broken=False, break_after=None):
         self.rows = list(rows)
         self.broken = broken
+        self.break_after = break_after
+        self.fetched_chunks = 0
         self.queries = []
         self.closed = 0
 
-    def cursor(self):
+    def cursor(self, cursor_class=None):
         return _Cursor(self)
 
     def close(self):
@@ -227,7 +239,7 @@ class CdrTests(unittest.TestCase):
         sql, params = self.conn.queries[0]
         self.assertIn('FROM cdr WHERE calldate >= %s AND calldate < %s', sql)
         self.assertIn('ORDER BY calldate, sequence', sql)
-        self.assertEqual(params, [START, END, pbxdb.CDR_MAX_ROWS])
+        self.assertEqual(params, [START, END, pbxdb.CDR_MAX_SCAN])
 
     def test_reading_starts_an_hour_early_to_catch_calls_from_before_midnight(self):
         """Звонок 23:59:45 кончается после полуночи: без запаса его хвост стал бы лишним
@@ -261,6 +273,81 @@ class CdrTests(unittest.TestCase):
         self.source.cdr_rows(START, END)
         self.assertIsNone(self.source.covered_until,
                           'отметку полноты журнала ставит только чтение журнала')
+
+
+def attempt_row(at, ext, counter, linkedid='5.1', disposition='BUSY', duration=0):
+    """Попытка очереди у плеча клиента: очередь 3105 звонит занятому оператору (18.12.2026 —
+    66 тыс. таких строк за день после переезда СЗоВ на станцию)."""
+    return (datetime.strptime(at, '%Y-%m-%d %H:%M:%S'), '"Client" <+77015550002>',
+            '+77015550002', '3105', 'ext-queues', 'PJSIP/+77475555579-0006d0aa',
+            'Local/%s@from-queue-%08x;1' % (ext, counter), duration, duration, disposition,
+            linkedid, '7475555579', None, linkedid)
+
+
+class CdrFloodTests(unittest.TestCase):
+    """С 1.9.0 строки CDR читаются потоком и повторы попыток очереди сворачиваются на лету:
+    потолок CDR_MAX_ROWS — на оставленные строки, CDR_MAX_SCAN — на прочитанные."""
+
+    def _flood(self, attempts=300):
+        rows = []
+        for n in range(attempts):
+            ext = ('974', '977', '997')[n % 3]
+            rows.append(attempt_row('2026-09-21 10:%02d:%02d' % (n // 60, n % 60), ext, 0x12500 + n,
+                                    duration=n % 7))
+        rows.append(cdr_row(at='2026-09-21 10:05:01', linkedid='5.1'))
+        return rows
+
+    def test_repeated_attempts_do_not_hit_the_row_ceiling(self):
+        conn = _Conn(rows=self._flood())
+        source = pbxdb.PbxDb(host='10.0.0.1', user='ro', connect=lambda: conn)
+        with mock.patch.object(pbxdb, 'CDR_MAX_ROWS', 50):
+            rows = source.cdr_rows(START, END)
+        self.assertLess(len(rows), 50)
+        self.assertEqual(source.last_scanned, 301)
+        self.assertEqual(sum(1 + int(r.get('collapsed') or 0) for r in rows), 301,
+                         'выброшенные строки посчитаны в оставленных — «Плеч в CDR» прежнее')
+        self.assertGreater(conn.fetched_chunks, 0, 'чтение потоком, а не fetchall')
+
+    def test_touches_are_the_same_as_from_all_rows(self):
+        conn = _Conn(rows=self._flood())
+        source = pbxdb.PbxDb(host='10.0.0.1', user='ro', connect=lambda: conn)
+        collapsed = source.cdr_rows(START, END)
+        every = [pbxdb._cdr_row(values) for values in self._flood()]
+        self.assertEqual(pbxdb.touches_mod.build_touches(collapsed),
+                         pbxdb.touches_mod.build_touches(every))
+
+    def test_scan_ceiling_is_an_error(self):
+        conn = _Conn(rows=self._flood())
+        source = pbxdb.PbxDb(host='10.0.0.1', user='ro', connect=lambda: conn)
+        with mock.patch.object(pbxdb, 'CDR_MAX_SCAN', 301):
+            with self.assertRaises(pbxdb.PbxDbError):
+                source.cdr_rows(START, END)
+
+    def test_ended_since_asks_the_station_for_new_legs_only(self):
+        conn = _Conn(rows=[cdr_row()])
+        source = pbxdb.PbxDb(host='10.0.0.1', user='ro', connect=lambda: conn)
+        list(source.iter_cdr('2026-09-21T00:00:00', '2026-09-22T01:00:00',
+                             ended_since='2026-09-21T09:40:00'))
+        sql, params = conn.queries[0]
+        self.assertIn('calldate + INTERVAL duration SECOND >= %s', sql)
+        self.assertEqual(params, [START - pbxdb.CDR_LEAD, END, datetime(2026, 9, 21, 9, 40),
+                                  pbxdb.CDR_MAX_SCAN])
+
+    def test_a_stream_broken_midway_is_an_error_not_a_retry(self):
+        """Половина ответа уже ушла в свёртку: повтор склеил бы её дважды."""
+        spare = _Conn(rows=self._flood())
+        conns = [_Conn(rows=self._flood(), break_after=100), spare]
+        source = pbxdb.PbxDb(host='10.0.0.1', user='ro', connect=lambda: conns.pop(0))
+        with mock.patch.object(pbxdb, 'CDR_STREAM_CHUNK', 100):
+            with self.assertRaises(pbxdb.PbxDbError):
+                source.cdr_rows(START, END)
+        self.assertEqual(conns, [spare], 'нового соединения не открывали')
+        self.assertEqual(spare.queries, [])
+
+    def test_a_connection_dropped_before_the_answer_is_reopened(self):
+        conns = [_Conn(broken=True), _Conn(rows=[cdr_row()])]
+        source = pbxdb.PbxDb(host='10.0.0.1', user='ro', connect=lambda: conns.pop(0))
+        self.assertEqual(len(source.cdr_rows(START, END)), 1)
 
 
 def cel_row(linkedid='1.1', event_id=1, eventtype='HANGUP', source='PJSIP/6687-0006fb1b',

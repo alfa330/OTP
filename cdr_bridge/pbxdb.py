@@ -41,10 +41,11 @@ log = logging.getLogger('cdr_bridge.pbxdb')
 
 try:  # pymysql может не стоять — тогда мост работает как раньше, без точных фактов
     import pymysql
+    import pymysql.cursors
 except ImportError:  # pragma: no cover - на боевой машине пакет есть
     pymysql = None
 
-from cdr import hangups as hangups_mod, queue_facts
+from cdr import hangups as hangups_mod, queue_facts, touches as touches_mod
 
 CONNECT_TIMEOUT = 8
 READ_TIMEOUT = 25
@@ -53,9 +54,10 @@ READ_TIMEOUT = 25
 # ещё выполняет (у MariaDB 5.5 нет MAX_STATEMENT_TIME) — повтор дал бы ей второй такой же.
 RETRY_IF_FAILED_WITHIN = 5.0
 # Потолок строк на запрос. Сутки станции дают около полутора тысяч нужных событий
-# (431 вход + 375 ответов + 56 брошенных + завершения), так что десять тысяч — это
-# запас в шесть раз и одновременно защита от окна, которое кто-то расширил ошибкой.
-MAX_ROWS = 10000
+# (431 вход + 375 ответов + 56 брошенных + завершения); с 18.12.2026, когда на станцию
+# переехала СЗоВ, — 3,8 тыс. к 16:00 и ~6 тыс. за сутки. Тридцать тысяч — запас в пять раз
+# и одновременно защита от окна, которое кто-то расширил ошибкой.
+MAX_ROWS = 30000
 # Шире суток с хвостом не спрашиваем — та же граница, что у суточного задания моста.
 MAX_WINDOW = timedelta(hours=26)
 
@@ -77,9 +79,18 @@ _QUEUE_SQL = (
 )
 
 # ── CDR ──────────────────────────────────────────────────────────────────────
-# Сутки станции — 3–9 тыс. плеч (22–29.09.2026). Потолок впятеро выше и не обрезает молча:
-# упёрлись — это ошибка чтения, а не неполные сутки на портале.
+# Сутки станции — 3–9 тыс. плеч (22–29.09.2026). Потолок не обрезает молча: упёрлись — это
+# ошибка чтения, а не неполные сутки на портале.
+#
+# С 18.12.2026 на станции и СЗоВ: очереди 31xx пробуют каждого занятого оператора каждые пару
+# секунд, и сутки выросли до 83 тыс. строк к 15:45 (мост с 11:38 падал на потолке). Поэтому
+# строки читаются потоком и повторы попыток очереди сворачиваются на лету
+# (`cdr.touches.RepeatCollapser`, касания от этого не меняются): CDR_MAX_ROWS — потолок
+# ОСТАВЛЕННЫХ строк (сутки 18.12 — 9,6 тыс.), CDR_MAX_SCAN — прочитанных со станции.
 CDR_MAX_ROWS = 50000
+CDR_MAX_SCAN = 400000
+# Строк за одно чтение из сокета при потоковой выборке.
+CDR_STREAM_CHUNK = 2000
 # Окно суточного задания — сутки с часовым хвостом, плюс час запаса назад (CDR_LEAD).
 CDR_MAX_WINDOW = timedelta(hours=26)
 # Запас назад от начала окна. Строка CDR — плечо, а не звонок: звонок, пришедший в 23:59:45,
@@ -99,6 +110,17 @@ _CDR_SQL = (
     "SELECT " + ', '.join(_CDR_COLUMNS) + " "
     "  FROM cdr "
     " WHERE calldate >= %s AND calldate < %s "
+    " ORDER BY calldate, sequence "
+    " LIMIT %s"
+)
+# То же окно, но только плечи, кончившиеся не раньше отметки (живой хвост, см. live.py):
+# строка CDR пишется в конце плеча, поэтому всё, что появилось после прошлого чтения, сюда
+# попадает. Индекс — по-прежнему окно calldate, условие на конец отсекает лишнее на станции.
+_CDR_ENDED_SQL = (
+    "SELECT " + ', '.join(_CDR_COLUMNS) + " "
+    "  FROM cdr "
+    " WHERE calldate >= %s AND calldate < %s "
+    "   AND calldate + INTERVAL duration SECOND >= %s "
     " ORDER BY calldate, sequence "
     " LIMIT %s"
 )
@@ -166,6 +188,10 @@ class PbxDbError(Exception):
 class PbxDb:
     """Учётка станции на чтение. Без настроек — выключен, и мост этого не замечает."""
 
+    # iter_cdr понимает `ended_since` (живой хвост спрашивает только новое); у надстройки
+    # (station.Station) такого нет.
+    cdr_ended_filter = True
+
     def __init__(self, host='', port=3306, user='', password='', database='asteriskcdrdb',
                  connect=None):
         self.host = (host or '').strip()
@@ -180,6 +206,8 @@ class PbxDb:
         # кто делает выводы из ОТСУТСТВИЯ события: «входа в очередь не было» можно сказать
         # только про звонок, закончившийся до этой отметки (queue_facts.never_entered).
         self.covered_until = None
+        # Сколько строк CDR последнее чтение взяло со станции до свёртки повторов.
+        self.last_scanned = 0
 
     @property
     def enabled(self):
@@ -226,6 +254,35 @@ class PbxDb:
                 log.debug('База станции: соединение переоткрывается (%s)', exc)
         return []
 
+    def _cursor_stream(self, sql, params, consume):
+        """Как `_cursor_rows`, но строки не копятся: потоковый курсор отдаёт их пачками по
+        CDR_STREAM_CHUNK, и каждая сразу уходит в `consume`. Переподключение — только если
+        не пришло ещё ни одной строки: иначе у потребителя уже половина ответа."""
+        for attempt in (1, 2):
+            started = time.monotonic()
+            delivered = False
+            try:
+                if self._conn is None:
+                    self._conn = self._connect()
+                stream = (pymysql.cursors.SSCursor
+                          if self._own_driver and pymysql is not None else None)
+                cursor = self._conn.cursor(stream) if stream else self._conn.cursor()
+                with cursor:
+                    cursor.execute(sql, params)
+                    while True:
+                        chunk = cursor.fetchmany(CDR_STREAM_CHUNK)
+                        if not chunk:
+                            return
+                        delivered = True
+                        for values in chunk:
+                            consume(values)
+            except Exception as exc:  # noqa: BLE001
+                self.close()
+                if (delivered or attempt == 2
+                        or time.monotonic() - started >= RETRY_IF_FAILED_WITHIN):
+                    raise PbxDbError('база станции: %s' % exc)
+                log.debug('База станции: соединение переоткрывается (%s)', exc)
+
     def close(self):
         conn, self._conn = self._conn, None
         if conn is not None:
@@ -260,28 +317,43 @@ class PbxDb:
         """Готовые факты звонков за окно: {callid: {вход, ответ, ожидание, разговор, отбой}}."""
         return queue_facts.build_facts(self.queue_rows(start, end))
 
-    def cdr_rows(self, start, end):
-        """Плечи CDR станции за окно [start, end) — словари с полями, которые ждёт склейка."""
+    def cdr_rows(self, start, end, ended_since=None):
+        """Плечи CDR станции за окно [start, end) — словари с полями, которые ждёт склейка,
+        без повторов попыток очереди (свёрнуты, см. CDR_MAX_ROWS). ended_since — только
+        плечи, кончившиеся не раньше этого момента (время станции)."""
         if not self.enabled:
             raise PbxDbError('база станции не настроена')
         if not isinstance(start, datetime) or not isinstance(end, datetime):
             raise PbxDbError('окно CDR задаётся временем')
         if not timedelta(0) < end - start <= CDR_MAX_WINDOW:
             raise PbxDbError('окно CDR %s — %s шире суток с хвостом' % (start, end))
-        rows = self._cursor_rows(_CDR_SQL, [start, end, CDR_MAX_ROWS])
-        if len(rows) >= CDR_MAX_ROWS:
-            # Обрезанные сутки на портале выглядели бы как тихий день, а не как ошибка.
-            raise PbxDbError('CDR: упёрлись в потолок %d строк за %s — %s'
-                             % (CDR_MAX_ROWS, start, end))
-        return [_cdr_row(row) for row in rows]
+        if ended_since is not None and not isinstance(ended_since, datetime):
+            raise PbxDbError('отметка конца плеч задаётся временем')
+        collapser = touches_mod.RepeatCollapser()
+        self.last_scanned = 0
+        if ended_since is None:
+            sql, params = _CDR_SQL, [start, end, CDR_MAX_SCAN]
+        else:
+            sql, params = _CDR_ENDED_SQL, [start, end, ended_since, CDR_MAX_SCAN]
+        self._cursor_stream(sql, params, lambda values: collapser.add(_cdr_row(values)))
+        self.last_scanned = collapser.seen
+        # Обрезанные сутки на портале выглядели бы как тихий день, а не как ошибка.
+        if collapser.seen >= CDR_MAX_SCAN:
+            raise PbxDbError('CDR: упёрлись в потолок чтения %d строк за %s — %s'
+                             % (CDR_MAX_SCAN, start, end))
+        if collapser.kept >= CDR_MAX_ROWS:
+            raise PbxDbError('CDR: упёрлись в потолок %d строк за %s — %s (прочитано %d)'
+                             % (CDR_MAX_ROWS, start, end, collapser.seen))
+        return collapser.rows()
 
-    def iter_cdr(self, from_dt, to_dt, on_page=None):
+    def iter_cdr(self, from_dt, to_dt, on_page=None, ended_since=None):
         """Тот же вход, что у `Station.iter_cdr`: границы строками, на выходе строки CDR.
 
         Читается с запасом назад (`CDR_LEAD`): звонок, начатый до начала окна, должен
         собраться целиком, иначе его хвост станет лишним касанием. Касания из запаса
         отсекает тот, кто знает свои сутки, — по дате начала касания."""
-        rows = self.cdr_rows(_moment(from_dt) - CDR_LEAD, _moment(to_dt))
+        rows = self.cdr_rows(_moment(from_dt) - CDR_LEAD, _moment(to_dt),
+                             ended_since=_moment(ended_since) if ended_since else None)
         if on_page:
             on_page(len(rows))
         return iter(rows)

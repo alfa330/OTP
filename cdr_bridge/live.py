@@ -65,6 +65,12 @@ log = logging.getLogger('cdr_bridge.live')
 # проход раз в десять минут подбирает всё, что старше.
 OVERLAP_MINUTES = 120
 FULL_REFRESH_EVERY = 30          # циклов; при интервале 20 с — раз в десять минут
+# Приращение берёт из окна только плечи, кончившиеся после прошлого удачного чтения минус
+# этот запас (если источник умеет, `PbxDb.cdr_ended_filter`). Строка CDR пишется в конце плеча,
+# так что новое не теряется, а запас покрывает задержку записи и расхождение часов станции и
+# ВМ. С 18.12.2026 (СЗоВ на станции) окно трёх часов в пик — до 50 тыс. строк на каждые 20 с,
+# с отметкой — несколько тысяч.
+ENDED_SLACK = timedelta(minutes=15)
 BACKOFF_AFTER_FAILURES = 3       # подряд неудач, после которых пауза растёт
 BACKOFF_SECONDS = 300
 
@@ -161,6 +167,7 @@ class LiveTail:
         self.failures = 0
         self.next_due = 0.0
         self.last_push_at = None
+        self.read_at = None      # когда началось последнее удачное чтение CDR (время Алматы)
 
     # ── расписание ───────────────────────────────────────────────────────────
 
@@ -201,6 +208,7 @@ class LiveTail:
         self.sent = {}
         self.sent_queue = None
         self.cycles = 0
+        self.read_at = None
 
     def window(self):
         """(начало, конец, полный ли проход) временем. Хвост до 01:00 завтра — как у
@@ -269,7 +277,13 @@ class LiveTail:
         # Цикл засчитан до чтения: полный проход, который упал (потолок строк, сбой базы), не
         # повторяется на каждом шаге — следующий идёт обычным окном, а полный — в свой черёд.
         self.cycles += 1
-        fresh = list(self._station.iter_cdr(from_dt, to_dt))
+        read_started = _local(now)
+        ended = {}
+        if (not full and self.read_at is not None
+                and getattr(self._station, 'cdr_ended_filter', False)):
+            ended['ended_since'] = _fmt(self.read_at - ENDED_SLACK)
+        fresh = list(self._station.iter_cdr(from_dt, to_dt, **ended))
+        self.read_at = read_started
         if full:
             self.rows = {}
         for row in fresh:

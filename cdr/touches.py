@@ -295,6 +295,9 @@ def _leg(row, kind, agent, client=""):
         "service": kind == "out" and dialer and not str(row.get("dstchannel") or ""),
         "line": _leg_line(row, kind, client),
         "dial_prefix": prefix.group(1) if prefix else "",
+        # Сколько таких же строк мост выбросил при чтении (RepeatCollapser): в «Плеч в CDR»
+        # они считаются, в склейке не участвуют.
+        "collapsed": int(row.get("collapsed") or 0),
     }
 
 
@@ -509,7 +512,7 @@ def _before_queue_touch(linkedid, client, legs, prefix_lines=None):
         # Разговора у такого звонка нет по определению — слушать нечего (has_recording).
         "has_recording": False,
         "linkedid": linkedid,
-        "legs": len(legs),
+        "legs": _legs_count(legs),
     }
 
 
@@ -622,8 +625,13 @@ def _touch(linkedid, client, legs, resolve_operator, prefix_lines=None):
         "recording_url": url,
         "has_recording": bool(url) and billsec > 0,
         "linkedid": linkedid,
-        "legs": len(legs),
+        "legs": _legs_count(legs),
     }
+
+
+def _legs_count(legs):
+    """Строк CDR у звонка — вместе с повторами, которые мост свернул при чтении."""
+    return sum(1 + leg["collapsed"] for leg in legs)
 
 
 def build_touches(rows, resolve_operator=None, phones=None):
@@ -688,6 +696,110 @@ def learn_prefix_lines(seen):
         if numbers:
             out[prefix] = min(numbers, key=lambda number: (-numbers[number], number))
     return out
+
+
+# ── Свёртка повторных попыток очереди (мост 1.9.0) ───────────────────────────────────────
+# 18.12.2026 на станцию ОП переехала СЗоВ, и сутки выросли с ~6 тыс. строк CDR до 83 тыс. к
+# 15:45: очереди 31xx пробуют каждого занятого оператора каждые пару секунд (ringinuse=yes,
+# retry 2), и каждая проба — своя строка BUSY или FAILED у плеча клиента. Звонок, прождавший
+# минуту, давал 500–800 строк. Мост упёрся в потолок 50 000 строк и с 11:38 не довозил
+# касаний вовсе, а держать столько строк в 256 МБ контейнера нельзя.
+#
+# Повторы друг от друга отличаются только временем, длительностью и счётчиком в имени
+# канала (`Local/974@from-queue-00012504;2`). Ключ свёртки — то, что из строки берёт сама
+# склейка (`parse_row` и плечо `_leg` без времени и длительности), поэтому строки с одним
+# ключом дают ей одинаковые плечи. Из серии склейке нужны только: первая (начало звонка и
+# первая линия), последняя (кому очередь звонила последней, чья запись), самая поздно
+# кончившаяся и самая длинная (длительность звонка). Остальные выбрасываются, а их число
+# дописывается последней строке (`collapsed`) — «Плеч в CDR» остаётся прежним.
+#
+# Не сворачиваются: строки с ответом (по ним разговор и момент ответа) и строки с префиксом
+# набора (по их числу выбирается линия заявки автообзвона, learn_prefix_lines).
+_COLLAPSE_IGNORED = ("at", "billsec", "duration", "collapsed")
+
+
+def _collapse_key(row):
+    """Ключ серии повторов для строки или None — строку оставить как есть."""
+    if str(row.get("disposition") or "") == "ANSWERED":
+        return None
+    parsed = parse_row(row)
+    if not parsed:
+        return None
+    client, kind, agent = parsed
+    leg = _leg(row, kind, agent, client)
+    if leg["dial_prefix"]:
+        return None
+    fields = tuple((name, tuple(value) if isinstance(value, list) else value)
+                   for name, value in sorted(leg.items()) if name not in _COLLAPSE_IGNORED)
+    return (str(row.get("linkedid") or ""), client, kind, agent, fields)
+
+
+def _row_end(row):
+    moment = _moment(row.get("calldate"))
+    return moment + timedelta(seconds=int(row.get("duration") or 0)) if moment else None
+
+
+class RepeatCollapser:
+    """Свёртка повторов на лету: строки CDR подаются по одной в порядке станции
+    (`ORDER BY calldate, sequence`), в памяти остаются только нужные склейке.
+
+    `build_touches(c.rows())` равен `build_touches(все строки)` поле в поле (проверено на
+    сутках 18.12.2026 и в tests/test_cdr_touches.py)."""
+
+    def __init__(self):
+        self.seen = 0
+        self._plain = []      # (номер строки, строка) — не сворачиваются
+        # ключ → [первая, последняя, (конец, самая поздняя по концу), (длительность, самая длинная),
+        #         сколько строк CDR за серией]; элемент — (номер строки, строка, её вес)
+        self._series = {}
+
+    def add(self, row):
+        index = self.seen
+        self.seen += 1
+        key = _collapse_key(row)
+        if key is None:
+            self._plain.append((index, row))
+            return
+        # Вес строки — она сама и то, что в неё уже свернули раньше (повторная свёртка).
+        item = (index, row, 1 + int(row.get("collapsed") or 0))
+        end = _row_end(row)
+        duration = int(row.get("duration") or 0)
+        series = self._series.get(key)
+        if series is None:
+            self._series[key] = [item, item, (end, item), (duration, item), item[2]]
+            return
+        series[1] = item
+        if end is not None and (series[2][0] is None or end > series[2][0]):
+            series[2] = (end, item)
+        if duration > series[3][0]:
+            series[3] = (duration, item)
+        series[4] += item[2]
+
+    @property
+    def kept(self):
+        """Сколько строк останется (без построения списка)."""
+        return len(self._plain) + sum(
+            len({series[0][0], series[1][0], series[2][1][0], series[3][1][0]})
+            for series in self._series.values())
+
+    def rows(self):
+        """Оставленные строки в исходном порядке станции. Выброшенные строки серии
+        дописываются её последней строке в `collapsed`."""
+        picked = dict(self._plain)
+        for first, last, (_end, latest), (_duration, longest), weight in self._series.values():
+            chosen = {item[0]: item for item in (first, last, latest, longest)}
+            others = sum(item[2] for index, item in chosen.items() if index != last[0])
+            last[1]["collapsed"] = weight - others - 1
+            picked.update((index, item[1]) for index, item in chosen.items())
+        return [picked[index] for index in sorted(picked)]
+
+
+def collapse_repeats(rows):
+    """Список строк CDR → он же без повторов попыток очереди (см. RepeatCollapser)."""
+    collapser = RepeatCollapser()
+    for row in rows:
+        collapser.add(row)
+    return collapser.rows()
 
 
 def summarize(touches):
