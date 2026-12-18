@@ -24097,9 +24097,12 @@ def operator_transfer_targets_endpoint():
         server = (account.get("main") or {}).get("server") or ''
         with db._get_cursor() as cursor:
             colleagues = list_colleagues(cursor, requester_id, provider, server)
-        if colleagues:
+        # Группа статусов решает, видна ли СЗоВ в списке и есть ли кнопка «Перевод на ТП» (только Основа ОП).
+        group = None
+        if colleagues or str(department_code or '').strip().lower() == phone_controls.SALES:
             group = (db.get_operator_status_groups([int(requester_id)], _current_almaty_datetime().date())
                      .get(int(requester_id)) or {}).get('status_group')
+        if colleagues:
             codes = {d.get('id'): d.get('code') for d in (db.get_departments() or [])}
             colleagues = phone_controls.filter_colleagues(colleagues, department_code, group, codes)
         try:
@@ -24107,8 +24110,17 @@ def operator_transfer_targets_endpoint():
         except Exception:
             logging.exception("Перевод звонка: живые статусы не прочитаны — без них")
             live = {}
-        targets = build_targets(colleagues, live, _phone_transfer_directions() if colleagues else {})
-        return jsonify({"status": "success", "targets": targets}), 200
+        # Станция ОП и СЗоВ — только свободные (владелец 18.12.2026: «снизу отображать только активных операторов»):
+        # занятый, на перерыве или в «Исходе» телефон отклоняет перевод, и станция сбрасывает клиента. У Тез КЦ
+        # (Binotel) список прежний — со статусами.
+        targets = build_targets(colleagues, live, _phone_transfer_directions() if colleagues else {},
+                                only_free=provider == 'asterisk')
+        payload = {"status": "success", "targets": targets}
+        # «Перевод на ТП» — очередь СЗоВ на станции: она отдаёт звонок свободному или держит клиента, пока все заняты.
+        team = phone_controls.transfer_team(department_code, group) if provider == 'asterisk' else None
+        if team:
+            payload["team"] = team
+        return jsonify(payload), 200
     except Exception as e:
         logging.error(f"Error in operator transfer_targets: {e}", exc_info=True)
         return jsonify({"error": "Internal server error"}), 500
@@ -24220,10 +24232,15 @@ def operator_sip_settings_endpoint():
                 # компьютер, видео, импорт и экспорт контактов. Телефон до 3.22.83 ключ не читает. Сбой — ключа нет,
                 # телефон оставляет то, что у него уже есть.
                 "controls": _icore_phone_controls(requester_id),
+                # Коды набора линий СЗоВ (повторная проверка 18.12.2026, «Исходящий номер»): [{code, number, title}] —
+                # телефон пишет линию вместо «9914*». Не СЗоВ — []; сбой — ключа нет; телефон до 3.22.84 ключ не читает.
+                "dial_lines": _icore_phone_dial_lines(requester_id),
             }
         }
         if payload["settings"]["controls"] is None:
             del payload["settings"]["controls"]
+        if payload["settings"]["dial_lines"] is None:
+            del payload["settings"]["dial_lines"]
         # Набор посчитать не удалось (сбой базы) — ключ не шлём вовсе. null телефон
         # записал бы в реестр как «набора нет», и после разового сбоя на последнем
         # обновлении дня оператор Основы стартовал бы завтра в «Исходе» с DND на
@@ -37605,6 +37622,9 @@ def _tez_wallboard_name_list(people, rows):
 #   сверка с регистрацией линии перестала бы его проверять.
 _TEZ_WALLBOARD_STATUS_CATALOG = {
     'занят': ('В разговоре', 'talking', 10),
+    # Не событие телефона, а удержание звонка поверх «занят» (call_hold, только табло ОП и СЗоВ; повторная
+    # проверка СЗоВ 18.12.2026: «не видно, что звонок на удержании»).
+    'удержание': ('На удержании', 'hold', 12),
     'соединение': ('Соединение', 'connecting', 15),
     'готов': ('Активный', 'free', 20),
     'автодозвон': ('Автодозвон', 'autodial', 25),
@@ -59925,6 +59945,22 @@ def _icore_phone_controls(user_id):
         return None
 
 
+def _icore_phone_dial_lines(user_id):
+    """Блок dial_lines для /api/operator/sip_settings: [{code, number, title}] — коды набора линий СЗоВ с подписью
+    линии, как в «Биллинге» (повторная проверка 18.12.2026: «Оператор видит только префикс и номер клиента, название
+    парка не видит»). Телефон пишет линию вместо кода. Не СЗоВ — пустой список (кодов нет); сбой — None: ключ не шлём,
+    и телефон оставляет список, который у него уже есть."""
+    try:
+        from cdr import zones as cdr_zones
+        _department_id, department_code = db.get_user_department(int(user_id))
+        if str(department_code or '').strip().lower() != cdr_zones.DEPARTMENT_SZOV:
+            return []
+        return cdr_zones.dial_lines(_OKTELL_BILLING_LINE_LABELS)
+    except Exception:
+        logging.exception("iCORE Phone: не удалось собрать dial_lines для %s", user_id)
+        return None
+
+
 def _icore_phone_status_profile(user_id, provider):
     """Блок status_profile для /api/operator/sip_settings.
 
@@ -60126,6 +60162,65 @@ def _op_wallboard_poke_status(user_id):
             pbx_realtime.notify(cursor, 'board', why='status', op=int(user_id), ts=round(time.time(), 3))
     except Exception:  # noqa: BLE001
         logging.warning('Табло ОП: тычок о статусе сотрудника %s не ушёл', user_id, exc_info=True)
+
+
+@app.route('/api/operator/call_hold', methods=['POST', 'OPTIONS'])
+@require_api_key
+def operator_call_hold_endpoint():
+    """Удержание звонка из iCORE Phone 3.22.84+ (call_hold/, повторная проверка СЗоВ 18.12.2026): {"held": true|false,
+    "at": "ГГГГ-ММ-ДДTЧЧ:ММ:СС"} — поставил звонок на удержание или снял. Не статус оператора: в учёт часов и отчёты не
+    идёт, видно только на табло ОП и СЗоВ («На удержании» вместо «В разговоре»). Чей — решает токен, как у status_event;
+    at — часы телефона, как event_at статусов (с ними удержание и сравнивается), нет — часы сервера."""
+    if request.method == 'OPTIONS':
+        return _build_cors_preflight_response()
+    requester_id, _requester, auth_error = _get_authenticated_requester()
+    if auth_error:
+        message, status_code = auth_error
+        return jsonify({"error": message}), status_code
+    data = request.get_json(silent=True) or {}
+    if not isinstance(data.get('held'), bool):
+        return jsonify({"error": "held — true или false"}), 400
+    at_value = _current_almaty_datetime().replace(tzinfo=None)
+    at_raw = str(data.get('at') or '').strip()
+    if at_raw:
+        try:
+            at_value = datetime.fromisoformat(at_raw).replace(tzinfo=None)
+        except ValueError:
+            return jsonify({"error": "at — время ISO-8601"}), 400
+    from call_hold import schema as call_hold_schema, store as call_hold_store
+    if not call_hold_schema.ensure_schema(db):
+        return jsonify({"error": "Удержание временно не записывается"}), 503
+    try:
+        with db._get_cursor() as cursor:
+            call_hold_store.set_hold(cursor, requester_id, data['held'], at_value)
+    except Exception:  # noqa: BLE001
+        logging.exception('Удержание звонка: сотрудник %s не записан', requester_id)
+        return jsonify({"error": "Удержание временно не записывается"}), 503
+    _op_wallboard_poke_status(requester_id)
+    return jsonify({"status": "success"}), 200
+
+
+def _with_call_holds(read_statuses):
+    """Чтение живых статусов для табло ОП и СЗоВ — с удержанием звонка (call_hold): «На удержании» вместо «В разговоре»
+    у того, кто держит клиента на музыке. Сбой чтения удержаний — статусы как есть; на прошлый момент (as_of) удержания
+    нет: оно хранится только «сейчас»."""
+    def read(operator_ids, *args, **kwargs):
+        statuses = read_statuses(operator_ids, *args, **kwargs)
+        if not statuses or args or kwargs.get('as_of') is not None:
+            return statuses
+        try:
+            import call_hold
+            from call_hold import schema as call_hold_schema, store as call_hold_store
+            if not call_hold_schema.ensure_schema(db):
+                return statuses
+            now = _current_almaty_datetime().replace(tzinfo=None)
+            with db._get_cursor() as cursor:
+                holds = call_hold_store.held_since(cursor, list(statuses), now)
+            return call_hold.overlay(statuses, holds, now)
+        except Exception:  # noqa: BLE001
+            logging.warning('Табло: удержание звонков не прочиталось — без него', exc_info=True)
+            return statuses
+    return read
 
 
 def _icore_phone_kick_after_status_event(user_id, status_key, state_note, event_at,
@@ -60467,7 +60562,7 @@ try:
         persist_cache=_wallboard_persist_cache,
         status_entry=_tez_wallboard_status_entry,
         load_people=_op_wallboard_people,
-        live_statuses=db.get_operator_live_statuses,
+        live_statuses=_with_call_holds(db.get_operator_live_statuses),
         ttl_seconds=_env_int('OP_WALLBOARD_CACHE_TTL_SECONDS', 10, minimum=3, maximum=120),
         stale_max_seconds=_env_int('OP_WALLBOARD_STALE_MAX_SECONDS', 600, minimum=60, maximum=3600),
         sl_seconds=_env_int('OP_WALLBOARD_SL_SECONDS', 20, minimum=5, maximum=120),
@@ -60604,7 +60699,7 @@ try:
         persist_cache=_wallboard_persist_cache,
         status_entry=_szov_line_status_entry,
         load_people=_szov_line_people,
-        live_statuses=_szov_line_live_statuses,
+        live_statuses=_with_call_holds(_szov_line_live_statuses),
         ttl_seconds=_env_int('SZOV_LINE_WALLBOARD_CACHE_TTL_SECONDS', 10, minimum=3, maximum=120),
         sl_seconds=int(OKTELL_BILLING_SL_DEFAULT_SECONDS),
         ar_min_percent=SZOV_AR_MIN_PERCENT,

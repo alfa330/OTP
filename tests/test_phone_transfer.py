@@ -37,6 +37,10 @@ class BuildTargetsTests(unittest.TestCase):
         # Незнакомый ключ статуса — тоже «нет данных», без падения.
         odd = build_targets([(9, 'Икс', '709', '', None)], {9: {'status_key': 'что-то новое'}})
         self.assertEqual(odd[0]['state'], 'unknown')
+        # Станция ОП и СЗоВ (владелец 18.12.2026: «снизу отображать только активных операторов»): только свободные —
+        # перевод на занятого, на перерыве или в «Исходе» телефон отклоняет, и клиент пропадает.
+        free = build_targets(colleagues, live, only_free=True)
+        self.assertEqual([r['name'] for r in free], ['Ершов Ерлан', 'Яковлева Яна'])
 
     def test_endpoint_wiring_uses_the_line_of_the_phone(self):
         """Ручка берёт АТС линии телефона (сидящий на линии другого отдела — её), всё, что она зовёт, есть в монолите."""

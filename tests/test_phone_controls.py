@@ -43,6 +43,15 @@ class ControlsTests(unittest.TestCase):
         for code, group in (('op', 'potok'), ('op', 'yar'), ('op', None), ('szov', 'osnova'), ('tez', 'osnova')):
             self.assertFalse(phone_controls.may_transfer_to_szov(code, group), (code, group))
 
+    def test_team_button_only_for_sales_osnova_and_only_when_the_queue_exists(self):
+        env = {phone_controls.TEAM_QUEUE_ENV: ' 3100 '}
+        self.assertEqual(phone_controls.transfer_team('op', 'osnova', env), {'number': '3100', 'title': 'Перевод на ТП'})
+        for code, group in (('op', 'potok'), ('szov', 'osnova'), ('tez', None)):
+            self.assertIsNone(phone_controls.transfer_team(code, group, env), (code, group))
+        # Очередь на станции ещё не заведена (или в переменной не номер) — кнопки нет.
+        for value in ('', '31 00', 'ТП', None):
+            self.assertIsNone(phone_controls.transfer_team('op', 'osnova', {phone_controls.TEAM_QUEUE_ENV: value}))
+
     def test_colleagues_of_szov_are_hidden_from_everyone_else(self):
         rows = [(1, 'Продавцова Ая', '6701', 'Отдел продаж', 35), (2, 'Линейная Анна', '1001', 'СЗоВ', 1),
                 (3, 'Без отдела', '6702', '', None)]
@@ -96,6 +105,41 @@ class MonolithTests(unittest.TestCase):
         self.assertLess(refuse, body.index('list_colleagues(cursor'))
         self.assertIn('return jsonify({"error": phone_controls.TRANSFER_OFF_TEXT}), 403', body)
         self.assertIn('phone_controls.filter_colleagues(colleagues, department_code, group, codes)', body)
+
+    def test_station_list_is_free_only_and_carries_the_team_button(self):
+        body = self.body('operator_transfer_targets_endpoint')
+        self.assertIn("only_free=provider == 'asterisk')", body)
+        self.assertIn("team = phone_controls.transfer_team(department_code, group) if provider == 'asterisk' else None",
+                      body)
+        self.assertIn('payload["team"] = team', body)
+        # Группа нужна кнопке и тогда, когда коллег на станции не нашлось.
+        self.assertIn("if colleagues or str(department_code or '').strip().lower() == phone_controls.SALES:", body)
+
+    def test_phone_settings_carry_dial_lines_for_szov_only(self):
+        tree = source_cache.tree(source_cache.monolith_flat_path())
+        node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == '_icore_phone_dial_lines')
+
+        class Db:
+            def __init__(self, answer):
+                self.answer = answer
+
+            def get_user_department(self, user_id):
+                if isinstance(self.answer, Exception):
+                    raise self.answer
+                return 1, self.answer
+        labels = {'7470939729': 'Eki Dongelek'}
+        ns = {'logging': logging, '_OKTELL_BILLING_LINE_LABELS': labels}
+        exec(compile(ast.Module(body=[node], type_ignores=[]), '<dial_lines>', 'exec'), ns)
+        ns['db'] = Db(' SZOV ')
+        lines = ns['_icore_phone_dial_lines'](7)
+        self.assertIn({'code': '9914', 'number': '7470939729', 'title': 'Eki Dongelek'}, lines)
+        ns['db'] = Db('op')
+        self.assertEqual(ns['_icore_phone_dial_lines'](7), [])
+        ns['db'] = Db(RuntimeError('база недоступна'))
+        self.assertIsNone(ns['_icore_phone_dial_lines'](7))
+        settings = self.body('operator_sip_settings_endpoint')
+        self.assertIn('"dial_lines": _icore_phone_dial_lines(requester_id),', settings)
+        self.assertIn('if payload["settings"]["dial_lines"] is None:', settings)
 
 
 if __name__ == '__main__':

@@ -86,6 +86,16 @@ class ZoneTests(unittest.TestCase):
         self.assertTrue(all(park for _line, park in zones.SZOV_LINES.values()))
         self.assertTrue(set(zones.SZOV_DIAL_PREFIXES.values()) <= set(lines))
 
+    def test_dial_codes_for_the_phone_name_the_line(self):
+        # Повторная проверка 18.12.2026, «Исходящий номер»: телефон пишет линию вместо «9914*».
+        lines = zones.dial_lines({'7470939729': 'Eki Dongelek'})
+        self.assertEqual(len(lines), len(zones.SZOV_DIAL_PREFIXES))
+        self.assertEqual([line['code'] for line in lines], sorted(zones.SZOV_DIAL_PREFIXES))
+        by_code = {line['code']: line for line in lines}
+        self.assertEqual(by_code['9914'], {'code': '9914', 'number': '7470939729', 'title': 'Eki Dongelek'})
+        # Подписи «Биллинга» нет — парк линии.
+        self.assertEqual(by_code['9905']['title'], 'Amanat')
+
     def test_line_and_park_of_a_call(self):
         self.assertEqual(zones.szov_line({'queue': '3101', 'line_number': ''}), (LINE, PARK))
         self.assertEqual(zones.szov_line({'queue': '', 'line_number': '7' + LINE}), (LINE, PARK))

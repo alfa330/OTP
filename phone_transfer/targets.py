@@ -60,13 +60,18 @@ def _state(live):
     return state, label, rank, live.get('seconds')
 
 
-def build_targets(colleagues, live_statuses, directions=None):
-    """Строки для телефона: свободные сверху, внутри — по ФИО. directions — {user_id: 'ОП' | 'ТП'} у Тез КЦ."""
+def build_targets(colleagues, live_statuses, directions=None, only_free=False):
+    """Строки для телефона: свободные сверху, внутри — по ФИО. directions — {user_id: 'ОП' | 'ТП'} у Тез КЦ.
+
+    only_free — только свободные (станция ОП и СЗоВ, владелец 18.12.2026: «снизу отображать только активных
+    операторов»): перевод на того, кто на перерыве, в «Исходе» или в разговоре, телефон отклоняет, и клиент пропадает."""
     live_statuses = live_statuses or {}
     directions = directions or {}
     rows = []
     for user_id, name, number, department, _department_id in colleagues:
         state, label, rank, seconds = _state(live_statuses.get(user_id))
+        if only_free and state != 'free':
+            continue
         rows.append({
             'id': user_id,
             'name': name or '—',

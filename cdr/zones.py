@@ -84,6 +84,17 @@ SZOV_EXT_FIRST, SZOV_EXT_LAST = 939, 1999
 EXTRA_EXTS_ENV = 'SZOV_STATION_EXTRA_EXTS'
 
 
+def dial_lines(line_labels=None):
+    """[{code, number, title}] — коды набора линий СЗоВ для iCORE Phone, по коду.
+
+    Повторная проверка 18.12.2026, «Исходящий номер»: «Оператор видит только префикс и номер клиента, название парка не
+    видит». Оператор звонит «9914*номер», и по коду не узнать, с какого парка позвонил. Телефон по этому списку пишет
+    вместо кода линию. Подпись — как у «Биллинга» (line_labels: {номер: подпись}), её нет — парк линии."""
+    labels = line_labels or {}
+    return [{'code': code, 'number': number, 'title': labels.get(number) or PARK_BY_LINE.get(number) or number}
+            for code, number in sorted(SZOV_DIAL_PREFIXES.items())]
+
+
 def _extra_exts():
     raw = os.environ.get(EXTRA_EXTS_ENV) or ''
     return {part.strip() for part in raw.split(',') if part.strip().isdigit()}

@@ -207,6 +207,9 @@ export const opArTone = (ratio, snapshot) => {
  */
 export const OP_STATUS_STYLE = {
     talking: { label: 'В разговоре', chip: 'bg-blue-100 text-blue-700' },
+    // Клиент на музыке (повторная проверка СЗоВ 18.12.2026: «не видно, что звонок на удержании»). Тот же разговор,
+    // поэтому оттенок соседний с «В разговоре», но заметно другой.
+    hold: { label: 'На удержании', chip: 'bg-indigo-100 text-indigo-700' },
     free: { label: 'Активный', chip: 'bg-green-100 text-green-700' },
     outgoing: { label: 'Исход', chip: 'bg-amber-100 text-amber-700' },
     // Статусы групп ОП (ТЗ 05.10.2026). «Соединение» — набор номера до ответа: не синий

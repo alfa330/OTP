@@ -133,6 +133,8 @@ export const TEZ_STATUS_STYLE = {
     // Каталог статусов на сервере у табло Тез и ОП общий (_TEZ_WALLBOARD_STATUS_CATALOG),
     // поэтому и оформление новых ключей то же, что в OP_STATUS_STYLE (почему такие
     // цвета — там). Без строки здесь ключ упал бы в серый «other».
+    // «На удержании» на табло Тез не приходит (удержание читают только табло ОП и СЗоВ), строка — для общего каталога.
+    hold: { label: 'На удержании', chip: 'bg-indigo-100 text-indigo-700' },
     connecting: { label: 'Соединение', chip: 'bg-cyan-100 text-cyan-700' },
     autodial: { label: 'Автодозвон', chip: 'bg-sky-100 text-sky-700' },
     training: { label: 'Тренинг', chip: 'bg-purple-100 text-purple-700' },

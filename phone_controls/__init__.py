@@ -24,7 +24,17 @@
 Телефон 3.22.83+ получает это ключом controls в /api/operator/sip_settings, прячет кнопки и не выполняет команды.
 Телефон старше ключ не читает; ему остаётся отказ сервера в списке «кому перевести». Замок — станция (коды ##, *2,
 *1, перевод из телефона, право transfer в FOP2): телефон закрывает кнопки, а не АТС.
+
+«Перевод на ТП» (владелец 18.12.2026, после повторной проверки СЗоВ: перевод на оператора в перерыве или «Исходе»
+сбрасывал клиента): «Надо сделать просто кнопку перевод на тп а снизу отображать только активных операторов и станция
+переводит на того кто сейчас активен или ждет какое то время если все заняты, главное даже если во время перевода на
+конкретного опера он оказался занят то искать хотя бы одного активного оператора. Так же нужно отображать что это
+перевод звонка». ТП — СЗоВ, «станция переводит» — очередь станции: она сама отдаёт звонок свободному, а свободных нет —
+держит клиента в ожидании. Номер очереди — переменная PHONE_TRANSFER_TEAM_QUEUE: очередь заводит администратор АТС,
+до того кнопки нет. Список «кому перевести» на станции ОП и СЗоВ — только свободные (phone_transfer, only_free).
 """
+
+import os
 
 CONTROLS = ('transfer', 'conference', 'record', 'video', 'contacts_io', 'messages', 'voicemail', 'local_log', 'settings')
 
@@ -45,6 +55,12 @@ SALES = 'op'
 SALES_GROUPS_TO_SZOV = frozenset({'osnova'})
 
 TRANSFER_OFF_TEXT = 'Перевод звонков вашему отделу выключен'
+
+# Кнопка «Перевод на ТП»: очередь СЗоВ на станции, куда переводят «на отдел», а не на человека. Номер — здесь, когда
+# очередь заведут на станции; переменная окружения перебивает его без выпуска. Пусто — кнопки нет.
+TEAM_QUEUE_ENV = 'PHONE_TRANSFER_TEAM_QUEUE'
+TEAM_QUEUE_DEFAULT = ''
+TEAM_TITLE = 'Перевод на ТП'
 
 
 def _code(value):
@@ -67,6 +83,17 @@ def may_transfer_to_szov(department_code, status_group):
     return _code(department_code) == SALES and _code(status_group) in SALES_GROUPS_TO_SZOV
 
 
+def transfer_team(department_code, status_group, environ=None):
+    """Кнопка «Перевод на ТП» в окне перевода: {number, title} или None — на СЗоВ этому оператору переводить нельзя или
+    очередь на станции ещё не заведена (переменная пуста или не номер)."""
+    if not may_transfer_to_szov(department_code, status_group):
+        return None
+    number = str((os.environ if environ is None else environ).get(TEAM_QUEUE_ENV) or TEAM_QUEUE_DEFAULT).strip()
+    if not number.isdigit():
+        return None
+    return {'number': number, 'title': TEAM_TITLE}
+
+
 def filter_colleagues(colleagues, department_code, status_group, code_by_department):
     """Коллеги из phone_transfer.list_colleagues без тех, на кого этому оператору переводить нельзя.
 
@@ -77,4 +104,4 @@ def filter_colleagues(colleagues, department_code, status_group, code_by_departm
 
 
 __all__ = ['CONTROLS', 'NOBODY', 'OPERATORS', 'OPERATOR_ROLES', 'BY_DEPARTMENT', 'COPY_INCOMING', 'SZOV', 'SALES', 'SALES_GROUPS_TO_SZOV', 'TRANSFER_OFF_TEXT',
-           'controls_for', 'may_transfer_to_szov', 'filter_colleagues']
+           'TEAM_QUEUE_ENV', 'TEAM_TITLE', 'controls_for', 'may_transfer_to_szov', 'transfer_team', 'filter_colleagues']

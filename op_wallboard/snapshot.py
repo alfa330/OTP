@@ -96,7 +96,11 @@ DEFAULT_AR_MAX_PERCENT = 5
 # В «свободны» и «в разговоре» он при этом не входит: это ни то, ни другое.
 # «Офлайн» ('idle_offline', простой без звонков) не онлайн и не перерыв: как и
 # «Исход», он виден в списке людей, но не в этих цифрах.
-ONLINE_STATUS_KEYS = ('free', 'talking', 'autodial', 'connecting')
+ONLINE_STATUS_KEYS = ('free', 'talking', 'hold', 'autodial', 'connecting')
+# «На удержании» (call_hold, повторная проверка СЗоВ 18.12.2026) — тот же разговор, клиент слушает музыку: в цифрах
+# считается разговором, на экране — своим чипом.
+HOLD_STATUS_KEY = 'hold'
+HOLD_STATUS_LABEL = 'На удержании'
 # Что на табло зовётся «на перерыве» одной цифрой: любой сознательный уход с линии.
 PAUSE_STATUS_KEYS = ('break', 'tech', 'training')
 
@@ -563,7 +567,7 @@ def count_now(people_rows):
         'operators_total': sum(1 for r in people_rows if r.get('in_roster')),
         'operators_online': sum(counts[k] for k in ONLINE_STATUS_KEYS),
         'operators_free': counts['free'],
-        'operators_talking': counts['talking'],
+        'operators_talking': counts['talking'] + counts[HOLD_STATUS_KEY],
         'operators_outgoing': counts['outgoing'],
         'operators_on_break': sum(counts[k] for k in PAUSE_STATUS_KEYS),
         'operators_offline': counts['offline'],
@@ -633,9 +637,16 @@ def live_overlay(calls):
 
 
 def apply_live(rows, overlay):
-    """Живой статус строкам списка (по внутреннему номеру); без звонка — None."""
+    """Живой статус строкам списка (по внутреннему номеру); без звонка — None.
+
+    Разговор станции не перебивает удержание: станция видит разговор и тогда, когда клиент на музыке, а удержание
+    знает только телефон (call_hold). Такой строке живой статус — «На удержании» с момента постановки."""
     for row in rows:
-        row['live'] = overlay.get(str(row.get('ext') or '')) if row.get('ext') else None
+        live = overlay.get(str(row.get('ext') or '')) if row.get('ext') else None
+        if live and live.get('status_key') == 'talking' and row.get('status_key') == HOLD_STATUS_KEY:
+            since = str(row.get('status_at') or '')[:19].replace(' ', 'T') or live.get('since')
+            live = dict(live, status_key=HOLD_STATUS_KEY, status_label=HOLD_STATUS_LABEL, since=since)
+        row['live'] = live
     return rows
 
 

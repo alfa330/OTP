@@ -99,6 +99,7 @@ _LINE_NOW = ('queue', 'queue_max_wait_seconds', 'talking_calls', 'operators_onli
              'operators_on_recall', 'operators_other')
 # Статус телефона → ведро прежнего табло. «Исход» — работа, а не линия: у Oktell ей был «Перезвон».
 _STATUS_BUCKETS = {'free': 'operators_free', 'autodial': 'operators_free', 'talking': 'operators_talking',
+                   'hold': 'operators_talking',
                    'connecting': 'operators_talking', 'break': 'operators_on_break',
                    'training': 'operators_on_training', 'tech': 'operators_on_tech',
                    'outgoing': 'operators_on_recall'}
@@ -142,7 +143,7 @@ def overlay_line_snapshot(payload, board, hours):
         if not bucket:
             continue
         now[bucket] = int(now.get(bucket) or 0) + 1
-        if status == 'talking':
+        if status in ('talking', 'hold'):
             now['talking_calls'] = int(now.get('talking_calls') or 0) + 1
         if status in _PAUSES:
             pauses.append({'operator_id': row.get('id'), 'name': row.get('name') or '', 'reason': _PAUSES[status],
