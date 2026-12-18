@@ -475,7 +475,8 @@ def test_report_city_themes_sheet_like_owner_pivot():
     topics, _ = rules.city_pivot([(13, 1, 'Кызылорда'), (13, 2, 'Кызылорда'), (13, 3, 'Кызылорда'),
                                   (13, 4, 'Туркестан'), (16, 5, 'Туркестан'), (16, 6, rules.NO_ACCOUNT_LABEL)],
                                  index, roots=False)
-    pivots = {'themes': themes, 'topics': topics, 'themes_unknown': 0, 'topics_unknown': 2}
+    pivots = {rules.CHANNEL_LINE: {'themes': themes, 'topics': topics, 'themes_unknown': 0, 'topics_unknown': 2},
+              rules.CHANNEL_CHAT: {'themes': {}, 'topics': {}, 'themes_unknown': 0, 'topics_unknown': 0}}
     day = datetime(2026, 12, 1).date()
     book = load_workbook(report.build_workbook(_report_data(), department_name='Тез КЦ', date_from=day, date_to=day,
                                                pivots=pivots, card_list=([], {}, {}, False)))
@@ -486,6 +487,9 @@ def test_report_city_themes_sheet_like_owner_pivot():
     values = [[cell for cell in row] for row in sheet.iter_rows(values_only=True)]
     assert values[0][0] == 'Темы по городам — Тез КЦ · 01.12.2026–01.12.2026'
     rows = [[cell for cell in row if cell is not None] for row in values]
+    # Канал без обращений не показывается: раздел только у линии.
+    assert [report.CHANNEL_SECTION_TITLES[rules.CHANNEL_LINE]] in rows
+    assert [report.CHANNEL_SECTION_TITLES[rules.CHANNEL_CHAT]] not in rows
     at = rows.index(['Основные темы — водители'])
     assert rows[at + 1] == ['Основная тема', 'Кызылорда', 'Туркестан', 'Итог']
     assert rows[at + 2:at + 6] == [['Консультация', 2, 2], ['Жалоба', 1, 1], ['Запрос в другие отделы', 1, 1],
@@ -507,6 +511,65 @@ def test_report_city_themes_sheet_like_owner_pivot():
     plain = load_workbook(report.build_workbook(_report_data(), department_name='Тез КЦ', date_from=day, date_to=day))
     assert report.SHEET_CITY_THEMES not in plain.sheetnames and report.SHEET_LIST not in plain.sheetnames
 
+
+def test_channels_from_address():
+    assert [rules.normalize_channel(value) for value in ('line', 'CHAT', ' chat ', 'in', '', None)] == [
+        'line', 'chat', 'chat', None, None, None]
+    assert rules.channel_directions(rules.CHANNEL_LINE) == (rules.DIRECTION_IN, rules.DIRECTION_OUT)
+    assert rules.channel_directions(rules.CHANNEL_CHAT) == (rules.DIRECTION_CHAT,)
+    assert [rules.AUDIENCE_GROUP_LABELS[key] for key in rules.AUDIENCES] == ['Водители', 'Клиенты', 'Третьи лица']
+
+
+def _audiences(*rows):
+    keys = ('done', 'people', 'late', 'avg_wrapup_sec', 'requests', 'requests_active', 'avg_first_reply_sec')
+    return [dict(zip(keys, row), audience=audience) for audience, row in zip(rules.AUDIENCES, rows)]
+
+
+def test_report_summary_split_by_audience_and_channel():
+    """«Сводка» (владелец, 18.12.2026): столбцы «Всего · Водители · Клиенты · Третьи лица» — у строк, что
+    считаются по заполненным карточкам; ниже — блоки линии и чатов, когда за период были оба канала."""
+    from openpyxl import load_workbook
+    from client_cards import report
+    data = _report_data(done=5)
+    data['totals'].update(calls=7, done=5, pending=2, chats=2, incoming=4, outgoing=1)
+    data['audiences'] = _audiences((4, 3, 1, 90, 2, 1, 600), (1, 1, 0, 30, 0, 0, None), (0, 0, 0, None, 0, 0, None))
+    line = _report_data(done=4)
+    line['totals'].update(calls=5, done=4, pending=1, chats=0, incoming=4, outgoing=1, late=1)
+    line['audiences'] = _audiences((3, 2, 1, 90, 2, 1, 600), (1, 1, 0, 30, 0, 0, None), (0, 0, 0, None, 0, 0, None))
+    chat = _report_data(done=1)
+    chat['totals'].update(calls=2, done=1, pending=1, chats=2, incoming=0, outgoing=0)
+    chat['audiences'] = _audiences((1, 1, 0, None, 0, 0, None), (0, 0, 0, None, 0, 0, None), (0, 0, 0, None, 0, 0, None))
+    day = datetime(2026, 12, 1).date()
+    book = load_workbook(report.build_workbook(data, department_name='Тез КЦ', date_from=day, date_to=day,
+                                               channels={rules.CHANNEL_LINE: line, rules.CHANNEL_CHAT: chat}))
+    sheet = book[report.SHEET_SUMMARY]
+    rows = [list(row) for row in sheet.iter_rows(min_row=4, values_only=True)]
+    assert rows[0][:7] == [None, 'Показатель', 'Всего', 'Водители', 'Клиенты', 'Третьи лица', 'Как считается']
+    assert rows[1][1] == 'Линия и чаты вместе'
+    lettered = {row[0]: row for row in rows if row[0]}
+    assert lettered['Б'][2:6] == [5, 4, 1, 0] and 'по ветке причины' in lettered['Б'][6]
+    assert lettered['А'][3:6] == ['—', '—', '—'] and lettered['К'][3:6] == [3, 1, 0]
+    assert lettered['М'][3:6] == [0.25, 0.0, '—']
+    assert lettered['Н'][3:6] == ['1 мин 30 с', '30 с', '—'] and lettered['Р'][3:6] == ['10 мин 00 с', '—', '—']
+    labels = [row[1] for row in rows]
+    line_at = labels.index(report.CHANNEL_SECTION_TITLES[rules.CHANNEL_LINE])
+    chat_at = labels.index(report.CHANNEL_SECTION_TITLES[rules.CHANNEL_CHAT])
+    assert [row[1] for row in rows[line_at + 1:line_at + 5]] == [
+        'Звонков с карточкой', 'Заполнено карточек', 'Не заполнено карточек', 'Доля заполненных']
+    assert rows[line_at + 1][2] == 5 and rows[line_at + 2][2:6] == [4, 3, 1, 0]
+    assert rows[chat_at + 1][1:3] == ['Обращений из чатов', 2] and rows[chat_at + 2][2:6] == [1, 1, 0, 0]
+    assert 'Входящих' not in [row[1] for row in rows[chat_at:]]
+    # Прочерк у неделимых строк — серым.
+    assert sheet.cell(row=6, column=4).font.color.rgb == '006B7280'
+
+    # Один канал за период — без блоков, одной строкой: блоки повторили бы строки выше.
+    data['totals'].update(chats=0)
+    chat['totals'].update(calls=0, done=0, pending=0, chats=0)
+    book = load_workbook(report.build_workbook(data, department_name='Тез КЦ', date_from=day, date_to=day,
+                                               channels={rules.CHANNEL_LINE: line, rules.CHANNEL_CHAT: chat}))
+    labels = [row[1] for row in book[report.SHEET_SUMMARY].iter_rows(min_row=4, values_only=True)]
+    assert report.CHANNEL_SECTION_TITLES[rules.CHANNEL_LINE] not in labels and 'Линия и чаты вместе' not in labels
+    assert 'За период обращений только по каналу «Линия»: чаты — нет.' in labels
 
 def test_report_card_list_rows_have_phone():
     """«Список обращений»: номер телефона у каждого обращения, несколько причин — с новой строки,

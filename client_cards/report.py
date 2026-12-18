@@ -168,7 +168,7 @@ def summary_rows(data):
              'Звонки периода, по которым телефон открыл карточку, и переписки «Чатов Тез», в которых оператор '
              'начал карточку. Звонки без разговора и без записи и нетронутые карточки чатов не считаются.'),
             ('Б', 'Заполнено карточек (из А)', done, None,
-             'Оператор выбрал аккаунт (или отметил, что его нет) и причину и сохранил карточку.'),
+             'Оператор выбрал аккаунт (или отметил, что его нет) и причину и сохранил карточку. ' + AUDIENCE_NOTE),
             ('В', 'Не заполнено карточек (из А)', totals['pending'], None, 'А = Б + В.'),
             ('Г', 'Доля заполненных = Б ÷ А', _share(done, calls), PERCENT, 'От всех обращений.'),
             ('Д', 'Входящих звонков (из А)', totals['incoming'], None, ''),
@@ -180,7 +180,7 @@ def summary_rows(data):
             ('А', 'Состоявшихся звонков с карточкой', calls, None,
              'Все звонки периода, по которым телефон открыл карточку. Звонки без разговора и без записи не считаются.'),
             ('Б', 'Заполнено карточек (из А)', done, None,
-             'Оператор выбрал аккаунт (или отметил, что его нет) и причину и сохранил карточку.'),
+             'Оператор выбрал аккаунт (или отметил, что его нет) и причину и сохранил карточку. ' + AUDIENCE_NOTE),
             ('В', 'Не заполнено карточек (из А)', totals['pending'], None, 'А = Б + В.'),
             ('Г', 'Доля заполненных = Б ÷ А', _share(done, calls), PERCENT, 'От всех состоявшихся звонков.'),
             ('Д', 'Входящих (из А)', totals['incoming'], None, ''),
@@ -276,39 +276,60 @@ def _pivot_block(sheet, row, title, block, first, heat=False):
     return row + 2
 
 
+CHANNEL_SECTION_TITLES = {rules.CHANNEL_LINE: 'Линия — звонки, входящие и исходящие',
+                          rules.CHANNEL_CHAT: 'Чаты — переписки «Чатов Тез» и чата Тез'}
+SECTION_FONT = Font(bold=True, size=13)
+
+
+def _has_pivots(pivots):
+    return bool((pivots or {}).get('themes') or (pivots or {}).get('topics'))
+
+
 def _city_themes_sheet(sheet, pivots, *, department_name, date_from, date_to):
-    """Лист «Темы по городам»: по каждой ветке «кто обращается» — основные темы и тематика запросов."""
+    """Лист «Темы по городам»: по каналу (линия, чаты — владелец, 18.12.2026: «чаты/линия отдельно») и в
+    нём по каждой ветке «кто обращается» — основные темы и тематика запросов. pivots — {канал:
+    queries.city_pivots}; канал без обращений не показывается."""
     sheet.cell(row=1, column=1, value=_clean('Темы по городам — %s · %s–%s' % (
         department_name or '', date_from.strftime('%d.%m.%Y'), date_to.strftime('%d.%m.%Y')))).font = TITLE_FONT
     sheet.cell(row=2, column=1, value=(
         'Строки и города — по убыванию. Тематика запросов — запросы в отделы из карточек; '
         'зелёный — меньше, красный — больше.')).font = NOTE_FONT
-    themes, topics = pivots.get('themes') or {}, pivots.get('topics') or {}
-    audiences = [audience for audience in rules.AUDIENCES if audience in themes or audience in topics]
-    audiences += sorted((set(themes) | set(topics)) - set(audiences), key=str)
-    widest = max([len(block['cities']) for block in list(themes.values()) + list(topics.values())] or [0])
-    _widths(sheet, (46,) + (13,) * widest + (10,))
+    channels = [channel for channel in rules.CHANNELS if _has_pivots(pivots.get(channel))]
+    blocks = [block for channel in channels for part in ('themes', 'topics')
+              for block in (pivots[channel].get(part) or {}).values()]
+    _widths(sheet, (46,) + (13,) * max([len(block['cities']) for block in blocks] or [0]) + (10,))
     sheet.freeze_panes = 'B1'
     row = 4
-    if not audiences:
+    if not channels:
         sheet.cell(row=row, column=1, value='За период заполненных карточек и запросов нет.').font = NOTE_FONT
         return
-    for number, audience in enumerate(audiences):
-        who = AUDIENCE_PLURAL.get(audience) or rules.AUDIENCE_LABELS.get(audience) or str(audience)
-        # Между блоками одной ветки — пустая строка, между ветками — две.
-        row += 1 if number else 0
-        if audience in themes:
-            row = _pivot_block(sheet, row, 'Основные темы — %s' % who, themes[audience], PIVOT_THEME)
-        if audience in topics:
-            row = _pivot_block(sheet, row, 'Тематика запросов — %s' % who, topics[audience], PIVOT_TOPIC, heat=True)
-    unknown = [part for part in (
-        ('обращений — %d' % pivots['themes_unknown']) if pivots.get('themes_unknown') else '',
-        ('запросов — %d' % pivots['topics_unknown']) if pivots.get('topics_unknown') else '') if part]
+    unknown_cards = unknown_requests = 0
+    for channel_number, channel in enumerate(channels):
+        data = pivots[channel]
+        themes, topics = data.get('themes') or {}, data.get('topics') or {}
+        unknown_cards += data.get('themes_unknown') or 0
+        unknown_requests += data.get('topics_unknown') or 0
+        # Между каналами — две пустые строки сверх обычной.
+        row += 2 if channel_number else 0
+        sheet.cell(row=row, column=1, value=CHANNEL_SECTION_TITLES[channel]).font = SECTION_FONT
+        row += 2
+        audiences = [audience for audience in rules.AUDIENCES if audience in themes or audience in topics]
+        audiences += sorted((set(themes) | set(topics)) - set(audiences), key=str)
+        for number, audience in enumerate(audiences):
+            who = AUDIENCE_PLURAL.get(audience) or rules.AUDIENCE_LABELS.get(audience) or str(audience)
+            # Между блоками одной ветки — пустая строка, между ветками — две.
+            row += 1 if number else 0
+            if audience in themes:
+                row = _pivot_block(sheet, row, 'Основные темы — %s' % who, themes[audience], PIVOT_THEME)
+            if audience in topics:
+                row = _pivot_block(sheet, row, 'Тематика запросов — %s' % who, topics[audience], PIVOT_TOPIC,
+                                   heat=True)
+    unknown = [part for part in (('обращений — %d' % unknown_cards) if unknown_cards else '',
+                                 ('запросов — %d' % unknown_requests) if unknown_requests else '') if part]
     if unknown:
         sheet.cell(row=row, column=1, value=(
             'Без причины в справочнике (причину скрыли или удалили, запрос до 17.12.2026): %s.' % ', '.join(unknown)
         )).font = NOTE_FONT
-
 
 def card_list_rows(cards, names, audiences):
     """Строки «Списка обращений» (queries.report_card_list) в порядке LIST_COLUMNS. Несколько причин —
@@ -378,12 +399,136 @@ def _card_list_sheet(sheet, card_list):
         )).font = NOTE_FONT
 
 
+# Столбцы «Сводки» по веткам «кто обращается» (владелец, 18.12.2026: «деление между клиентами, водителями
+# и посторонним обращением именно по сводкам»): по ветке причины заполненной карточки, как лист «Причины».
+# Строки, где в счёт идут и незаполненные карточки (у них причины нет), не делятся — в них прочерк.
+SUMMARY_HEAD = ('', 'Показатель', 'Всего') + tuple(rules.AUDIENCE_GROUP_LABELS[audience]
+                                                   for audience in rules.AUDIENCES) + ('Как считается',)
+SUMMARY_NOTE_COLUMN = len(SUMMARY_HEAD)
+AUDIENCE_NOTE = ('Водители, клиенты и третьи лица — по ветке причины (как лист «Причины»); карточка с причинами '
+                 'двух веток — в обеих.')
+
+
+def audience_columns(data):
+    """{буква «Сводки»: ([водители, клиенты, третьи лица], формат | None)} — из queries.audience_totals."""
+    found = {item['audience']: item for item in data.get('audiences') or []}
+    if not found:
+        return {}
+    order = [found.get(audience) or {} for audience in rules.AUDIENCES]
+
+    def take(key):
+        return [int(item.get(key) or 0) for item in order]
+
+    return {
+        'Б': (take('done'), None),
+        'К': (take('people'), None),
+        'Л': (take('late'), None),
+        'М': ([_share(item.get('late') or 0, item.get('done') or 0) for item in order], PERCENT),
+        'Н': ([_minutes(item.get('avg_wrapup_sec')) for item in order], None),
+        'О': (take('requests'), None),
+        'П': (take('requests_active'), None),
+        'Р': ([_minutes(item.get('avg_first_reply_sec')) for item in order], None),
+    }
+
+
+def channel_rows(data, channel):
+    """Строки блока «Линия» / «Чаты» «Сводки»: (подпись, значение, формат | None, буква «Сводки», чьи
+    столбцы веток взять | None). У переписки нет конца звонка: срок и время на карточку — только у линии."""
+    totals, requests = data['totals'], data['requests']
+    line = channel == rules.CHANNEL_LINE
+    rows = [('Звонков с карточкой' if line else 'Обращений из чатов', totals['calls'], None, None),
+            ('Заполнено карточек', totals['done'], None, 'Б'),
+            ('Не заполнено карточек', totals['pending'], None, None),
+            ('Доля заполненных', _share(totals['done'], totals['calls']), PERCENT, None)]
+    if line:
+        rows += [('Входящих', totals['incoming'], None, None), ('Исходящих', totals['outgoing'], None, None)]
+    rows.append(('Разных людей', totals['people'], None, 'К'))
+    if line:
+        rows += [('Сохранено позже срока', totals['late'], None, 'Л'),
+                 ('Доля сохранённых позже срока', _share(totals['late'], totals['done']), PERCENT, 'М'),
+                 ('Среднее время на карточку после звонка', _minutes(totals['avg_wrapup_sec']), None, 'Н')]
+    rows += [('Запросов в другие отделы', requests['total'], None, 'О'),
+             ('Из них без решения', requests['active'], None, 'П'),
+             ('Среднее время до первого ответа отдела', _minutes(requests['avg_first_reply_sec']), None, 'Р')]
+    return rows
+
+
+def _summary_value(cell, value, number_format, muted=False):
+    cell.value = value if value is not None else '—'
+    if number_format and value is not None:
+        cell.number_format = number_format
+    cell.alignment = Alignment(horizontal='right')
+    if muted:
+        cell.font = MUTED_FONT
+
+
+def _summary_line(sheet, row, letter, label, value, number_format, split, note=''):
+    """Строка «Сводки»: буква, подпись, «Всего», столбцы веток (split — ([…], формат) или None — прочерк)."""
+    sheet.cell(row=row, column=1, value=letter or None).font = BOLD
+    sheet.cell(row=row, column=2, value=label)
+    _summary_value(sheet.cell(row=row, column=3), value, number_format)
+    values, split_format = split if split else ([None] * len(rules.AUDIENCES), None)
+    for offset, item in enumerate(values):
+        _summary_value(sheet.cell(row=row, column=4 + offset), item, split_format, muted=not split)
+    if note:
+        sheet.cell(row=row, column=SUMMARY_NOTE_COLUMN, value=note).alignment = WRAP_TOP
+
+
+def _summary_section(sheet, row, title, note=''):
+    """Заголовок блока «Сводки» — серой строкой во всю ширину."""
+    for column in range(1, SUMMARY_NOTE_COLUMN + 1):
+        sheet.cell(row=row, column=column).fill = TOTAL_FILL
+    sheet.cell(row=row, column=2, value=title).font = BOLD
+    if note:
+        sheet.cell(row=row, column=SUMMARY_NOTE_COLUMN, value=note).font = NOTE_FONT
+
+
+def _summary_sheet(sheet, data, channels, *, department_name, date_from, date_to):
+    """«Сводка»: строки с буквами (на них ссылаются доли других листов), столбцы «Всего» и ветки «кто
+    обращается»; без фильтра «Линия / Чаты» и при обращениях в обоих каналах — ниже блоки «Линия» и «Чаты»
+    (channels — {канал: queries.report})."""
+    _widths(sheet, (6, 52, 12, 12, 12, 13, 90))
+    sheet.cell(row=1, column=1, value=_clean('Карточка клиента — %s' % (department_name or ''))).font = TITLE_FONT
+    sheet.cell(row=2, column=1, value='Период: %s – %s' % (date_from.strftime('%d.%m.%Y'),
+                                                           date_to.strftime('%d.%m.%Y')))
+    _header(sheet, 4, SUMMARY_HEAD)
+    sheet.freeze_panes = 'C5'
+    split = audience_columns(data)
+    busy = [channel for channel in rules.CHANNELS
+            if int(((channels or {}).get(channel) or {}).get('totals', {}).get('calls') or 0) > 0]
+    both = len(busy) == len(rules.CHANNELS)
+    row = 5
+    if both:
+        _summary_section(sheet, row, 'Линия и чаты вместе')
+        row += 1
+    for letter, label, value, number_format, note in summary_rows(data):
+        _summary_line(sheet, row, letter, label, value, number_format, split.get(letter), note)
+        row += 1
+    if channels and not both:
+        # Один канал за период — блоки повторили бы строки выше: говорим одной строкой, какой это канал.
+        empty = [rules.CHANNEL_LABELS[channel].lower() for channel in rules.CHANNELS if channel not in busy]
+        if busy and empty:
+            sheet.cell(row=row + 1, column=2, value='За период обращений только по каналу «%s»: %s — нет.' % (
+                rules.CHANNEL_LABELS[busy[0]], ', '.join(empty))).font = NOTE_FONT
+        return
+    for channel in busy if both else ():
+        row += 1
+        part = channels[channel]
+        _summary_section(sheet, row, CHANNEL_SECTION_TITLES[channel])
+        row += 1
+        columns = audience_columns(part)
+        for label, value, number_format, letter in channel_rows(part, channel):
+            _summary_line(sheet, row, '', label, value, number_format, columns.get(letter) if letter else None)
+            row += 1
+
+
 def build_workbook(data, *, department_name, date_from, date_to, generated_by='', generated_at=None,
-                   pivots=None, card_list=None):
+                   pivots=None, card_list=None, channels=None):
     """Книга отчёта. date_to — последний день периода включительно. Возвращает поток.
 
-    pivots — queries.city_pivots (лист «Темы по городам»), card_list — queries.report_card_list
-    (лист «Список обращений»); без них этих листов нет."""
+    pivots — {канал: queries.city_pivots} (лист «Темы по городам»), card_list — queries.report_card_list
+    (лист «Список обращений»); без них этих листов нет. channels — {канал: queries.report}: блоки «Линия» и
+    «Чаты» «Сводки», когда выгрузка не по одному каналу."""
     workbook = Workbook()
     done = data['totals']['done']
     chats = has_chats(data)
@@ -392,21 +537,7 @@ def build_workbook(data, *, department_name, date_from, date_to, generated_by=''
     # ── Сводка ───────────────────────────────────────────────────────────────
     sheet = workbook.active
     sheet.title = SHEET_SUMMARY
-    _widths(sheet, (6, 52, 18, 90))
-    sheet.cell(row=1, column=1, value=_clean('Карточка клиента — %s' % (department_name or ''))).font = TITLE_FONT
-    sheet.cell(row=2, column=1, value='Период: %s – %s' % (date_from.strftime('%d.%m.%Y'),
-                                                           date_to.strftime('%d.%m.%Y')))
-    _header(sheet, 4, ('', 'Показатель', 'Значение', 'Как считается'))
-    for offset, (letter, label, value, number_format, note) in enumerate(summary_rows(data)):
-        row = 5 + offset
-        sheet.cell(row=row, column=1, value=letter).font = BOLD
-        sheet.cell(row=row, column=2, value=label)
-        cell = sheet.cell(row=row, column=3, value=value if value is not None else '—')
-        if number_format and value is not None:
-            cell.number_format = number_format
-        cell.alignment = Alignment(horizontal='right')
-        sheet.cell(row=row, column=4, value=note).alignment = WRAP_TOP
-    sheet.freeze_panes = 'A5'
+    _summary_sheet(sheet, data, channels, department_name=department_name, date_from=date_from, date_to=date_to)
 
     # ── Темы по городам ──────────────────────────────────────────────────────
     if pivots is not None:

@@ -1716,21 +1716,21 @@ class ClientCardsService:
 
     # ─── Отчёты (17.12.2026) ─────────────────────────────────────────────────
 
-    def topics_by_city(self, ctx, department_id, *, date_from, date_to, direction=None):
+    def topics_by_city(self, ctx, department_id, *, date_from, date_to, direction=None, channel=None):
         """«Тематика по городам» — обращения и запросы (для главы Тез КЦ): руководителю отдела."""
         if not access.can_manage(ctx, department_id):
             raise CardError('Отчёт отдела вам не открыт', 'CLIENT_CARDS_FORBIDDEN', 403)
         with self._cursor() as cursor:
             return queries.topics_by_city(cursor, department_id, date_from=date_from, date_to=date_to,
-                                          direction=direction)
+                                          direction=direction, channel=channel)
 
-    def corrections(self, ctx, department_id, *, date_from, date_to, direction=None):
+    def corrections(self, ctx, department_id, *, date_from, date_to, direction=None, channel=None):
         """«Ошибки в категориях» — что ООЗ исправила за операторами (тренинг): руководителю отдела."""
         if not access.can_manage(ctx, department_id):
             raise CardError('Отчёт отдела вам не открыт', 'CLIENT_CARDS_FORBIDDEN', 403)
         with self._cursor() as cursor:
             return queries.corrections_report(cursor, department_id, date_from=date_from, date_to=date_to,
-                                              direction=direction)
+                                              direction=direction, channel=channel)
 
     def requests_registry(self, ctx, department_id, *, search=None, stage=None, status=None, filters=None,
                           sort=None, limit=rules.REGISTRY_LIMIT):

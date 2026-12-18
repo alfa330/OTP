@@ -128,6 +128,8 @@ export default function ClientCardsView({ apiBaseUrl, withAccessTokenHeader, sho
     const canReport = reportViews === undefined || reportViews.length > 0;
     // Сервер понимает фильтр «Входящие / Исходящие» и причины исходящих звонков (18.12.2026).
     const directionsOn = Array.isArray(boot?.directions);
+    // …и фильтр отчёта «Линия / Чаты» с плитками по водителям, клиентам и третьим лицам (18.12.2026).
+    const channelsOn = Array.isArray(boot?.channels);
     const tabs = useMemo(() => [
         { value: 'requests', label: 'Запросы', count: boot?.unread_requests || undefined },
         canJournal && { value: 'journal', label: 'Обращения' },
@@ -223,7 +225,8 @@ export default function ClientCardsView({ apiBaseUrl, withAccessTokenHeader, sho
                             onOpenRequest={(id) => { setFocus(id); chooseTab('requests'); }} />
             )}
             {!notifyOpen && active === 'report' && canReport && (
-                <ReportTab api={api} departmentId={departmentId} toast={toast} directions={directionsOn} views={reportViews}
+                <ReportTab api={api} departmentId={departmentId} toast={toast} directions={directionsOn} channels={channelsOn}
+                           views={reportViews}
                            onOpenRequest={(id) => { setFocus(id); chooseTab('requests'); }} />
             )}
             {!notifyOpen && active === 'settings' && settingsTab && (

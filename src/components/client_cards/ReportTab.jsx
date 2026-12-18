@@ -9,7 +9,8 @@
  * «Тематика по городам», «Реестр запросов» (для главы ООЗ) и «Ошибки в категориях» — ReportViews.jsx
  * (владелец, 17–18.12.2026). Какие отчёты человеку открыты, решает сервер (boot.report_views):
  * руководителю — все, ведущему запросы без руководства (глава ООЗ) — один реестр, без переключателя.
- * Период, «Какие звонки» и выгрузка в Excel — общие для всех отчётов, выбранный отчёт запоминается.
+ * Период, «Линия / Чаты», «Какие звонки» и выгрузка в Excel — общие для всех отчётов, выбранный отчёт
+ * запоминается. Над причинами «Обращений» — плитки по водителям, клиентам и третьим лицам (18.12.2026).
  */
 import React, { useMemo, useState } from 'react';
 import { BarChart3, ChevronDown, Download, Loader2 } from 'lucide-react';
@@ -20,9 +21,8 @@ import { IosSegmented, iosBtnSecondary, iosCard, iosGroupLabel } from '../ui/ios
 import { saveBlobResponse } from './download';
 import { CitiesReport, CorrectionsReport, RegistryReport, Tile, useReport } from './ReportViews';
 import {
-    DIRECTION_FILTERS, NO_ACCOUNT_LABEL as NO_ACCOUNT, almatyToday, errorText, fmtSeconds, fmtShare, periodPreset,
-    reportReasonGroups,
-    reportReasonRows,
+    AUDIENCE_GROUP_LABELS, CHANNEL_FILTERS, DIRECTION_FILTERS, NO_ACCOUNT_LABEL as NO_ACCOUNT, almatyToday, errorText,
+    fmtSeconds, fmtShare, periodPreset, reportReasonGroups, reportReasonRows,
 } from './cardRules';
 import { periodPresets } from './JournalTab';
 import { EmptyState, Spinner } from './ui';
@@ -61,6 +61,19 @@ const TableHead = ({ first, shareHint }) => (
         <span className="hidden sm:block" />
         <span className="text-right">Карточек</span>
         <span className="flex items-center justify-end whitespace-nowrap">Доля<InfoHint side="left" className="ml-1.5 align-middle" text={shareHint} /></span>
+    </div>
+);
+
+/* Плитки по веткам «кто обращается» (владелец, 18.12.2026: «деление между клиентами, водителями и посторонним
+   обращением»): заполненные карточки по ветке причины — как в «Причинах обращений». Три плитки во всю ширину ряда. */
+const AudienceTiles = ({ audiences, done }) => (
+    <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+        {audiences.map((item) => (
+            <Tile key={item.audience} label={AUDIENCE_GROUP_LABELS[item.audience] || item.audience} value={item.done}
+                  sub={item.done ? [`${fmtShare(item.done, done)} от заполненных`, `людей ${item.people}`,
+                      item.requests ? `запросов ${item.requests}` : ''].filter(Boolean).join(' · ') : ''}
+                  hint="Заполненные карточки с причиной из этой ветки — как в «Причинах обращений». Карточка с причинами двух веток входит в обе. Незаполненные — только в общих плитках: причины у них нет." />
+        ))}
     </div>
 );
 
@@ -104,7 +117,7 @@ function CardsReport({ api, params, toast, onTotals }) {
             <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
                 {chats ? (
                     <Tile label="Обращений" value={totals.calls}
-                          sub={`входящих ${totals.incoming} · исходящих ${totals.outgoing} · из чатов ${chats}`}
+                          sub={params.channel === 'chat' ? '' : `входящих ${totals.incoming} · исходящих ${totals.outgoing} · из чатов ${chats}`}
                           hint="Звонки, по которым телефон открыл карточку, и переписки «Чатов Тез», в которых оператор начал карточку. Звонки без разговора и без записи и нетронутые карточки чатов не считаются." />
                 ) : (
                     <Tile label="Звонков" value={totals.calls} sub={`входящих ${totals.incoming} · исходящих ${totals.outgoing}`}
@@ -125,6 +138,7 @@ function CardsReport({ api, params, toast, onTotals }) {
                       sub={totals.late ? `${fmtShare(totals.late, done)} от заполненных` : ''}
                       hint="Карточка сохранена после того, как вышло время постобработки. Доля = позже срока ÷ заполнено." />
             </div>
+            {Array.isArray(data.audiences) && <AudienceTiles audiences={data.audiences} done={done} />}
 
             <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
                 <section className="space-y-1.5">
@@ -262,19 +276,27 @@ const readStoredView = () => {
     }
 };
 
-export default function ReportTab({ api, departmentId, toast, directions = false, views = LEGACY_VIEWS, onOpenRequest = null }) {
+export default function ReportTab({ api, departmentId, toast, directions = false, channels = false, views = LEGACY_VIEWS,
+    onOpenRequest = null }) {
     const options = useMemo(() => REPORT_VIEWS.filter((item) => views.includes(item.value)), [views]);
     const [view, setView] = useState(readStoredView);
     const active = options.some((item) => item.value === view) ? view : options[0]?.value;
     const [range, setRange] = useState(() => periodPreset('month', almatyToday()));
     // Входящие и исходящие звонки (18.12.2026) — фильтром на все отчёты и выгрузки; '' — все.
     const [direction, setDirection] = useState('');
+    // Линия и чаты (18.12.2026: «так же чаты/линия отдельно») — тоже на все отчёты и выгрузки; '' — оба.
+    const [channel, setChannel] = useState('');
     const [exporting, setExporting] = useState(false);
     // Звонков в отчёте «Обращения»: без них выгружать нечего (null — ещё не посчитан).
     const [cardsCalls, setCardsCalls] = useState(null);
 
     const params = useMemo(() => ({ department_id: departmentId, from: range.from, to: range.to,
-        direction: direction || undefined }), [departmentId, range, direction]);
+        direction: direction || undefined, channel: channel || undefined }), [departmentId, range, direction, channel]);
+    // У переписки направления нет — она входящая: с «Чатами» фильтр «Входящие / Исходящие» убирается.
+    const chooseChannel = (value) => {
+        setChannel(value);
+        if (value === 'chat') setDirection('');
+    };
 
     const chooseView = (value) => {
         setView(value);
@@ -317,7 +339,11 @@ export default function ReportTab({ api, departmentId, toast, directions = false
                 <div className="flex flex-wrap items-center gap-2">
                     <IosDateRangePicker from={range.from} to={range.to} max={almatyToday()} presets={periodPresets()}
                                         onChange={({ from, to }) => { if (from && to) setRange({ from, to }); }} />
-                    {directions && (
+                    {channels && (
+                        <IosSegmented value={channel} options={CHANNEL_FILTERS} onChange={chooseChannel} ariaLabel="Линия или чаты"
+                                      className="h-9" />
+                    )}
+                    {directions && channel !== 'chat' && (
                         <IosSegmented value={direction} options={DIRECTION_FILTERS} onChange={setDirection} ariaLabel="Какие звонки"
                                       className="h-9" />
                     )}

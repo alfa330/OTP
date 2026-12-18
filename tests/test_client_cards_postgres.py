@@ -3542,6 +3542,88 @@ def test_chat_cards_count_once_started(world):
 
 
 
+def test_report_channels_and_audiences(api):
+    """«Линия / Чаты» и ветки «кто обращается» (владелец, 18.12.2026: «деление между клиентами, водителями и
+    посторонним обращением именно по сводкам, так же чаты/линия отдельно»): отчёт и его фильтр, плитки по
+    веткам, выгрузка — «Сводка» со столбцами веток и блоками линии и чатов, сводные — по каналам."""
+    w = api.w
+    anna = w.ctx(ANNA)
+    _calls(w, ANNA, 2, topic=w.no_orders, start_key=0, city='Алматы')
+    chat_card = w.svc.open_chat(anna, phone=PHONE, chat_key=CHAT_A)['card']['id']
+    _fill(w, anna, chat_card)
+    w.svc.complete_card(anna, chat_card)
+    assert api.post('/requests', json={'card_id': chat_card, 'body': 'Из чата: нет заказов'})[0] == 201
+    with w.db._get_cursor() as cursor:
+        test_call = queries.create_category(cursor, TEZ, title='Тестовый звонок', parent_id=None,
+                                            audience=rules.AUDIENCE_THIRD, by=HEAD, now=w.clock())
+    third = w.svc.open_call(anna, phone='77019990021', direction='in', call_key='third-1')['card']['id']
+    w.svc.call_event(anna, third, 'answered')
+    w.svc.mark_no_account(anna, third)
+    w.svc.save_card(anna, third, {'topics': [{'category_id': test_call}]})
+    w.svc.call_event(anna, third, 'ended')
+    w.svc.complete_card(anna, third)
+
+    day = datetime(2026, 11, 12)
+    period = dict(date_from=day, date_to=day + timedelta(days=1))
+    with w.db._get_cursor() as cursor:
+        both = queries.report(cursor, TEZ, **period)
+        line = queries.report(cursor, TEZ, channel=rules.CHANNEL_LINE, **period)
+        chat = queries.report(cursor, TEZ, channel=rules.CHANNEL_CHAT, **period)
+        inbound_line = queries.report(cursor, TEZ, direction=rules.DIRECTION_IN, channel=rules.CHANNEL_LINE, **period)
+    assert (both['totals']['calls'], line['totals']['calls'], chat['totals']['calls']) == (4, 3, 1)
+    assert (line['totals']['chats'], chat['totals']['chats'], inbound_line['totals']['calls']) == (0, 1, 3)
+    # Запрос — в канале своей карточки.
+    assert (both['requests']['total'], line['requests']['total'], chat['requests']['total']) == (1, 0, 1)
+    assert [item['audience'] for item in both['audiences']] == list(rules.AUDIENCES)
+    by = {item['audience']: item for item in both['audiences']}
+    assert [(by[key]['done'], by[key]['people'], by[key]['requests']) for key in rules.AUDIENCES] == [
+        (3, 3, 1), (0, 0, 0), (1, 1, 0)]
+    assert {item['audience']: item['done'] for item in chat['audiences']} == {'driver': 1, 'client': 0, 'third': 0}
+
+    boot = api.get('', user=HEAD)[1]
+    assert boot['channels'] == ['line', 'chat']
+    status, data = api.get('/report?from=2026-11-12&to=2026-11-12&channel=chat', user=HEAD)
+    assert status == 200 and data['totals']['calls'] == 1 and len(data['audiences']) == 3
+    # «Реестр запросов», «Тематика по городам», «Ошибки в категориях» — тем же фильтром.
+    assert len(api.get('/report/requests?from=2026-11-12&to=2026-11-12&channel=chat', user=HEAD)[1]['items']) == 1
+    assert api.get('/report/requests?from=2026-11-12&to=2026-11-12&channel=line', user=HEAD)[1]['items'] == []
+    assert api.get('/report/cities?from=2026-11-12&to=2026-11-12&channel=line', user=HEAD)[1]['requests']['total'] == 0
+    assert api.get('/report/corrections?from=2026-11-12&to=2026-11-12&channel=chat', user=HEAD)[0] == 200
+
+    status, response = api.get('/report/export?from=2026-11-12&to=2026-11-12', user=HEAD)
+    assert status == 200
+    book = load_workbook(BytesIO(response.get_data()))
+    summary = [list(row) for row in book[report.SHEET_SUMMARY].iter_rows(min_row=4, values_only=True)]
+    assert summary[0][:6] == [None, 'Показатель', 'Всего', 'Водители', 'Клиенты', 'Третьи лица']
+    labels = [row[1] for row in summary]
+    assert labels[1] == 'Линия и чаты вместе'
+    lettered = {row[0]: row for row in summary if row[0]}
+    assert lettered['Б'][2:6] == [4, 3, 0, 1] and lettered['А'][3:6] == ['—', '—', '—']
+    assert lettered['О'][2:6] == [1, 1, 0, 0]
+    line_at, chat_at = labels.index(report.CHANNEL_SECTION_TITLES['line']), labels.index(report.CHANNEL_SECTION_TITLES['chat'])
+    assert line_at < chat_at
+    assert summary[line_at + 1][1:3] == ['Звонков с карточкой', 3] and summary[line_at + 2][1:6] == [
+        'Заполнено карточек', 3, 2, 0, 1]
+    assert summary[chat_at + 1][1:3] == ['Обращений из чатов', 1] and summary[chat_at + 2][2:6] == [1, 1, 0, 0]
+    # У переписки нет конца звонка: срока и времени на карточку в блоке чатов нет.
+    chat_labels = [row[1] for row in summary[chat_at + 1:]]
+    assert 'Сохранено позже срока' not in chat_labels and 'Среднее время на карточку после звонка' not in chat_labels
+    themes = [[cell for cell in row if cell is not None] for row in book[report.SHEET_CITY_THEMES].iter_rows(values_only=True)]
+    line_section = themes.index([report.CHANNEL_SECTION_TITLES['line']])
+    chat_section = themes.index([report.CHANNEL_SECTION_TITLES['chat']])
+    assert line_section < chat_section
+    assert ['Основные темы — третьи лица'] in themes[line_section:chat_section]
+    topic_at = themes.index(['Тематика запросов — водители'])
+    assert topic_at > chat_section and themes[topic_at + 2] == ['Не приходят заказы', 1, 1]
+
+    # Выгрузка одного канала — в названии файла и без блоков каналов.
+    status, response = api.get('/report/export?from=2026-11-12&to=2026-11-12&channel=chat', user=HEAD)
+    assert 'Тез КЦ · чаты 12.11.2026' in unquote(response.headers['Content-Disposition'])
+    summary = [list(row) for row in load_workbook(BytesIO(response.get_data()))[report.SHEET_SUMMARY].iter_rows(
+        min_row=5, values_only=True)]
+    assert summary[0][0] == 'А' and summary[0][2] == 1
+    assert report.CHANNEL_SECTION_TITLES['line'] not in [row[1] for row in summary]
+
 def test_request_from_chat_card_is_whatsapp_not_a_call(world):
     """Запрос из карточки переписки: в базе и в API партнёра источник — 'card', а группа отдела, выгрузка
     и фильтр списка называют его «WhatsApp», не «Звонок» и не «Чат Тез»."""

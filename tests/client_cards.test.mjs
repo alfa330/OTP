@@ -14,6 +14,7 @@ import {
   topicLabel, topicsOfAudience, topicsPayload,
   uploadsProblem, wrapupLeft,
   isMine, requestBadge, requestTitle,
+  AUDIENCE_GROUP_LABELS, CHANNEL_FILTERS,
   EMPTY_REQUEST_FILTERS, KIND_FILTERS, REQUEST_SORTS, activeFilterCount, appendRows, applyRequest, matchesStage,
   mergeRows, pageCursor, requestListParams, requestPerson, shiftCounts, shortTopic, stageFilters, stageParams,
 } from '../src/components/client_cards/cardRules.js';
@@ -1193,12 +1194,31 @@ test('18.12: фильтр направления и причины исходя�
   for (const file of ['RequestsList.jsx', 'JournalTab.jsx', 'AnalyticsTab.jsx', 'ReportTab.jsx']) {
     const text = source(`../src/components/client_cards/${file}`);
     assert.match(text, /directions = false/, file);
-    assert.match(text, /\{directions && \(\s*(<div[^>]*>\s*)?<IosSegmented value=\{(filters\.)?direction\}/, file);
+    // В «Отчёте» с «Чатами» фильтр направления убирается: у переписки направления нет.
+    assert.match(text, /\{directions(?: && channel !== 'chat')? && \(\s*(<div[^>]*>\s*)?<IosSegmented value=\{(filters\.)?direction\}/, file);
   }
   const settings = source('../src/components/client_cards/SettingsTab.jsx');
   assert.match(settings, /const directionsOn = Array\.isArray\(boot\.directions\)/);
   assert.match(settings, /\{directionsOn && \(\s*<Section title="Причины исходящих звонков"/);
   assert.match(settings, /title=\{directionsOn \? 'Причины входящих звонков' : 'Причины обращений'\}/);
+});
+
+test('18.12: «Линия / Чаты» и плитки по водителям, клиентам и третьим лицам — только у сервера, который их понимает', () => {
+  // Владелец: «деление между клиентами, водителями и посторонним обращением именно по сводкам, так же чаты/линия отдельно».
+  const view = source('../src/components/client_cards/ClientCardsView.jsx');
+  assert.match(view, /const channelsOn = Array\.isArray\(boot\?\.channels\)/);
+  assert.match(view, /<ReportTab[^>]*channels=\{channelsOn\}/);
+  const tab = source('../src/components/client_cards/ReportTab.jsx');
+  assert.match(tab, /channels = false/);
+  assert.match(tab, /\{channels && \(\s*<IosSegmented value=\{channel\} options=\{CHANNEL_FILTERS\}/);
+  // Канал — параметром всем отчётам и выгрузкам; с «Чатами» направление сбрасывается.
+  assert.match(tab, /channel: channel \|\| undefined/);
+  assert.match(tab, /if \(value === 'chat'\) setDirection\(''\)/);
+  // Плитки веток — только когда сервер их прислал.
+  assert.match(tab, /Array\.isArray\(data\.audiences\) && <AudienceTiles audiences=\{data\.audiences\} done=\{done\} \/>/);
+  assert.deepEqual(CHANNEL_FILTERS.map((item) => item.value), ['', 'line', 'chat']);
+  assert.deepEqual(CHANNEL_FILTERS.map((item) => item.label), ['Все', 'Линия', 'Чаты']);
+  assert.deepEqual(Object.values(AUDIENCE_GROUP_LABELS), ['Водители', 'Клиенты', 'Третьи лица']);
 });
 
 test('18.12: новая причина и подтема сохраняются сами — по Enter и когда поле покинули, без кнопки', () => {

@@ -1446,6 +1446,9 @@ def _requests_where(department_ids, *, author_id=None, search=None, filters=None
     if filters.get('direction') in rules.DIRECTIONS:
         params['direction'] = filters['direction']
         where.append("r.direction = %(direction)s")
+    if filters.get('channel') in rules.CHANNELS:
+        # «Линия / Чаты» отчёта (18.12.2026) — для «Реестра запросов».
+        where.append(_request_channel_sql('r', filters['channel']))
     text = str(search or '').strip()
     if text:
         digits = ''.join(ch for ch in text if ch.isdigit())
@@ -2341,19 +2344,37 @@ def _card_direction_where(params, direction):
     return "c.direction = ANY(%(card_directions)s)"
 
 
-def _period_where(params, direction=None):
-    """_PERIOD_WHERE отчёта — и только одно направление звонков, если оно задано (18.12.2026)."""
+def _period_where(params, direction=None, channel=None):
+    """_PERIOD_WHERE отчёта — и только одно направление звонков, если оно задано (18.12.2026); channel —
+    только линия или только чаты (rules.CHANNELS, 18.12.2026)."""
+    where = _PERIOD_WHERE
     if direction in rules.DIRECTIONS:
-        return _PERIOD_WHERE + "       AND " + _card_direction_where(params, direction) + "\n"
-    return _PERIOD_WHERE
+        where += "       AND " + _card_direction_where(params, direction) + "\n"
+    if channel in rules.CHANNELS:
+        params['card_channel'] = list(rules.channel_directions(channel))
+        where += "       AND c.direction = ANY(%(card_channel)s)\n"
+    return where
 
 
-def _request_direction(params, direction=None):
-    """Условие на направление запросов отчёта (r.direction) или пусто."""
+def _request_channel_sql(alias, channel):
+    """Условие на канал запроса alias: чаты — из чата Тез по API партнёра или из карточки переписки,
+    линия — остальные (из карточки звонка). Пусто — оба канала."""
+    if channel not in rules.CHANNELS:
+        return ''
+    chat = ("(COALESCE({a}.source, 'card') <> 'card' OR EXISTS (SELECT 1 FROM client_cards cc"
+            " WHERE cc.id = {a}.card_id AND cc.direction = 'chat'))").format(a=alias)
+    return chat if channel == rules.CHANNEL_CHAT else 'NOT ' + chat
+
+
+def _request_direction(params, direction=None, channel=None):
+    """Условие на направление (r.direction) и канал запросов отчёта или пусто."""
+    sql = ""
     if direction in rules.DIRECTIONS:
         params['direction'] = direction
-        return " AND r.direction = %(direction)s"
-    return ""
+        sql += " AND r.direction = %(direction)s"
+    if channel in rules.CHANNELS:
+        sql += " AND " + _request_channel_sql('r', channel)
+    return sql
 # Сколько секунд ушло на карточку после конца звонка, и сдана ли она позже срока
 # постобработки. Карточку, сохранённую ещё во время разговора, в среднее не берём.
 _WRAPUP_AVG = """AVG(EXTRACT(EPOCH FROM (c.completed_at - c.ended_at)))
@@ -2428,7 +2449,7 @@ def topic_city_table(rows, index):
             'total': len({item for _node, item, _city in known}), 'unknown': unknown, 'tree': level(None)}
 
 
-def topics_by_city(cursor, department_id, *, date_from, date_to, direction=None):
+def topics_by_city(cursor, department_id, *, date_from, date_to, direction=None, channel=None):
     """Отчёт «Тематика по городам» (владелец, 17.12.2026, для главы Тез КЦ): обращения и запросы
     за период [date_from, date_to) — причина × город.
 
@@ -2442,19 +2463,19 @@ def topics_by_city(cursor, department_id, *, date_from, date_to, direction=None)
         SELECT DISTINCT """ + _CHOSEN + """, c.id, COALESCE(c.city, '')
           FROM client_cards c
           JOIN client_card_topics t ON t.card_id = c.id
-    """ + _period_where(params, direction) + " AND c.status = 'done'", params)
+    """ + _period_where(params, direction, channel) + " AND c.status = 'done'", params)
     cards = [(int(node), int(card), city) for node, card, city in cursor.fetchall()]
     cursor.execute("""
         SELECT COALESCE(r.topic_subcategory_id, r.topic_category_id), r.id, COALESCE(r.city, '')
           FROM client_card_requests r
          WHERE r.department_id = %(dep)s AND r.created_at >= %(from)s AND r.created_at < %(to)s
-    """ + _request_direction(params, direction), params)
+    """ + _request_direction(params, direction, channel), params)
     requests = [(int(node) if node is not None else None, int(request), city)
                 for node, request, city in cursor.fetchall()]
     return {'cards': topic_city_table(cards, index), 'requests': topic_city_table(requests, index)}
 
 
-def city_pivots(cursor, department_id, *, date_from, date_to, direction=None):
+def city_pivots(cursor, department_id, *, date_from, date_to, direction=None, channel=None):
     """Лист «Темы по городам» выгрузки отчёта (владелец, 18.12.2026: «1 блок — все основные темы в
     разбивке по городам по убыванию, 2 блок — тематики запросов в разбивке по городам по убыванию»).
 
@@ -2469,7 +2490,7 @@ def city_pivots(cursor, department_id, *, date_from, date_to, direction=None):
                     ELSE COALESCE(c.city, '') END
           FROM client_cards c
           JOIN client_card_topics t ON t.card_id = c.id
-    """ + _period_where(params, direction) + " AND c.status = 'done'", params)
+    """ + _period_where(params, direction, channel) + " AND c.status = 'done'", params)
     cards = [(int(node), int(card), city) for node, card, city in cursor.fetchall()]
     cursor.execute("""
         SELECT COALESCE(r.topic_subcategory_id, r.topic_category_id), r.id,
@@ -2480,7 +2501,7 @@ def city_pivots(cursor, department_id, *, date_from, date_to, direction=None):
           FROM client_card_requests r
           LEFT JOIN client_card_accounts a ON a.id = r.account_id
          WHERE r.department_id = %(dep)s AND r.created_at >= %(from)s AND r.created_at < %(to)s
-    """ + _request_direction(params, direction), params)
+    """ + _request_direction(params, direction, channel), params)
     requests = [(int(node) if node is not None else None, int(request), city)
                 for node, request, city in cursor.fetchall()]
     themes, themes_unknown = rules.city_pivot(cards, index, roots=True)
@@ -2488,12 +2509,13 @@ def city_pivots(cursor, department_id, *, date_from, date_to, direction=None):
     return {'themes': themes, 'topics': topics, 'themes_unknown': themes_unknown, 'topics_unknown': topics_unknown}
 
 
-def report_card_list(cursor, department_id, *, date_from, date_to, direction=None, limit=rules.REPORT_LIST_LIMIT):
+def report_card_list(cursor, department_id, *, date_from, date_to, direction=None, channel=None,
+                     limit=rules.REPORT_LIST_LIMIT):
     """Лист «Список обращений» выгрузки отчёта (владелец, 18.12.2026: «в отчётах не имеется номеров
     телефонов»): все обращения периода, что считает «Сводка» (А), — с номером, аккаунтом, городом и
     причинами; незаполненные тоже. (карточки по времени, {id аккаунта: подпись}, ветки причин, обрезан ли)."""
     params = {'dep': int(department_id), 'from': date_from, 'to': date_to, 'limit': int(limit) + 1}
-    cursor.execute("SELECT " + _CARD_SELECT + " FROM client_cards c" + _period_where(params, direction)
+    cursor.execute("SELECT " + _CARD_SELECT + " FROM client_cards c" + _period_where(params, direction, channel)
                    + " ORDER BY c.created_at, c.id LIMIT %(limit)s", params)
     cards = [_card(row) for row in cursor.fetchall()]
     truncated = len(cards) > int(limit)
@@ -2503,7 +2525,7 @@ def report_card_list(cursor, department_id, *, date_from, date_to, direction=Non
     return cards, names, audiences, truncated
 
 
-def corrections_report(cursor, department_id, *, date_from, date_to, limit=2000, direction=None):
+def corrections_report(cursor, department_id, *, date_from, date_to, limit=2000, direction=None, channel=None):
     """Отчёт «Ошибки в категориях» (владелец, 17.12.2026): какие причины ООЗ исправила за
     операторами за период — для тренинга. {items, operators, pairs, total}.
 
@@ -2511,11 +2533,16 @@ def corrections_report(cursor, department_id, *, date_from, date_to, limit=2000,
     pairs — частые пары «выбрал → исправили на»."""
     params = {'dep': int(department_id), 'from': date_from, 'to': date_to, 'limit': int(limit)}
     period = " WHERE c.department_id = %(dep)s AND c.corrected_at >= %(from)s AND c.corrected_at < %(to)s"
-    own_requests = _request_direction(params, direction)
-    if own_requests:
-        # Исправление — у запроса: направление его звонка (18.12.2026).
-        period += (" AND EXISTS (SELECT 1 FROM client_card_requests dr"
-                   " WHERE dr.id = c.request_id AND dr.direction = %(direction)s)")
+    own_requests = _request_direction(params, direction, channel)
+    request_where = []
+    if direction in rules.DIRECTIONS:
+        request_where.append("dr.direction = %(direction)s")
+    if channel in rules.CHANNELS:
+        request_where.append(_request_channel_sql('dr', channel))
+    if request_where:
+        # Исправление — у запроса: направление его звонка и канал (18.12.2026).
+        period += (" AND EXISTS (SELECT 1 FROM client_card_requests dr WHERE dr.id = c.request_id AND "
+                   + " AND ".join(request_where) + ")")
     cursor.execute("""
         SELECT c.id, c.request_id, c.operator_id, COALESCE(c.operator_name, ''), COALESCE(c.from_title, ''),
                c.to_title, COALESCE(c.corrected_by_name, ''), c.corrected_at
@@ -2563,7 +2590,7 @@ def corrections_report(cursor, department_id, *, date_from, date_to, limit=2000,
             'requests_total': int(requests_total or 0), 'authors_total': int(authors_total or 0)}
 
 
-def report(cursor, department_id, *, date_from, date_to, direction=None):
+def report(cursor, department_id, *, date_from, date_to, direction=None, channel=None):
     """Отчёт по обращениям за период [date_from, date_to) — причины всех уровней, города.
 
     Считаются звонки, которые состоялись (не void). В разрезах по причинам и городам —
@@ -2573,8 +2600,9 @@ def report(cursor, department_id, *, date_from, date_to, direction=None):
     без двойного счёта (reason_tree).
     """
     params = {'dep': int(department_id), 'from': date_from, 'to': date_to}
-    # 18.12.2026: отчёт входящих и исходящих — раздельно (direction), без него — оба вместе.
-    period = _period_where(params, direction)
+    # 18.12.2026: отчёт входящих и исходящих — раздельно (direction), линии и чатов — раздельно (channel),
+    # без них — всё вместе.
+    period = _period_where(params, direction, channel)
 
     cursor.execute("""
         SELECT COUNT(*),
@@ -2648,10 +2676,46 @@ def report(cursor, department_id, *, date_from, date_to, direction=None):
                    FILTER (WHERE r.first_reply_at IS NOT NULL)
           FROM client_card_requests r
          WHERE r.department_id = %(dep)s AND r.created_at >= %(from)s AND r.created_at < %(to)s
-    """ + _request_direction(params, direction), params)
+    """ + _request_direction(params, direction, channel), params)
     row = cursor.fetchone()
     requests = {'total': int(row[0] or 0), 'active': int(row[1] or 0),
                 'avg_first_reply_sec': _seconds(row[2])}
 
     return {'totals': totals, 'categories': categories_list, 'cities': cities, 'days': days,
-            'operators': operators, 'requests': requests}
+            'operators': operators, 'requests': requests,
+            'audiences': audience_totals(cursor, params, period, direction, channel)}
+
+
+def audience_totals(cursor, params, period, direction=None, channel=None):
+    """Отчёт по веткам «кто обращается» (владелец, 18.12.2026: «деление между клиентами, водителями и
+    посторонним обращением»): [{audience, done, people, late, avg_wrapup_sec, requests, requests_active,
+    avg_first_reply_sec}] — всегда три ветки rules.AUDIENCES, по порядку.
+
+    Ветка — у причины заполненной карточки (как лист «Причины»): у незаполненной причины нет, она только
+    в итогах. Карточка с причинами двух веток входит в обе. Запрос — по ветке своей причины."""
+    cursor.execute("""
+        SELECT a.audience, COUNT(*), COUNT(DISTINCT """ + _PERSON + """), """ + _LATE_COUNT + """,
+               """ + _WRAPUP_AVG + """
+          FROM client_cards c
+          JOIN (SELECT DISTINCT t.card_id, cat.audience
+                  FROM client_card_topics t
+                  JOIN client_card_categories cat ON cat.id = t.category_id) a ON a.card_id = c.id
+    """ + period + " AND c.status = 'done' GROUP BY a.audience", params)
+    cards = {row[0]: row for row in cursor.fetchall()}
+    cursor.execute("""
+        SELECT cat.audience, COUNT(*), COUNT(*) FILTER (WHERE r.status IN ('open', 'answered')),
+               AVG(EXTRACT(EPOCH FROM (r.first_reply_at - r.created_at))) FILTER (WHERE r.first_reply_at IS NOT NULL)
+          FROM client_card_requests r
+          JOIN client_card_categories cat ON cat.id = r.topic_category_id
+         WHERE r.department_id = %(dep)s AND r.created_at >= %(from)s AND r.created_at < %(to)s
+    """ + _request_direction(params, direction, channel) + " GROUP BY cat.audience", params)
+    requests = {row[0]: row for row in cursor.fetchall()}
+    result = []
+    for audience in rules.AUDIENCES:
+        card = cards.get(audience) or (audience, 0, 0, 0, None)
+        request = requests.get(audience) or (audience, 0, 0, None)
+        result.append({'audience': audience, 'done': int(card[1] or 0), 'people': int(card[2] or 0),
+                       'late': int(card[3] or 0), 'avg_wrapup_sec': _seconds(card[4]),
+                       'requests': int(request[1] or 0), 'requests_active': int(request[2] or 0),
+                       'avg_first_reply_sec': _seconds(request[3])})
+    return result

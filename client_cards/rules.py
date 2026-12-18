@@ -103,6 +103,9 @@ NO_ACCOUNT_LABEL = 'Аккаунта нет'
 AUDIENCE_THIRD = 'third'
 AUDIENCES = (KIND_DRIVER, KIND_CLIENT, AUDIENCE_THIRD)
 AUDIENCE_LABELS = {KIND_DRIVER: 'Водитель', KIND_CLIENT: 'Клиент', AUDIENCE_THIRD: 'Третье лицо'}
+# Столбцы и плитки отчёта «кто обращается» (владелец, 18.12.2026: «деление между клиентами, водителями и
+# посторонним обращением»): по ветке причины заполненной карточки, как лист «Причины».
+AUDIENCE_GROUP_LABELS = {KIND_DRIVER: 'Водители', KIND_CLIENT: 'Клиенты', AUDIENCE_THIRD: 'Третьи лица'}
 AUDIENCE_DEFAULT = KIND_DRIVER
 
 
@@ -295,6 +298,27 @@ def request_direction(card_direction):
     """Направление запроса по виду его карточки: исходящий звонок — 'out', остальное (входящий звонок,
     переписка) — 'in'."""
     return DIRECTION_OUT if card_direction == DIRECTION_OUT else DIRECTION_IN
+
+
+# Канал обращения (владелец, 18.12.2026: «так же чаты/линия отдельно»): линия — звонки, входящие и исходящие;
+# чаты — переписки (карточка DIRECTION_CHAT: «Чаты Тез» в WhatsApp и чат Тез по API партнёра). Фильтр «Линия /
+# Чаты» отчёта — рядом с «Входящие / Исходящие»; без него — оба канала вместе. Запрос — в канале своей карточки,
+# запрос из чата Тез по API партнёра — в чатах.
+CHANNEL_LINE = 'line'
+CHANNEL_CHAT = 'chat'
+CHANNELS = (CHANNEL_LINE, CHANNEL_CHAT)
+CHANNEL_LABELS = {CHANNEL_LINE: 'Линия', CHANNEL_CHAT: 'Чаты'}
+
+
+def normalize_channel(value):
+    """Канал из адреса: 'line' | 'chat'; другое или пусто — None (оба вместе)."""
+    text = str(value or '').strip().lower()
+    return text if text in CHANNELS else None
+
+
+def channel_directions(channel):
+    """Виды карточек канала: линия — звонки, чаты — переписки."""
+    return CALL_DIRECTIONS if channel == CHANNEL_LINE else (DIRECTION_CHAT,)
 
 
 # Хранятся три состояния; остальное считается из отметок времени (card_state).
