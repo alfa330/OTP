@@ -37622,9 +37622,6 @@ def _tez_wallboard_name_list(people, rows):
 #   сверка с регистрацией линии перестала бы его проверять.
 _TEZ_WALLBOARD_STATUS_CATALOG = {
     'занят': ('В разговоре', 'talking', 10),
-    # Не событие телефона, а удержание звонка поверх «занят» (call_hold, только табло ОП и СЗоВ; повторная
-    # проверка СЗоВ 18.12.2026: «не видно, что звонок на удержании»).
-    'удержание': ('На удержании', 'hold', 12),
     'соединение': ('Соединение', 'connecting', 15),
     'готов': ('Активный', 'free', 20),
     'автодозвон': ('Автодозвон', 'autodial', 25),
@@ -60223,6 +60220,19 @@ def _with_call_holds(read_statuses):
     return read
 
 
+# «На удержании» — не событие телефона, а удержание поверх «занят» (call_hold). В общий каталог статусов телефона
+# (_TEZ_WALLBOARD_STATUS_CATALOG — по нему же живут табло Тез, палитра «Графиков» и учёт часов) его не кладём: подпись
+# знают только табло ОП и СЗоВ, которые читают статусы через _with_call_holds.
+_CALL_HOLD_STATUS_ENTRY = ('На удержании', 'hold', 12)
+
+
+def _op_wallboard_status_entry(status_key):
+    """Подпись, ключ оформления и вес для табло ОП: как у Тез КЦ, плюс удержание звонка."""
+    if status_key == 'удержание':
+        return _CALL_HOLD_STATUS_ENTRY
+    return _tez_wallboard_status_entry(status_key)
+
+
 def _icore_phone_kick_after_status_event(user_id, status_key, state_note, event_at,
                                          client_event_id, result):
     """Хвост /api/operator/status_event: выброс в «Офлайн» — ещё и в отчёт раздела.
@@ -60560,7 +60570,7 @@ try:
         snapshot_with_cache=_wallboard_snapshot_with_cache,
         restore_cache=_wallboard_restore_cache,
         persist_cache=_wallboard_persist_cache,
-        status_entry=_tez_wallboard_status_entry,
+        status_entry=_op_wallboard_status_entry,
         load_people=_op_wallboard_people,
         live_statuses=_with_call_holds(db.get_operator_live_statuses),
         ttl_seconds=_env_int('OP_WALLBOARD_CACHE_TTL_SECONDS', 10, minimum=3, maximum=120),
@@ -60648,7 +60658,7 @@ try:
     def _szov_line_status_entry(status_key):
         if status_key == 'обзвон':
             return ('Обзвон', 'outgoing', 30)
-        return _tez_wallboard_status_entry(status_key)
+        return _op_wallboard_status_entry(status_key)
 
     _szov_line_oktell_hours = {'ts': 0.0, 'day': None, 'value': []}
 

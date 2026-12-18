@@ -11,13 +11,12 @@ mkdirSync(cache, { recursive: true });
 const output = join(cache, 'op-wallboard-hold.mjs');
 await build({
     stdin: {
-        contents: `export { OP_STATUS_STYLE, opStatusChip } from './src/components/monitoring/opWallboardShared.js';
-export { TEZ_STATUS_STYLE } from './src/components/monitoring/tezWallboardShared.js';`,
+        contents: `export { OP_STATUS_STYLE, opStatusChip } from './src/components/monitoring/opWallboardShared.js';`,
         resolveDir: process.cwd(), loader: 'js', sourcefile: 'hold-entry.js',
     },
     bundle: true, format: 'esm', platform: 'node', outfile: output, logLevel: 'silent',
 });
-const { OP_STATUS_STYLE, TEZ_STATUS_STYLE, opStatusChip } = await import(pathToFileURL(output));
+const { OP_STATUS_STYLE, opStatusChip } = await import(pathToFileURL(output));
 
 /* «На удержании» на табло ОП и СЗоВ (повторная проверка СЗоВ 18.12.2026: «не видно, что звонок на удержании»).
  * Сервер кладёт удержание и в статус строки, и поверх разговора станции (row.live). */
@@ -34,8 +33,4 @@ test('коннектор молчит — удержание из статуса
     assert.equal(chip.label, 'На удержании');
     assert.equal(chip.className, OP_STATUS_STYLE.hold.chip);
     assert.equal(chip.muted, false);
-});
-
-test('каталог статусов общий с Тез — у ключа есть оформление и там', () => {
-    assert.equal(TEZ_STATUS_STYLE.hold.chip, OP_STATUS_STYLE.hold.chip);
 });

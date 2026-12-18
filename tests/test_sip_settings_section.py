@@ -3932,6 +3932,7 @@ class RingTimeoutEndpointTests(unittest.TestCase):
             "_ICORE_PHONE_PROFILE_UNKNOWN": unknown,
             "_icore_phone_status_profile": lambda user_id, provider: None,
             "_icore_phone_controls": lambda user_id: None,
+            "_icore_phone_dial_lines": lambda user_id: None,
             "_icore_phone_sip_transport": lambda user_id, provider, main: main,
         }
         exec(compile(module, "<sip-settings-endpoint>", "exec"), namespace)

@@ -82,7 +82,13 @@ class MonolithTests(unittest.TestCase):
     def test_both_boards_read_statuses_with_holds(self):
         self.assertIn('live_statuses=_with_call_holds(db.get_operator_live_statuses),', self.source)
         self.assertIn('live_statuses=_with_call_holds(_szov_line_live_statuses),', self.source)
-        self.assertIn("'удержание': ('На удержании', 'hold', 12),", self.source)
+        self.assertIn('status_entry=_op_wallboard_status_entry,', self.source)
+        self.assertIn("return _op_wallboard_status_entry(status_key)", self.body('_szov_line_status_entry'))
+        # Подпись удержания — только у этих двух табло: в общем каталоге статусов телефона (табло Тез, палитра
+        # «Графиков») «удержания» нет — это не событие телефона.
+        catalog = self.source[self.source.index('_TEZ_WALLBOARD_STATUS_CATALOG = {'):]
+        self.assertNotIn("'удержание'", catalog[:catalog.index('\n}')])
+        self.assertIn("_CALL_HOLD_STATUS_ENTRY = ('На удержании', 'hold', 12)", self.source)
 
     def test_endpoint_writes_own_hold_and_pokes_the_board(self):
         self.assertIn("@app.route('/api/operator/call_hold', methods=['POST', 'OPTIONS'])", self.source)

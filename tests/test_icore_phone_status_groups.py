@@ -341,6 +341,7 @@ class SipSettingsStatusProfileTests(unittest.TestCase):
             '_ICORE_PHONE_PROFILE_UNKNOWN': unknown,
             '_icore_phone_status_profile': status_profile,
             '_icore_phone_controls': lambda user_id: None,
+            '_icore_phone_dial_lines': lambda user_id: None,
             '_icore_phone_sip_transport': lambda user_id, provider, main: main,
         }
         exec(compile(module, '<sip-settings-endpoint>', 'exec'), namespace)
@@ -697,8 +698,9 @@ class WallboardCatalogTests(unittest.TestCase):
 
 class OpWallboardCountsTests(unittest.TestCase):
     def test_autodial_and_dialing_count_as_online(self):
+        # 'hold' — «На удержании» (call_hold, повторная проверка СЗоВ 18.12.2026): тот же разговор, клиент на музыке.
         self.assertEqual(wallboard_snapshot.ONLINE_STATUS_KEYS,
-                         ('free', 'talking', 'autodial', 'connecting'))
+                         ('free', 'talking', 'hold', 'autodial', 'connecting'))
         self.assertNotIn('connecting', wallboard_snapshot.PAUSE_STATUS_KEYS)
         self.assertNotIn('idle_offline', wallboard_snapshot.ONLINE_STATUS_KEYS)
         self.assertNotIn('idle_offline', wallboard_snapshot.PAUSE_STATUS_KEYS)
