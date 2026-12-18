@@ -6,6 +6,7 @@ import { KIND_MENU, TABS, createApi, errorText } from './fixedAssetsMeta';
 import { CAPSULE, CAPSULE_PRIMARY, EmptyState } from './fixedAssetsUi';
 import FaMyAssets from './FaMyAssets';
 import FaRegistry from './FaRegistry';
+import FaPeople from './FaPeople';
 import FaRequestBoard from './FaRequestBoard';
 import FaDismissals from './FaDismissals';
 import FaHistory from './FaHistory';
@@ -257,6 +258,8 @@ export default function FixedAssetsView({ apiBaseUrl, withAccessTokenHeader, sho
                     body = <FaMyAssets {...common} onOpenAsset={openAsset} onOpenRequest={openRequest} />;
                 } else if (id === 'registry') {
                     body = <FaRegistry {...common} onOpenAsset={openAsset} />;
+                } else if (id === 'people') {
+                    body = <FaPeople {...common} onOpenAsset={openAsset} onOpenRequest={openRequest} onChanged={bump} />;
                 } else if (id === 'requests') {
                     body = <FaRequestBoard {...common} onOpenRequest={openRequest} onStep={openRequestStep} />;
                 } else if (id === 'dismissal') {

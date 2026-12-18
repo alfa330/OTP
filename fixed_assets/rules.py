@@ -139,6 +139,8 @@ PHOTO_LABELS = {PHOTO_WHOLE: 'ОС целиком', PHOTO_NUMBER: 'инвент�
 MAX_PHOTOS_PER_ASSET = 6
 MAX_ASSETS_PER_REQUEST = 30
 MAX_SCAN_BYTES = 15 * 1024 * 1024
+# ТМЗ за одним сотрудником одной строкой — не больше стольких штук: опечатку «1000» вместо «1» видно сразу.
+MAX_TMZ_QUANTITY = 9999
 
 # ─── Роли «Участников» (поимённые добавки к отделам) ─────────────────────────
 
@@ -170,6 +172,10 @@ EVENT_LABELS = {
     'written_off': 'Списано',
     'need_accepted': 'По запросу принято в учёт',
     'barcode_set': 'Привязан штрихкод',
+    'intake_merged': 'Акты приёма объединены',
+    'tmz_issued': 'Выданы ТМЗ',
+    'tmz_changed': 'Изменено количество ТМЗ',
+    'tmz_removed': 'ТМЗ сняты с сотрудника',
 }
 
 
@@ -499,6 +505,41 @@ def clean_holder(data):
         'location': clean_text(data.get('to_location'), 300, label='Место'),
         'on_stock': clean_bool(data.get('to_stock')),
     }
+
+
+# ─── ТМЗ ─────────────────────────────────────────────────────────────────────
+# Мелочь, которую бухгалтерия ведёт не карточкой ОС, а количеством за сотрудником (владелец 18.12.2026:
+# «Клавиатуры и наушник должны числиться как ТМЗ и числиться за сотрудником в числовом значении»): без
+# инвентарного номера, штрихкода, фото и актов — «Наушники — 2 шт.». Одна строка — одно наименование у
+# одного сотрудника; повторная выдача того же наименования прибавляет к количеству.
+
+def clean_quantity(value, *, allow_zero=False, label='Количество'):
+    """Целое число штук: от 1 (или от 0 — «снять всё») до MAX_TMZ_QUANTITY."""
+    if value in (None, '') or isinstance(value, bool):
+        raise FaError('Укажите количество', code='FA_FIELD_REQUIRED', fields={'quantity': 'Укажите количество'})
+    try:
+        number = int(str(value).strip())
+    except (TypeError, ValueError):
+        raise FaError('%s — целое число штук' % label, fields={'quantity': 'Целое число'}) from None
+    low = 0 if allow_zero else 1
+    if number < low or number > MAX_TMZ_QUANTITY:
+        raise FaError('%s — от %d до %d' % (label, low, MAX_TMZ_QUANTITY),
+                      fields={'quantity': 'От %d до %d' % (low, MAX_TMZ_QUANTITY)})
+    return number
+
+
+def clean_tmz(data, *, change=False):
+    """Выдача ТМЗ (наименование, количество от 1, примечание) или правка строки (change): количество от 0 —
+    0 снимает строку с сотрудника — и примечание; наименование строки не меняется."""
+    data = data if isinstance(data, dict) else {}
+    fields = {}
+    if not change:
+        fields['name'] = clean_text(data.get('name'), 120, label='Наименование', required=True)
+    if not change or 'quantity' in data:
+        fields['quantity'] = clean_quantity(data.get('quantity'), allow_zero=change)
+    if not change or 'note' in data:
+        fields['note'] = clean_text(data.get('note'), 500, label='Примечание')
+    return fields
 
 
 def next_inventory_number(last):

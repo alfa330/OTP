@@ -15,6 +15,11 @@ bot_schedule2 был бы циклом (так же устроены mail/, parc
 Ручки:
     GET    /context                    права, вкладки, справочники, счётчик «Ждут меня»
     GET    /people                     сотрудники для выбора
+    GET    /holders                    «Сотрудники»: за кем числятся ОС и ТМЗ, кого ждут акты
+    GET    /people/<id>/summary        что числится за человеком: ОС, ТМЗ, акты на подпись
+    POST   /people/<id>/merge-intake   его акты приёма «На подписании» — в один
+    POST   /tmz                        выдать ТМЗ (к той же строке — прибавить)
+    PATCH  /tmz/<id>                   поменять количество ТМЗ (0 — снять) или примечание
     GET    /assets                     реестр / «Мои ОС» / выбор ОС в запрос
     GET    /assets/next-number         подсказки формы приёма: инвентарный номер и новый штрихкод
     GET    /assets/lookup              ОС по скану наклейки (штрихкод, инвентарный или серийный номер)
@@ -340,6 +345,124 @@ def build_fixed_assets_blueprint(*, db, require_api_key, build_cors_preflight_re
         with db._get_cursor() as cursor:
             return _ok({'items': queries.list_people(cursor)})
 
+    # ─── Сотрудники: ОС, ТМЗ и акты на подпись по человеку ─────────────────────
+
+    def _people_only(ctx):
+        if not access.can_view_people(ctx):
+            _forbid('Что числится за сотрудниками, видят бухгалтерия, HR и руководитель аналитики')
+
+    def _person(cursor, user_id):
+        person = queries.user_brief(cursor, user_id)
+        if not person:
+            _not_found('Сотрудник не найден')
+        return person
+
+    @route('/holders')
+    def fa_holders(ctx):
+        _people_only(ctx)
+        query = (request.args.get('q') or '').strip()[:100] or None
+        with db._get_cursor() as cursor:
+            return _ok({'items': queries.holders(cursor, query=query)})
+
+    @route('/people/<int:user_id>/summary')
+    def fa_person_summary(user_id, ctx):
+        """Карточка сотрудника: его ОС (для листа наклеек), ТМЗ количеством и акты, где он сторона."""
+        _people_only(ctx)
+        with db._get_cursor() as cursor:
+            person = _person(cursor, user_id)
+            _total, assets = queries.list_assets(cursor, ctx, limit=0, mol_user_id=user_id)
+            assets = [asset for asset in assets if asset['status'] == rules.ASSET_ACTIVE]
+            acts = queries.person_requests(cursor, ctx, user_id)
+            tmz = queries.list_tmz(cursor, user_id)
+        pending_intake = sum(1 for item in acts if item['kind'] == rules.KIND_INTAKE
+                             and item['status'] == rules.STATUS_SIGNING)
+        return _ok({
+            'person': {key: person.get(key) for key in ('id', 'name', 'department_name', 'job_title', 'fired')},
+            'assets': _asset_views(ctx, assets),
+            'tmz': tmz,
+            'acts': [_request_brief(ctx, item) for item in acts],
+            'pending_intake': pending_intake,
+            'can_merge': access.can_merge_intake(ctx) and pending_intake > 1,
+            'can_manage_tmz': access.can_manage_tmz(ctx),
+        })
+
+    @route('/people/<int:user_id>/merge-intake', methods=('POST',))
+    def fa_merge_intake(user_id, ctx):
+        """Акты приёма сотрудника «На подписании» — в один: queries.merge_intake."""
+        if not access.can_merge_intake(ctx):
+            _forbid('Акты приёма собирает бухгалтерия')
+        actor = _actor(ctx)
+        with db._get_cursor() as cursor:
+            _person(cursor, user_id)
+            done = queries.merge_intake(cursor, user_id, actor)
+            if not done:
+                raise rules.FaError('Собирать нечего: у сотрудника меньше двух актов приёма на подписании',
+                                    code='FA_NOTHING_TO_MERGE', status=409)
+        return _ok({'acts': [{'request_id': target, 'merged': merged, 'count': count}
+                             for target, merged, count in done]})
+
+    @route('/tmz', methods=('POST',))
+    def fa_tmz_issue(ctx):
+        """Выдать ТМЗ: та же строка у сотрудника (наименование без учёта регистра) прирастает количеством."""
+        if not access.can_manage_tmz(ctx):
+            _forbid('ТМЗ выдаёт бухгалтерия')
+        data = _payload()
+        user_id = rules.clean_int(data.get('user_id'), label='Сотрудник', required=True)
+        fields = rules.clean_tmz(data)
+        actor = _actor(ctx)
+        with db._get_cursor() as cursor:
+            person = queries.user_brief(cursor, user_id)
+            if not person or person['fired']:
+                raise rules.FaError('Сотрудник не найден или уволен', code='FA_USER_INVALID')
+            row = queries.find_tmz(cursor, user_id, fields['name'], for_update=True)
+            before = row['quantity'] if row else 0
+            total = before + fields['quantity']
+            if total > rules.MAX_TMZ_QUANTITY:
+                raise rules.FaError('За сотрудником будет больше %d шт. — проверьте количество' % rules.MAX_TMZ_QUANTITY,
+                                    fields={'quantity': 'Слишком много'})
+            if row:
+                note = fields['note'] if fields['note'] is not None else row['note']
+                queries.update_tmz(cursor, row['id'], quantity=total, note=note)
+                tmz_id, name = row['id'], row['name']
+            else:
+                note, name = fields['note'], fields['name']
+                tmz_id = queries.create_tmz(cursor, user_id, fields, actor)
+            queries.add_event(cursor, 'tmz_issued', actor, payload={
+                'tmz_id': tmz_id, 'user_id': user_id, 'user_name': person['name'], 'name': name,
+                'added': fields['quantity'], 'from': before, 'to': total, 'note': note})
+            items = queries.list_tmz(cursor, user_id)
+        return _ok({'items': items}, 201)
+
+    @route('/tmz/<int:tmz_id>', methods=('PATCH',))
+    def fa_tmz_change(tmz_id, ctx):
+        """Количество ТМЗ (вернули, списали, досчитали) или примечание; 0 — строка снимается с сотрудника."""
+        if not access.can_manage_tmz(ctx):
+            _forbid('ТМЗ ведёт бухгалтерия')
+        data = _payload()
+        fields = rules.clean_tmz(data, change=True)
+        reason = rules.clean_text(data.get('reason'), 500, label='Причина')
+        actor = _actor(ctx)
+        with db._get_cursor() as cursor:
+            row = queries.read_tmz(cursor, tmz_id, for_update=True)
+            if not row:
+                _not_found('Строка ТМЗ не найдена — обновите страницу')
+            quantity = fields.get('quantity', row['quantity'])
+            note = fields['note'] if 'note' in fields else row['note']
+            if quantity == row['quantity'] and note == row['note']:
+                raise rules.FaError('Ничего не изменилось', code='FA_UNCHANGED', status=409)
+            if quantity == 0:
+                queries.delete_tmz(cursor, tmz_id)
+                kind = 'tmz_removed'
+            else:
+                queries.update_tmz(cursor, tmz_id, quantity=quantity, note=note)
+                kind = 'tmz_changed'
+            person = queries.user_brief(cursor, row['user_id']) or {}
+            queries.add_event(cursor, kind, actor, payload={
+                'tmz_id': tmz_id, 'user_id': row['user_id'], 'user_name': person.get('name'), 'name': row['name'],
+                'from': row['quantity'], 'to': quantity, 'note': note, 'reason': reason})
+            items = queries.list_tmz(cursor, row['user_id'])
+        return _ok({'items': items})
+
     # ─── Реестр ──────────────────────────────────────────────────────────────
 
     @route('/assets')
@@ -369,6 +492,7 @@ def build_fixed_assets_blueprint(*, db, require_api_key, build_cors_preflight_re
                 return _ok({
                     'items': _asset_views(ctx, assets), 'total': total,
                     'incoming': queries.incoming_items(cursor, ctx['user_id']),
+                    'tmz': queries.list_tmz(cursor, ctx['user_id']),
                 })
             if not (access.sees_registry(ctx) or access.is_head(ctx)):
                 _forbid('Реестр вам не открыт — ваши ОС во вкладке «Мои ОС»')

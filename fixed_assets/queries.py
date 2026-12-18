@@ -70,7 +70,9 @@ def load_context(cursor, user_id):
                           WHERE h.head_user_id = u.id AND h.is_active), '{}'),
                COALESCE((SELECT array_agg(m.role ORDER BY m.role) FROM fa_members m
                           WHERE m.user_id = u.id), '{}'),
-               EXISTS (SELECT 1 FROM fa_assets a WHERE a.mol_user_id = u.id AND a.status = 'active'),
+               -- За человеком числится что-то: ОС на учёте или ТМЗ количеством — тогда у него «Мои ОС».
+               (EXISTS (SELECT 1 FROM fa_assets a WHERE a.mol_user_id = u.id AND a.status = 'active')
+                OR EXISTS (SELECT 1 FROM fa_tmz t WHERE t.user_id = u.id)),
                EXISTS (SELECT 1 FROM fa_requests r
                         WHERE r.status <> 'draft'
                           AND u.id IN (r.created_by, r.from_user_id, r.to_user_id, r.need_for_user_id))
@@ -1213,3 +1215,157 @@ def incoming_items(cursor, user_id):
     return [{'asset_id': row[0], 'name': row[1], 'inventory_number': row[2], 'request_id': row[3],
              'kind': row[4], 'status': row[5], 'status_label': rules.STATUS_LABELS.get(row[5], row[5]),
              'from_name': row[6]} for row in cursor.fetchall()]
+
+
+# ─── ТМЗ ─────────────────────────────────────────────────────────────────────
+
+TMZ_FIELDS = ('id', 'user_id', 'name', 'quantity', 'note', 'created_by', 'created_by_name', 'created_at', 'updated_at')
+
+
+def _tmz_row(row):
+    return dict(zip(TMZ_FIELDS, row))
+
+
+def list_tmz(cursor, user_id):
+    """ТМЗ за сотрудником: наименование и количество, по алфавиту."""
+    cursor.execute("SELECT %s FROM fa_tmz t WHERE t.user_id = %%s ORDER BY lower(t.name), t.id"
+                   % _cols('t', TMZ_FIELDS), (int(user_id),))
+    return [_tmz_row(row) for row in cursor.fetchall()]
+
+
+def read_tmz(cursor, tmz_id, *, for_update=False):
+    cursor.execute("SELECT %s FROM fa_tmz t WHERE t.id = %%s%s"
+                   % (_cols('t', TMZ_FIELDS), ' FOR UPDATE' if for_update else ''), (int(tmz_id),))
+    row = cursor.fetchone()
+    return _tmz_row(row) if row else None
+
+
+def find_tmz(cursor, user_id, name, *, for_update=False):
+    """Строка того же наименования у сотрудника (без учёта регистра) — повторная выдача прибавляет к ней."""
+    cursor.execute("SELECT %s FROM fa_tmz t WHERE t.user_id = %%s AND lower(t.name) = lower(%%s)%s"
+                   % (_cols('t', TMZ_FIELDS), ' FOR UPDATE' if for_update else ''), (int(user_id), name))
+    row = cursor.fetchone()
+    return _tmz_row(row) if row else None
+
+
+def create_tmz(cursor, user_id, fields, actor):
+    cursor.execute(
+        "INSERT INTO fa_tmz (user_id, name, quantity, note, created_by, created_by_name) "
+        "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
+        (int(user_id), fields['name'], int(fields['quantity']), fields.get('note'),
+         (actor or {}).get('id'), (actor or {}).get('name')))
+    return cursor.fetchone()[0]
+
+
+def update_tmz(cursor, tmz_id, *, quantity, note):
+    cursor.execute("UPDATE fa_tmz SET quantity = %s, note = %s, updated_at = " + _NOW + " WHERE id = %s",
+                   (int(quantity), note, int(tmz_id)))
+
+
+def delete_tmz(cursor, tmz_id):
+    cursor.execute("DELETE FROM fa_tmz WHERE id = %s", (int(tmz_id),))
+
+
+# ─── Сотрудники: за кем что числится ─────────────────────────────────────────
+
+def holders(cursor, *, query=None):
+    """Сотрудники, за которыми числятся ОС или ТМЗ либо которых ждёт акт на подпись, — вкладка
+    «Сотрудники» (бухгалтерия, HR, руководитель аналитики): сколько ОС, сколько штук ТМЗ, сколько актов
+    «На подписании», где человек — сторона."""
+    params = {}
+    narrow = ''
+    if query:
+        params['like'] = _like(query.strip())
+        narrow = " AND (u.name ILIKE %(like)s OR COALESCE(d.name, '') ILIKE %(like)s)"
+    cursor.execute(
+        """
+        WITH a AS (SELECT mol_user_id AS user_id, COUNT(*) AS assets FROM fa_assets
+                    WHERE status = 'active' AND mol_user_id IS NOT NULL GROUP BY mol_user_id),
+             t AS (SELECT user_id, SUM(quantity) AS units, COUNT(*) AS kinds FROM fa_tmz GROUP BY user_id),
+             p AS (SELECT v.user_id, COUNT(DISTINCT r.id) AS acts
+                     FROM fa_requests r
+                     CROSS JOIN LATERAL (VALUES (r.from_user_id), (r.to_user_id)) AS v(user_id)
+                    WHERE r.status = 'signing' AND v.user_id IS NOT NULL
+                    GROUP BY v.user_id)
+        SELECT u.id, u.name, u.department_id, d.name, u.job_title, u.status,
+               COALESCE(a.assets, 0), COALESCE(t.units, 0), COALESCE(t.kinds, 0), COALESCE(p.acts, 0)
+          FROM users u
+          LEFT JOIN departments d ON d.id = u.department_id
+          LEFT JOIN a ON a.user_id = u.id
+          LEFT JOIN t ON t.user_id = u.id
+          LEFT JOIN p ON p.user_id = u.id
+         WHERE (a.user_id IS NOT NULL OR t.user_id IS NOT NULL OR p.user_id IS NOT NULL)""" + narrow + """
+         ORDER BY lower(u.name), u.id
+        """, params)
+    return [{'id': row[0], 'name': row[1], 'department_id': row[2], 'department_name': row[3], 'job_title': row[4],
+             'fired': str(row[5] or '').lower() in _FIRED, 'assets': int(row[6]), 'tmz_units': int(row[7]),
+             'tmz_kinds': int(row[8]), 'pending_acts': int(row[9])} for row in cursor.fetchall()]
+
+
+def person_requests(cursor, ctx, user_id):
+    """Запросы с актом, где человек — сторона (сдаёт или принимает), пока они не закрыты: «На подписании»
+    и «Ждёт оригинал». Видимость — как у всех запросов зрителя."""
+    clauses, params = _request_filters(ctx, status=(rules.STATUS_SIGNING, rules.STATUS_ORIGINAL))
+    params['person'] = int(user_id)
+    clauses.append('%(person)s IN (r.from_user_id, r.to_user_id)')
+    cursor.execute(_REQUEST_SELECT + ' WHERE ' + ' AND '.join('(%s)' % clause for clause in clauses)
+                   + ' ORDER BY r.id', params)
+    return [_request_row(row) for row in cursor.fetchall()]
+
+
+def merge_intake(cursor, user_id, actor, *, limit=rules.MAX_ASSETS_PER_REQUEST):
+    """Акты приёма одного МОЛ «На подписании» — в один (владелец 18.12.2026: «в одном акте несколько ОС на
+    одного МОЛ нормально»): одна подпись, один скан, один оригинал вместо стопки актов по одному ОС.
+
+    Позиции, их фото и ссылки карточек (intake_request_id) уходят в старший из запросов, прочие удаляются;
+    номер акта — старшего, дата акта — сегодня (акт составлен заново), комментарий приёма снимается: он был
+    про одно ОС. В историю старшего — «Акты приёма объединены» со списком влитых номеров; записи «Принято в
+    учёт» остаются как были. В один акт — не больше `limit` ОС: остальное собирается в следующий.
+    Возвращает [(номер акта, [влитые номера], сколько ОС в акте)] — только акты, в которые что-то влилось."""
+    cursor.execute("SELECT id FROM fa_requests WHERE kind = 'intake' AND status = 'signing' AND to_user_id = %s "
+                   "ORDER BY id FOR UPDATE", (int(user_id),))
+    ids = [row[0] for row in cursor.fetchall()]
+    if len(ids) < 2:
+        return []
+    cursor.execute("SELECT request_id, COUNT(*) FROM fa_request_items WHERE request_id = ANY(%s::int[]) "
+                   "GROUP BY request_id", (ids,))
+    sizes = {row[0]: int(row[1]) for row in cursor.fetchall()}
+    groups = []
+    for request_id in ids:
+        size = sizes.get(request_id, 0)
+        if groups and groups[-1]['size'] + size <= limit:
+            groups[-1]['merged'].append(request_id)
+            groups[-1]['size'] += size
+        else:
+            groups.append({'target': request_id, 'merged': [], 'size': size})
+    done = []
+    for group in groups:
+        target, merged = group['target'], group['merged']
+        if not merged:
+            continue
+        every = [target] + merged
+        cursor.execute(
+            """
+            WITH ordered AS (
+                SELECT i.id, ROW_NUMBER() OVER (ORDER BY array_position(%(every)s::int[], i.request_id),
+                                                         i.position, i.id) AS pos
+                  FROM fa_request_items i
+                 WHERE i.request_id = ANY(%(every)s::int[]))
+            UPDATE fa_request_items i SET request_id = %(target)s, position = o.pos
+              FROM ordered o WHERE i.id = o.id
+            """, {'every': every, 'target': target})
+        cursor.execute("UPDATE fa_files SET request_id = %s WHERE request_id = ANY(%s::int[])", (target, merged))
+        cursor.execute("UPDATE fa_assets SET intake_request_id = %s, updated_at = " + _NOW
+                       + " WHERE intake_request_id = ANY(%s::int[])", (target, merged))
+        cursor.execute("DELETE FROM fa_requests WHERE id = ANY(%s::int[]) AND kind = 'intake' AND status = 'signing'",
+                       (merged,))
+        if cursor.rowcount != len(merged):
+            raise rules.FaError('Акты приёма изменились, пока их собирали, — обновите страницу',
+                                code='FA_MERGE_RACE', status=409)
+        cursor.execute("UPDATE fa_requests SET comment = NULL, act_date = %s, updated_at = " + _NOW + " WHERE id = %s",
+                       (today_almaty(), target))
+        snapshot_items(cursor, target)
+        add_event(cursor, 'intake_merged', actor, request_id=target,
+                  payload={'requests': merged, 'count': group['size']})
+        done.append((target, merged, group['size']))
+    return done

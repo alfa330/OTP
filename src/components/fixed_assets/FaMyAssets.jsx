@@ -24,6 +24,7 @@ export default function FaMyAssets({ api, version, onOpenAsset, onOpenRequest })
 
     const items = data.items || [];
     const incoming = data.incoming || [];
+    const tmz = data.tmz || [];
     return (
         <div className="space-y-7">
             {items.length > 0 && (
@@ -32,7 +33,25 @@ export default function FaMyAssets({ api, version, onOpenAsset, onOpenRequest })
                 </div>
             )}
             {/* Пустой экран — только когда и передавать человеку нечего: иначе он оттеснял бы список вниз. */}
-            {!items.length && !incoming.length && <EmptyState title="За вами нет основных средств" />}
+            {!items.length && !incoming.length && !tmz.length && <EmptyState title="За вами нет основных средств" />}
+
+            {/* ТМЗ — мелочь количеством (клавиатуры, наушники): без карточек и наклеек, ведёт бухгалтерия. */}
+            {tmz.length > 0 && (
+                <section>
+                    <PageTitle className="mb-3">ТМЗ</PageTitle>
+                    <Group className="max-w-3xl">
+                        {tmz.map((item) => (
+                            <div key={item.id} className="flex min-h-[52px] items-center gap-3 px-4 py-2.5">
+                                <span className="min-w-0 flex-1">
+                                    <span className="block truncate text-[14.5px] font-medium text-slate-900">{item.name}</span>
+                                    {item.note && <span className="block truncate text-[12.5px] text-slate-500">{item.note}</span>}
+                                </span>
+                                <span className="shrink-0 text-[14.5px] font-semibold tabular-nums text-slate-900">{`${item.quantity} шт.`}</span>
+                            </div>
+                        ))}
+                    </Group>
+                </section>
+            )}
 
             {incoming.length > 0 && (
                 <section>

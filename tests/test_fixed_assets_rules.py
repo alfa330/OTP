@@ -420,10 +420,10 @@ class RoleTests(PilotOff):
         self.assertEqual(access.tabs(SALES_HEAD), ['registry', 'requests', 'history'])
         self.assertEqual(access.tabs(dict(SALES_HEAD, has_assets=True)), ['my', 'registry', 'requests', 'history'])
         self.assertEqual(access.tabs(IT), ['registry', 'requests', 'history'])
-        self.assertEqual(access.tabs(HR), ['registry', 'requests', 'dismissal', 'history'])
-        self.assertEqual(access.tabs(ACCOUNTANT), ['registry', 'requests', 'history', 'settings'])
-        self.assertEqual(access.tabs(ANALYTICS_HEAD), ['registry', 'requests', 'history'])
-        self.assertEqual(access.tabs(SUPER), ['registry', 'requests', 'dismissal', 'history', 'settings'])
+        self.assertEqual(access.tabs(HR), ['registry', 'people', 'requests', 'dismissal', 'history'])
+        self.assertEqual(access.tabs(ACCOUNTANT), ['registry', 'people', 'requests', 'history', 'settings'])
+        self.assertEqual(access.tabs(ANALYTICS_HEAD), ['registry', 'people', 'requests', 'history'])
+        self.assertEqual(access.tabs(SUPER), ['registry', 'people', 'requests', 'dismissal', 'history', 'settings'])
         self.assertEqual(access.tabs(dict(ACCOUNTANT, has_assets=True))[0], 'my')
 
     def test_only_accounting_takes_assets_on_the_books(self):
@@ -976,3 +976,38 @@ class PortalWiringTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TmzAndPeopleTest(unittest.TestCase):
+    """ТМЗ количеством за сотрудником и вкладка «Сотрудники» (владелец 18.12.2026)."""
+
+    def test_quantity_is_a_whole_number_of_pieces(self):
+        self.assertEqual(rules.clean_quantity('3'), 3)
+        self.assertEqual(rules.clean_quantity(1), 1)
+        self.assertEqual(rules.clean_quantity(0, allow_zero=True), 0)
+        for value in (0, -1, '2.5', 'два', '', None, True, rules.MAX_TMZ_QUANTITY + 1):
+            with self.assertRaises(rules.FaError, msg=repr(value)):
+                rules.clean_quantity(value)
+
+    def test_issue_needs_a_name_and_change_keeps_it(self):
+        self.assertEqual(rules.clean_tmz({'name': ' Наушники ', 'quantity': '2', 'note': ' A4Tech '}),
+                         {'name': 'Наушники', 'quantity': 2, 'note': 'A4Tech'})
+        with self.assertRaises(rules.FaError):
+            rules.clean_tmz({'name': ' ', 'quantity': 1})
+        self.assertEqual(rules.clean_tmz({'name': 'Другое', 'quantity': 0}, change=True), {'quantity': 0})
+        self.assertEqual(rules.clean_tmz({'note': 'вернул'}, change=True), {'note': 'вернул'})
+
+    def test_new_history_records_have_labels(self):
+        for kind in ('intake_merged', 'tmz_issued', 'tmz_changed', 'tmz_removed'):
+            self.assertNotEqual(rules.event_label(kind, {}), kind)
+
+    def test_people_and_tmz_rights(self):
+        for person in (ACCOUNTANT, ctx(30, department='op', member=('accounting',)), SUPER):
+            self.assertTrue(access.can_view_people(person) and access.can_manage_tmz(person) and access.can_merge_intake(person))
+        for person in (HR, ANALYTICS_HEAD):
+            self.assertTrue(access.can_view_people(person))
+            self.assertFalse(access.can_manage_tmz(person) or access.can_merge_intake(person))
+        for person in (IT, SALES_HEAD, HOLDER, ANALYST, OUTSIDER):
+            self.assertFalse(access.can_view_people(person) or access.can_manage_tmz(person) or access.can_merge_intake(person))
+        caps = access.capabilities(ACCOUNTANT)
+        self.assertTrue(caps['can_view_people'] and caps['can_manage_tmz'] and caps['can_merge_intake'])

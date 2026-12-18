@@ -298,8 +298,16 @@ const num = (value) => String(Math.round(value * 1000) / 1000);
 const escapeXml = (text) => String(text).replace(/[&<>"']/g, (char) => (
     { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' }[char]));
 
-/* SVG наклейки в настоящем размере (width/height в мм, координаты — мм). */
-export const labelSvg = (layout) => {
+/* Рамка наклейки на листе: по ней режут. Внутри наклейки, по самому краю — до штрихов от неё остаются
+   поля наклейки и тихая зона кода, сканер её не видит. */
+export const FRAME_WIDTH = 0.3;
+
+/* SVG наклейки в настоящем размере (width/height в мм, координаты — мм); frame — с чёрной рамкой. */
+export const labelSvg = (layout, { frame = false } = {}) => {
+    const border = frame
+        ? `<rect x="${num(FRAME_WIDTH / 2)}" y="${num(FRAME_WIDTH / 2)}" width="${num(layout.width - FRAME_WIDTH)}" `
+            + `height="${num(layout.height - FRAME_WIDTH)}" fill="none" stroke="#000" stroke-width="${num(FRAME_WIDTH)}"/>`
+        : '';
     const bars = layout.bars
         .map((bar) => `<rect x="${num(bar.x)}" y="${num(bar.y)}" width="${num(bar.w)}" height="${num(bar.h)}"/>`).join('');
     const texts = layout.texts.map((item) => `<text x="${num(item.x)}" y="${num(item.y)}" font-size="${num(item.size)}"`
@@ -308,7 +316,7 @@ export const labelSvg = (layout) => {
         + `viewBox="0 0 ${num(layout.width)} ${num(layout.height)}">`
         + `<rect width="${num(layout.width)}" height="${num(layout.height)}" fill="#fff"/>`
         + `<g fill="#000" shape-rendering="crispEdges">${bars}</g>`
-        + `<g fill="#000" font-family='${LABEL_FONT}'>${texts}</g></svg>`;
+        + `<g fill="#000" font-family='${LABEL_FONT}'>${texts}</g>${border}</svg>`;
 };
 
 /* Страница печати: лист ровно в размер наклейки, без полей — принтер наклеек кладёт её на свою этикетку. */
@@ -321,6 +329,58 @@ export const labelPrintHtml = (layout) => {
         + `html,body{margin:0;padding:0;background:#fff;width:${width};height:${height};overflow:hidden}`
         + `svg{display:block;width:${width};height:${height}}`
         + `</style></head><body>${labelSvg(layout)}</body></html>`;
+};
+
+/* ── Лист наклеек (A4) ─────────────────────────────────────────────────────── */
+
+/* Наклейки сотрудника на обычном листе (владелец 18.12.2026: «распечатать на одном листе штрихкоды с черными
+   рамками… начинаться сверху слева и так чтобы не выходил за рамки принта принтера»): сеткой по строкам слева
+   направо от левого верхнего угла, каждая в рамке, с полями листа 10 мм — непечатаемый край офисных принтеров
+   3–6 мм, поле его покрывает. Не влезло на лист — следующий лист, тем же порядком. */
+export const SHEET_PAPER = { width: 210, height: 297, label: 'A4' };
+export const SHEET_MARGIN = 10;
+
+export const sheetGrid = (size, { paper = SHEET_PAPER, margin = SHEET_MARGIN } = {}) => {
+    const cols = Math.max(1, Math.floor((paper.width - margin * 2 + 1e-9) / size.width));
+    const rows = Math.max(1, Math.floor((paper.height - margin * 2 + 1e-9) / size.height));
+    return { cols, rows, perPage: cols * rows, width: size.width, height: size.height, paper, margin };
+};
+
+export const sheetPages = (items, grid) => {
+    const pages = [];
+    for (let start = 0; start < items.length; start += grid.perPage) pages.push(items.slice(start, start + grid.perPage));
+    return pages;
+};
+
+/* Где наклейка с этим номером на своём листе — в мм от верхнего левого угла поля. */
+export const sheetCell = (index, grid) => ({
+    x: (index % grid.cols) * grid.width,
+    y: Math.floor(index / grid.cols) * grid.height,
+});
+
+/* Страница печати листов: @page — A4 с полями, на каждом листе — сетка наклеек в рамках. Все наклейки одного
+   размера (размер — у первой). */
+export const labelSheetHtml = (layouts, { title = 'Наклейки', paper = SHEET_PAPER, margin = SHEET_MARGIN } = {}) => {
+    const first = layouts[0] || LABEL_SIZES[0];
+    const grid = sheetGrid({ width: first.width, height: first.height }, { paper, margin });
+    const pages = sheetPages(layouts, grid);
+    const body = pages.map((page, pageIndex) => {
+        const cells = page.map((layout, index) => {
+            const { x, y } = sheetCell(index, grid);
+            return `<div class="cell" style="left:${num(x)}mm;top:${num(y)}mm">${labelSvg(layout, { frame: true })}</div>`;
+        }).join('');
+        return `<section class="sheet${pageIndex === pages.length - 1 ? ' last' : ''}">${cells}</section>`;
+    }).join('');
+    return '<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8">'
+        + `<title>${escapeXml(title)}</title><style>`
+        + `@page{size:${num(paper.width)}mm ${num(paper.height)}mm;margin:${num(margin)}mm}`
+        + 'html,body{margin:0;padding:0;background:#fff}'
+        + `.sheet{position:relative;width:${num(grid.cols * grid.width)}mm;height:${num(grid.rows * grid.height)}mm;`
+        + 'overflow:hidden;break-after:page;page-break-after:always}'
+        + '.sheet.last{break-after:auto;page-break-after:auto}'
+        + `.cell{position:absolute;width:${num(grid.width)}mm;height:${num(grid.height)}mm}`
+        + `.cell svg{display:block;width:${num(grid.width)}mm;height:${num(grid.height)}mm}`
+        + `</style></head><body>${body}</body></html>`;
 };
 
 /* Ширина строки в мм — холстом браузера тем же шрифтом, что у наклейки; без браузера — по средним. */
@@ -432,7 +492,7 @@ const PRINT_FRAME_ID = 'otp-label-print-frame';
 /* Печать — через скрытый фрейм в этом же окне: системное окно печати открывается над порталом, новой
    вкладки нет (как и у скачивания, src/utils/fileDownload.js). Фрейм один на страницу: Safari держит
    окно печати, не останавливая скрипт, и убранный сразу фрейм напечатал бы пустой лист. */
-export const printLabel = (layout) => new Promise((resolve, reject) => {
+export const printDocument = (html) => new Promise((resolve, reject) => {
     if (typeof document === 'undefined') {
         reject(new Error('Печать доступна только в браузере'));
         return;
@@ -466,8 +526,11 @@ export const printLabel = (layout) => new Promise((resolve, reject) => {
         if (fonts?.ready) fonts.ready.then(go, go);
         else go();
     };
-    frame.srcdoc = labelPrintHtml(layout);
+    frame.srcdoc = html;
 });
+
+export const printLabel = (layout) => printDocument(labelPrintHtml(layout));
+export const printLabelSheet = (layouts, options) => printDocument(labelSheetHtml(layouts, options));
 
 /* ── Что помнит браузер ───────────────────────────────────────────────────── */
 
