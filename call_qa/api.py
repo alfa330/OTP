@@ -307,12 +307,43 @@ _SUBJECT_DIRECTION = ("COALESCE(c.direction_id, ue.direction_id, ic.scope_direct
 # основном направлении. Скоуп и отдел по-прежнему считаются по _SUBJECT_DIRECTION —
 # иначе СВ «Основы» потерял бы звонки своих операторов (в его скоупе шкалы нет).
 # Чатовая карта ТЭЗ сюда не входит: её поверх кладёт subjects.scale_direction_id.
-_SUBJECT_SCALE_DIRECTION = ("COALESCE(ic.qa_direction_id, c.direction_id, ue.direction_id,"
+#
+# Разговор, который ИИ уже оценивал, остаётся на шкале своей оценки и после перевода
+# сотрудника (subjects.scale_direction_id, владелец 18.12.2026): направление оценки —
+# rc.payload->>'direction_id' (проекция последнего прогона; на проде 18.12 совпала с
+# ним у всех 18 942 строк). Подставляется, только когда оно разошлось со шкалой по
+# сотруднику (_SUBJECT_MOVED_DIRECTION): у переписки ТЭЗ оценка всегда по «ТП чат»
+# при сотруднике на «ТП линия», и фильтр «ТП линия» с подписью линии не должны
+# меняться. Выражения требуют rc с payload (ai_review_cache или _LATEST_EVALUATIONS) —
+# поэтому они не в _SUBJECT_JOIN: тот же JOIN стоит и над разборами (rc без payload).
+def _chat_map_sql(direction_sql: str) -> str:
+    """Чатовая карта (config.CHAT_CRITERIA_DIRECTION_MAP) на SQL — для переписки,
+    как subjects.criteria_direction_id; у звонков направление как есть."""
+    pairs = sorted((int(a), int(b)) for a, b in config.CHAT_CRITERIA_DIRECTION_MAP.items())
+    if not pairs:
+        return direction_sql
+    kinds = ", ".join(f"'{kind}'" for kind in config.CHAT_SUBJECT_KINDS)
+    whens = " ".join(f"WHEN {a} THEN {b}" for a, b in pairs)
+    return (f"(CASE WHEN rc.subject_kind IN ({kinds})"
+            f" THEN (CASE {direction_sql} {whens} ELSE {direction_sql} END)"
+            f" ELSE {direction_sql} END)")
+
+
+_SUBJECT_EVALUATED_DIRECTION = ("(CASE WHEN rc.subject_kind <> 'call'"
+                                " AND jsonb_typeof(rc.payload->'direction_id') = 'number'"
+                                " THEN (rc.payload->>'direction_id')::int END)")
+_SUBJECT_MOVED_DIRECTION = (f"(CASE WHEN {_SUBJECT_EVALUATED_DIRECTION}"
+                            f" IS DISTINCT FROM {_chat_map_sql(_SUBJECT_DIRECTION)}"
+                            f" THEN {_SUBJECT_EVALUATED_DIRECTION} END)")
+_SUBJECT_SCALE_DIRECTION = ("COALESCE(ic.qa_direction_id, " + _SUBJECT_MOVED_DIRECTION + ","
+                            " c.direction_id, ue.direction_id,"
                             " ic.scope_direction_id, ui.direction_id, us.direction_id,"
                             " ua.direction_id)")
 # Подпись направления в строках и днях списков — по шкале, по которой оценён разговор:
-# без неё критерии обзвона стояли бы под подписью «Основа».
-_SUBJECT_DIRECTION_NAME = "COALESCE(dq.name, d.name)"
+# без неё критерии обзвона стояли бы под подписью «Основа», а прежние разговоры
+# переведённого сотрудника — под его новым направлением.
+_SUBJECT_DIRECTION_NAME = ("COALESCE(dq.name, (SELECT dv.name FROM directions dv"
+                           f" WHERE dv.id = {_SUBJECT_MOVED_DIRECTION}), d.name)")
 # У звонка из АТС оператор может быть не привязан к учётной записи — тогда
 # остаётся только имя из АТС (так же поступает выборка random_call).
 _SUBJECT_OPERATOR = ("COALESCE(uc.name, ue.name, COALESCE(ui.name, ic.operator_name),"
@@ -1865,12 +1896,13 @@ def _attach_scale(payload: dict) -> None:
     def verdict_shape(c):
         return (bool(c.get("is_critical")), human_review_mod.has_deficiency(c))
 
-    # Шкала субъекта могла уехать на другое направление после прогона (сотрудника
-    # перевели, звонку задали свою шкалу): критерии карточки со СВОЕЙ шкалой сходятся,
-    # а «Моя оценка» сохраняется по действующей и ответила бы 409 scale_changed — уже
-    # после того, как человек проставил все критерии (imported_call-23569, 18.12.2026:
-    # оценка ИИ по «Поток», а оператора днём перевели в «Основа ОП»). Вес и описание
-    # остаются от своей шкалы: по ним карточку и читают до «Переоценить».
+    # Шкала субъекта могла уехать на другое направление после прогона (звонку после
+    # оценки задали свою шкалу — qa_direction_id): критерии карточки со СВОЕЙ шкалой
+    # сходятся, а «Моя оценка» сохраняется по действующей и ответила бы 409
+    # scale_changed — уже после того, как человек проставил все критерии. Перевод
+    # сотрудника шкалу оценённого разговора не уводит (subjects.scale_direction_id,
+    # imported_call-23569, 18.12.2026). Вес и описание остаются от своей шкалы: по ним
+    # карточку и читают до «Переоценить».
     current = payload.get("scale_direction_id")
     moved = current is not None and int(current) != int(direction["id"])
     payload["scale_moved"] = ({"from": direction.get("name"), "to": payload.get("scale_direction")}
@@ -2984,8 +3016,9 @@ def _evaluate_and_cache(call_id: int, model: str, refresh: bool,
         "id": subject["id"], "subject_kind": subject_kind,
         # Подпись — направления ШКАЛЫ, если звонок оценён по своей: по payload->>'direction'
         # дашборд группирует критерии, и критерии обзвона иначе встали бы под «Основой».
+        # Так же и у переоценки разговора переведённого сотрудника — по прежней оценке.
         "direction_id": direction_id,
-        "direction": subject.get("qa_direction") or subject.get("direction"),
+        "direction": subjects_mod.scale_direction_name(subject),
         "operator": subject.get("operator") or "—", "datetime": subject.get("datetime"),
         "human_score": subject.get("human_score"),
         "languages": asm["languages"], "asr_mean_conf": asm["mean_conf"] or 0,
@@ -3063,9 +3096,10 @@ def _attach_current_scale(card: dict, direction: dict) -> None:
     (subjects.scale_direction_id, канонический id).
 
     Карточка из прежнего прогона несёт шкалу, по которой оценивал ИИ, а действующая
-    могла с тех пор уехать на другое направление: сотрудника перевели, звонку задали
-    свою шкалу. Сверку с ней делает _attach_scale. Как rag_now — «на сейчас»: ни в
-    immutable-прогон, ни в проекцию ai_review_cache не пишется."""
+    могла с тех пор уехать на другое направление — звонку задали свою шкалу (перевод
+    сотрудника её не меняет: шкала оценённого разговора — его оценки). Сверку с ней
+    делает _attach_scale. Как rag_now — «на сейчас»: ни в immutable-прогон, ни в
+    проекцию ai_review_cache не пишется."""
     card["scale_direction_id"] = int(direction["id"])
     card["scale_direction"] = direction.get("name")
 

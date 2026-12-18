@@ -736,9 +736,9 @@ class CardFlowTests(unittest.TestCase):
         self.assertEqual(payload["asr_mean_conf"], 0.88)
 
     def test_card_carries_the_scale_my_review_is_saved_by(self):
-        # imported_call-23569 (18.12.2026): ИИ оценил по «Поток» (74), днём оператора перевели в
-        # «Основа ОП» (73). Действующую шкалу карточка получает той же функцией, что и
-        # сохранение «Моей оценки», — по ней _attach_scale закрывает панель заранее.
+        # Прогон по одной шкале (74), а действующая для разговора — другая (73): действующую
+        # карточка получает той же функцией, что и сохранение «Моей оценки», — по ней
+        # _attach_scale закрывает панель заранее, а не 409 после заполнения.
         payload, _, evaluate, _ = self._open(refresh=False, has_run=True, run_direction=74)
         evaluate.assert_not_called()
         self.assertEqual(payload["direction_id"], 74)

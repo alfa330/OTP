@@ -794,8 +794,8 @@ export default function CriteriaReviewPanel({
                 <div className="mb-2.5 flex items-start gap-2 rounded-2xl bg-amber-50 px-3.5 py-2.5 text-[12.5px] text-amber-800 ring-1 ring-amber-100" role="alert">
                     <RotateCcw size={14} className="mt-0.5 shrink-0" />
                     <span>
-                        {/* Шкала уехала на другое направление (сотрудника перевели, звонку
-                            задали свою шкалу) — называем обе: «изменилась» о переводе молчит. */}
+                        {/* Шкала уехала на другое направление (звонку после оценки задали
+                            свою шкалу) — называем обе: «изменилась» о смене шкалы молчит. */}
                         {scaleMoved
                             ? `ИИ оценивал по шкале «${scaleMoved.from}», а действующая шкала — «${scaleMoved.to}»: `
                               + 'свою оценку и журнал можно заполнить после «Переоценить».'

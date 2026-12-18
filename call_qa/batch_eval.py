@@ -760,6 +760,16 @@ def submit_batch(calls: list[dict], transcripts: dict, workdir: str, get_dir) ->
             # ЧАТА — другой scale_hash и другая ревизия, так что совпасть они не
             # могли никогда: каждый батчевый разбор ТЭЗ открывался бы с пометкой
             # «оценка устарела».
+            if subject_kind != config.SUBJECT_CALL:
+                # Разговор, который ИИ уже оценивал, остаётся на шкале своей оценки и после
+                # перевода сотрудника — то же правило, что у карточки (subjects.load):
+                # иначе пакет переоценил бы его по шкале новой линии. Подпись прогона —
+                # по ней же (scale_direction_name); словарь уходит в манифест целиком.
+                evaluated_id, evaluated_name = subjects_mod.evaluated_direction(
+                    subject_kind, call["id"])
+                call = {**call, "evaluated_direction_id": evaluated_id,
+                        "evaluated_direction": evaluated_name}
+                call["direction"] = subjects_mod.scale_direction_name({**call, "kind": subject_kind})
             criteria_direction_id = subjects_mod.scale_direction_id({**call, "kind": subject_kind})
             info = get_dir(criteria_direction_id)
             snapshot = info["snapshot"]

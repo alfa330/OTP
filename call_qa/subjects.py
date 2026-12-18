@@ -202,6 +202,18 @@ def criteria_direction_id(direction_id):
     return config.CHAT_CRITERIA_DIRECTION_MAP.get(int(direction_id), int(direction_id))
 
 
+def operator_scale_direction_id(subject: dict) -> int | None:
+    """Шкала по направлению сотрудника — какой она была бы у разговора, который ИИ ещё не
+    оценивал: переписка — через чатовую карту (ТЭЗ: «ТП линия» → «ТП чат»,
+    criteria_direction_id), звонок — само направление субъекта."""
+    direction_id = subject.get("direction_id")
+    if direction_id is None:
+        return None
+    if subject.get("kind") in config.CHAT_SUBJECT_KINDS:
+        return criteria_direction_id(direction_id)
+    return int(direction_id)
+
+
 def scale_direction_id(subject: dict) -> int | None:
     """По чьей мониторинговой шкале оценивается субъект — ОДНО правило для карточки,
     пометки «устарела» в очереди, «Моей оценки» и пакетного прогона.
@@ -209,24 +221,77 @@ def scale_direction_id(subject: dict) -> int | None:
     1) Шкала, заданная самому разговору (imported_calls.qa_direction_id): звонки
        обзвона оцениваются по своей шкале, а оператор остаётся в основном
        направлении. Пометка конечная — чатовая карта поверх неё не действует.
-    2) Переписка — чатовая карта по направлению оператора (ТЭЗ: «ТП линия» →
-       «ТП чат», criteria_direction_id).
-    3) Иначе — направление субъекта.
+    2) Разговор, который ИИ уже оценивал, — направление его последней оценки
+       (evaluated_direction_id, ставит load). Владелец 18.12.2026: «Звонок должен
+       открыться с тем направлением, который был, когда звонок оценивался». Сотрудника
+       переводят в другое направление (imported_call-23569: оценён по «Поток», днём
+       оператора перевели в «Основа ОП»), и по нынешнему направлению его прежние
+       разговоры числились бы устаревшими, «Моя оценка» отвечала бы 409, а
+       «Переоценить» уводило бы их на шкалу другой линии. Правка самой шкалы при этом
+       доходит как раньше: load_direction берёт живые критерии канонической строки.
+    3) Иначе — по направлению сотрудника (operator_scale_direction_id).
 
     Место, выбравшее шкалу в обход этой функции, расходится с остальными молча:
     карточка показывает «оценка устарела», «Моя оценка» отвечает 409
-    scale_changed, а «Переоценить» уводит оценку на чужую шкалу. Видимость и отдел
-    этой функцией не решаются — они остаются по направлению оператора
-    (direction_id субъекта, api._SCOPE_SQL)."""
+    scale_changed, а «Переоценить» уводит оценку на чужую шкалу. В SQL списков то же
+    правило — api._SUBJECT_SCALE_DIRECTION. Видимость и отдел этой функцией не
+    решаются — они остаются по направлению оператора (direction_id субъекта,
+    api._SCOPE_SQL)."""
     marked = subject.get("qa_direction_id")
     if marked is not None:
         return int(marked)
-    direction_id = subject.get("direction_id")
-    if direction_id is None:
-        return None
-    if subject.get("kind") in config.CHAT_SUBJECT_KINDS:
-        return criteria_direction_id(direction_id)
-    return int(direction_id)
+    evaluated = subject.get("evaluated_direction_id")
+    if evaluated is not None:
+        return int(evaluated)
+    return operator_scale_direction_id(subject)
+
+
+def scale_direction_name(subject: dict) -> str | None:
+    """Подпись шкалы в карточке — по тому же правилу, что scale_direction_id.
+
+    Своя шкала звонка — её имя. Направление прежней оценки — только когда оно
+    разошлось со шкалой по сотруднику (его перевели): у переписки ТЭЗ подписью
+    остаётся линия сотрудника, а не «ТП чат» — по подписи дашборд группирует
+    критерии, и переоценённые чаты не должны уезжать в другую группу."""
+    if subject.get("qa_direction_id") is not None and subject.get("qa_direction"):
+        return subject["qa_direction"]
+    evaluated = subject.get("evaluated_direction_id")
+    if evaluated is not None and int(evaluated) != operator_scale_direction_id(subject):
+        return subject.get("evaluated_direction") or subject.get("direction")
+    return subject.get("direction")
+
+
+def evaluated_direction(subject_kind: str, subject_id: int) -> tuple[int | None, str | None]:
+    """(id, имя) направления последней успешной оценки ИИ разговора; (None, None) — не
+    оценивался. Прогоны хранят канонический id (api._evaluate_and_cache); направление,
+    которого уже нет в directions, не считается — шкала тогда по сотруднику.
+
+    Отбор — как у runtime_store.get_latest_evaluation (тот прогон и открывает
+    карточка). Таблицы ещё нет (42P01: свежая база до старта схемы ИИ-оценки) —
+    оценок нет."""
+    conn = config.connect_ro()
+    try:
+        cur = conn.cursor()
+        cur.execute("SET client_encoding TO 'UTF8'")
+        cur.execute(
+            """SELECT r.direction_id, d.name
+                 FROM ai_evaluation_runs r
+                 JOIN directions d ON d.id = r.direction_id
+                WHERE r.subject_kind = %s AND r.call_id = %s AND r.status = 'succeeded'
+                  AND r.run_kind IN ('standard', 'force', 'batch')
+                ORDER BY r.created_at DESC, r.id::text DESC
+                LIMIT 1""", (normalise_kind(subject_kind), int(subject_id)))
+        row = cur.fetchone()
+        cur.close()
+    except Exception as exc:
+        if (getattr(exc, "pgcode", None) or getattr(exc, "sqlstate", None)) == "42P01":
+            return None, None
+        raise
+    finally:
+        conn.close()
+    if not row or row[0] is None:
+        return None, None
+    return int(row[0]), row[1]
 
 
 def journal_same_scale_sql(journal: str, imported: str) -> str:
@@ -269,13 +334,22 @@ def same_criteria_sql(direction: str, criteria: str) -> str:
 # ── загрузка субъекта ────────────────────────────────────────────────────────
 
 def load(subject_kind, subject_id: int) -> dict:
-    """Единая форма субъекта для конвейера оценки."""
+    """Единая форма субъекта для конвейера оценки.
+
+    У разговора, который ИИ уже оценивал, — ещё направление этой оценки
+    (evaluated_direction_id/evaluated_direction): по нему scale_direction_id выбирает
+    шкалу, а eligibility пускает переписку сотрудника, которого с тех пор перевели.
+    У звонка журнала направление — сама строка журнала, сотрудник его не меняет."""
     kind = normalise_kind(subject_kind)
     try:
         loader = _LOADERS[kind]
     except KeyError:  # pragma: no cover — normalise_kind уже проверил список
         raise ValueError(f"нет загрузчика субъекта {kind!r}")
-    return loader(int(subject_id))
+    subject = loader(int(subject_id))
+    if kind != config.SUBJECT_CALL:
+        subject["evaluated_direction_id"], subject["evaluated_direction"] = \
+            evaluated_direction(kind, subject["id"])
+    return subject
 
 
 def _load_call(call_id: int) -> dict:
@@ -605,6 +679,22 @@ _LOADERS = {
 
 # ── можно ли оценивать ───────────────────────────────────────────────────────
 
+def _direction_eligible(subject: dict) -> bool:
+    """Направление переписки проходит гейт отдела (eligible_direction_ids).
+
+    Проходит нынешнее направление сотрудника ИЛИ направление, по которому разговор
+    уже оценён (evaluated_direction_id): сотрудника перевели из чатового направления
+    в звонковое (СЗоВ «Чат менеджер» → «Основа», 04.12.2026), а его оценённые чаты
+    обязаны открываться с прежним направлением, как велел владелец 18.12.2026, — без
+    этого карточка отвечала «направление «Основа» не оценивается по чатовой шкале
+    отдела». Новые чаты такого сотрудника гейт по-прежнему не пускает."""
+    eligible = {int(x) for x in (subject.get("eligible_direction_ids") or [])}
+    if not eligible:
+        return True
+    return any(d is not None and int(d) in eligible
+               for d in (subject.get("direction_id"), subject.get("evaluated_direction_id")))
+
+
 def eligibility(subject: dict) -> dict:
     """Проверка «оценка будет честной», без обращения к моделям.
 
@@ -670,14 +760,13 @@ def _episode_eligibility(subject: dict, *, min_share: float, min_messages: int,
     if not subject.get("operator_user_id"):
         return {"ok": False, "reason": REASON_NO_OPERATOR, "detail": detail,
                 "message": "автор ответов не привязан к сотруднику — оценивать некого"}
-    if subject.get("direction_id") is None:
+    if subject.get("direction_id") is None and subject.get("evaluated_direction_id") is None:
         return {"ok": False, "reason": REASON_NO_DIRECTION, "detail": detail,
                 "message": "у оператора не указано направление — нет мониторинговой шкалы"}
-    eligible = {int(x) for x in (subject.get("eligible_direction_ids") or [])}
-    if eligible and int(subject["direction_id"]) not in eligible:
+    if not _direction_eligible(subject):
         return {"ok": False, "reason": REASON_DIRECTION, "detail": detail,
                 "message": (foreign_direction_message
-                            % (subject.get("direction") or subject["direction_id"]))}
+                            % (subject.get("direction") or subject.get("direction_id")))}
     if share is None or float(share) + 1e-9 < min_share:
         pct = detail["operator_share_pct"]
         return {"ok": False, "reason": REASON_SHARE, "detail": detail,
@@ -725,14 +814,13 @@ def _c2d_eligibility(subject: dict) -> dict:
     if not subject.get("operator_user_id"):
         return {"ok": False, "reason": REASON_NO_OPERATOR, "detail": detail,
                 "message": "заявка не закреплена за сотрудником — оценивать некого"}
-    if subject.get("direction_id") is None:
+    if subject.get("direction_id") is None and subject.get("evaluated_direction_id") is None:
         return {"ok": False, "reason": REASON_NO_DIRECTION, "detail": detail,
                 "message": "у оператора не указано направление — нет мониторинговой шкалы"}
-    eligible = {int(x) for x in (subject.get("eligible_direction_ids") or [])}
-    if eligible and int(subject["direction_id"]) not in eligible:
+    if not _direction_eligible(subject):
         return {"ok": False, "reason": REASON_DIRECTION, "detail": detail,
                 "message": ("направление «%s» не оценивается по чатовой шкале отдела"
-                            % (subject.get("direction") or subject["direction_id"]))}
+                            % (subject.get("direction") or subject.get("direction_id")))}
     if operator_messages_before_transfer > 0:
         return {"ok": False, "reason": REASON_SHARE, "detail": detail,
                 "message": ("заявку вели несколько сотрудников: до передачи чата уже было "

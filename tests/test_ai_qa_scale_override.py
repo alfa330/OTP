@@ -214,7 +214,13 @@ class ScaleSelectionWiringTests(unittest.TestCase):
 
     def test_payload_carries_the_scale_name(self):
         source = _source_function("call_qa/api.py", "_evaluate_and_cache")
-        self.assertIn('"direction": subject.get("qa_direction") or subject.get("direction")', source)
+        self.assertIn('"direction": subjects_mod.scale_direction_name(subject)', source)
+        # Своя шкала звонка подписывает карточку своим именем, как и раньше.
+        marked = {"kind": self.config.SUBJECT_IMPORTED_CALL, "direction": "Основа",
+                  "qa_direction_id": 90, "qa_direction": "Обзвон — подписание АВР"}
+        self.assertEqual(self.subjects.scale_direction_name(marked), "Обзвон — подписание АВР")
+        self.assertEqual(self.subjects.scale_direction_name(
+            {"kind": self.config.SUBJECT_IMPORTED_CALL, "direction": "Основа"}), "Основа")
 
 
 class JournalSameScaleTests(unittest.TestCase):
