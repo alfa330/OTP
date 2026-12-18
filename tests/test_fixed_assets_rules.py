@@ -82,11 +82,11 @@ class PilotOff(unittest.TestCase):
     """Правила ролей проверяются с открытым разделом; сам пилот — отдельным тестом."""
 
     def setUp(self):
-        self._pilot = access.PILOT_SUPER_ADMIN_ONLY
-        access.PILOT_SUPER_ADMIN_ONLY = False
+        self._pilot = access.PILOT
+        access.PILOT = False
 
     def tearDown(self):
-        access.PILOT_SUPER_ADMIN_ONLY = self._pilot
+        access.PILOT = self._pilot
 
 
 class InventoryNumberTests(unittest.TestCase):
@@ -618,14 +618,26 @@ class HolderOnlyWatchesTests(PilotOff):
 
 class PilotTests(unittest.TestCase):
     def test_section_is_in_pilot_until_the_owner_opens_it(self):
-        # Раздел выкладывается закрытым: пока владелец не снял флаг, его видят только суперадмины.
-        self.assertIs(access.PILOT_SUPER_ADMIN_ONLY, True)
+        # Пока владелец не снял флаг, раздел видят только суперадмины и бухгалтерия.
+        self.assertIs(access.PILOT, True)
 
-    def test_pilot_closes_the_section_for_everyone_but_super_admins(self):
-        self.assertTrue(access.can_open(SUPER))
-        for person in (ACCOUNTANT, HR, IT, SALES_HEAD, HOLDER):
-            self.assertFalse(access.can_open(person))
-        self.assertEqual(access.allowed_actions(ACCOUNTANT, request_row(status=rules.STATUS_ORIGINAL)), [])
+    def test_pilot_opens_the_section_to_super_admins_and_all_of_accounting(self):
+        # Владелец 18.12.2026: «раздел основные средства надо открыть всей бухгалтерии».
+        accounting_head = ctx(30, department='op', headed=(1,))           # глава «Бухгалтерии» из другого отдела
+        accounting_member = ctx(31, department='marketing', member=(rules.MEMBER_ACCOUNTING,))
+        for person in (SUPER, ACCOUNTANT, accounting_head, accounting_member):
+            self.assertTrue(access.can_open(person), person)
+        self.assertEqual(access.allowed_actions(ACCOUNTANT, request_row(status=rules.STATUS_ORIGINAL)),
+                         ['act', 'receive', 'reject', 'rescan'])
+        self.assertTrue(access.can_intake(ACCOUNTANT))
+
+    def test_pilot_keeps_the_section_closed_for_everyone_else(self):
+        it_member = ctx(32, department='marketing', member=(rules.MEMBER_IT,))
+        for person in (HR, IT, ANALYTICS_HEAD, ANALYST, SALES_HEAD, HOLDER, OUTSIDER, RECEIVER, MARKETING_HEAD,
+                       it_member):
+            self.assertFalse(access.can_open(person), person)
+            self.assertEqual(access.creatable_kinds(person), [])
+        self.assertEqual(access.allowed_actions(SALES_HEAD, request_row()), [])
 
 
 class ActTests(unittest.TestCase):
@@ -958,8 +970,8 @@ class PortalWiringTests(unittest.TestCase):
 
     def test_pilot_section_does_not_hold_dismissals(self):
         block = function_source('_fixed_assets_dismissal_block')
-        self.assertIn('if fixed_assets_access.PILOT_SUPER_ADMIN_ONLY:', block)
-        self.assertLess(block.index('PILOT_SUPER_ADMIN_ONLY'), block.index('dismissal_blockers'))
+        self.assertIn('if fixed_assets_access.PILOT:', block)
+        self.assertLess(block.index('fixed_assets_access.PILOT'), block.index('dismissal_blockers'))
 
 
 if __name__ == '__main__':

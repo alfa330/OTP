@@ -58392,14 +58392,14 @@ def _fixed_assets_dismissal_block(user_id):
     """ТЗ ACC-1, правило «Увольнение»: приказ недоступен, пока за сотрудником числится ОС без
     подписанного акта. Возвращает текст отказа либо None.
 
-    Пока раздел в пилоте (открыт только суперадминам), увольнение он не держит: HR не должен
-    упираться в раздел, которого не видит. Сбой самой проверки увольнение тоже не держит —
+    Пока раздел в пилоте (открыт суперадминам и бухгалтерии), увольнение он не держит: HR не
+    должен упираться в раздел, которого не видит. Сбой самой проверки увольнение тоже не держит —
     он уходит в лог."""
     if user_id is None or not _FIXED_ASSETS_SECTION['ready']:
         return None
     try:
         from fixed_assets import access as fixed_assets_access, queries as fixed_assets_queries
-        if fixed_assets_access.PILOT_SUPER_ADMIN_ONLY:
+        if fixed_assets_access.PILOT:
             return None
         with db._get_cursor() as cursor:
             blockers = fixed_assets_queries.dismissal_blockers(cursor, user_id)
@@ -58420,7 +58420,7 @@ try:
     from fixed_assets.routes import build_fixed_assets_blueprint  # noqa: E402
 
     if os.getenv('FIXED_ASSETS_PILOT', '').strip().lower() in ('off', '0', 'false'):
-        _fixed_assets_access.PILOT_SUPER_ADMIN_ONLY = False
+        _fixed_assets_access.PILOT = False
     app.register_blueprint(build_fixed_assets_blueprint(
         db=db,
         require_api_key=require_api_key,
